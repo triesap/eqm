@@ -123,13 +123,17 @@ values, publish placeholder schemas or claim S015 complete before its checks.
 
 ## Q10 — Storage implementation allocation
 
-**Kind:** Engineering decision. **Status:** engineering_pending.
+**Kind:** Engineering decision. **Status:** engineering_accepted_for_allocated_scope.
 
 **Approved direction:** Engineering selects and pins an audited wrapper and actual linked fixed SQLite runtime with explicit host durability.
 
-**Remaining inputs:** Dependency/features/runtime/license/advisory evidence and chosen durability settings at S077.
+**Remaining inputs:** Native host durability and operator retention under Q02 and
+Q07. The [S077 report](reports/S077.md) records the local linked runtime,
+scoped audit and baseline exceptions.
 
-**Resolution:** Engineering selects and pins an audited wrapper and actual linked fixed SQLite runtime with explicit host durability. Record concrete evidence at the owning step; do not re-request settled direction.
+**Resolution:** [ADR-0014](../decisions/ADR-0014-linked-sqlite-runtime.md)
+selects rusqlite 0.44.0 and the bundled SQLite 3.55.0 runtime from
+libsqlite3-sys 0.41.0. It records the durability and checkpoint policy.
 
 **Safe behavior:** Default no implicit DB/network install; no assumptions that the system SQLite or network filesystem is safe.
 

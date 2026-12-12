@@ -17,6 +17,7 @@ eqm_engine.workspace = true
 eqm_manifest.workspace = true
 eqm_protocol.workspace = true
 eqm_runner.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

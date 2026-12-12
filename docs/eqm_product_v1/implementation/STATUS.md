@@ -152,10 +152,18 @@ test executions without failures or ignored tests. Independent allocated
 source and local evidence review passed. See the
 [adversarial evaluation report](reports/S076.md).
 
-There are 76 numbered local acceptances. S077–S211 remain (135 unaccepted steps).
-S077 is held pending independent complete-universe/reference-evaluator
-acceptance. The [S076 gate repair](reports/S076-GATE-REPAIR.md) records the
-original qualification and the follow-up for campaign selection authority.
+Independent complete-universe and reference-evaluator review accepted
+`ff2fd6dbbaa617a2df2c35c5ef24bbfb47cfac88` and completed EQM-P05.
+The [S076 gate repair](reports/S076-GATE-REPAIR.md) records the qualification
+and campaign selection follow-up.
+
+S077 selected and verified linked SQLite 3.55.0 on macOS arm64. The 11-package
+SQLite graph passed its audit. Five existing workspace advisory findings
+reproduced on the baseline and remain open at the full supply-chain gate.
+Owning and standard checks passed 167 and 994 executions, respectively.
+See the [S077 storage runtime report](reports/S077.md).
+
+There are 77 numbered local acceptances. S078–S211 remain (134 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

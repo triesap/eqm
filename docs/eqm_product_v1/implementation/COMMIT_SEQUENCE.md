@@ -784,6 +784,15 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S077 allocation:** The independent whole-evaluator gate accepted
+`ff2fd6d`. [ADR-0014](../decisions/ADR-0014-linked-sqlite-runtime.md) selects
+the exact bundled SQLite runtime and durability design before dependency
+changes. Pin only the application dependency, resolve the lockfile
+intentionally, and verify the linked version, source identity, compile options,
+and local WAL capability. Audit the selected graph and record tool and host
+evidence. Storage operations, schema, runtime admission and native durability
+qualification retain their original steps and gates.
+
 **DEV-035 S076 campaign authority follow-up:** The independent review of
 `7048baf` found that identical retry histories could carry campaign selection
 across different evaluation authorities. Retain the exact immutable selecting

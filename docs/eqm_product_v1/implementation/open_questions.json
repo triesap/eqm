@@ -111,12 +111,12 @@
     "id": "Q10",
     "title": "Storage implementation allocation",
     "kind": "Engineering decision",
-    "gap": "Dependency/features/runtime/license/advisory evidence and chosen durability settings at S077.",
-    "resolution": "Engineering selects and pins an audited wrapper and actual linked fixed SQLite runtime with explicit host durability. Record concrete evidence at the owning step; do not re-request settled direction.",
+    "gap": "Native host durability and operator retention remain owned by Q02 and Q07.",
+    "resolution": "ADR-0014 selects rusqlite 0.44.0 and bundled SQLite 3.55.0 from libsqlite3-sys 0.41.0 and records the durability and checkpoint policy.",
     "safe_behavior": "Default no implicit DB/network install; no assumptions that the system SQLite or network filesystem is safe.",
-    "status": "engineering_pending",
+    "status": "engineering_accepted_for_allocated_scope",
     "approved_direction": "Engineering selects and pins an audited wrapper and actual linked fixed SQLite runtime with explicit host durability.",
-    "remaining_inputs": "Dependency/features/runtime/license/advisory evidence and chosen durability settings at S077.",
+    "remaining_inputs": "Native host durability and operator retention under Q02 and Q07. The S077 report records the local linked runtime, scoped audit and baseline exceptions.",
     "approval_reference": "decisions/ADR-0012-approved-review-closure.md"
   },
   {

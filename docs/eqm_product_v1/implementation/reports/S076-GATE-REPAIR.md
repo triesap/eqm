@@ -72,6 +72,9 @@ matched all eight changed Rust files to the final tested manifest.
 
 ## Gate
 
-S077 remains held until separate independent acceptance of the committed
-repair. All native, operational, trust-provider, persistence and release
-acceptance gates retain their original scope.
+Separate independent complete-universe and reference-evaluator review accepted
+`ff2fd6dbbaa617a2df2c35c5ef24bbfb47cfac88` before S077. The review matched final source
+and receipts and confirmed the provider-only, campaign authority, captured
+clock, full comparison manifest and seven-kind reference controls. All native,
+operational, trust-provider, persistence and release acceptance gates retain
+their original scope.

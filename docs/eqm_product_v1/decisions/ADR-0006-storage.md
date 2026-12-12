@@ -1,6 +1,6 @@
 # ADR-0006: Immutable objects and a transactional local index
 
-**Status:** Accepted direction; dependency/runtime choices pending Q10. **Date:** 2026-09-26. **Requirement links:** R35,R36,R37,R38.
+**Status:** Accepted direction. [ADR-0014](ADR-0014-linked-sqlite-runtime.md) records the Q10 dependency and runtime decision. **Date:** 2026-09-26. **Requirement links:** R35,R36,R37,R38.
 
 ## Context
 
