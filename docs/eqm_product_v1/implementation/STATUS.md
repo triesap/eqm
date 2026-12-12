@@ -87,10 +87,19 @@ policy/spec minima; copies, retries and reviewer claims never multiply slots.
 All failure/conflict/missing reasons remain; matched unverified reviews stay
 Unknown for acceptance. Historical fixture failures remain recorded.
 
-There are 64 numbered local acceptances. S047 denominator safety and exact-scope
+S066 complete executable selection interpretation was recovered onto the current
+Rust 1.99.0 baseline and passed fresh owning 661/57 and full standard 953 workspace
+plus seven end-to-end executions, zero failed or ignored. Final independent
+allocated acceptance passed; all 359 frozen source hashes match. Count claims,
+required-source/case conjunction, retries, conflicts and rejected audit remain
+distinct from independent trust/fact acceptance. The historical receipts and the
+repaired package-link validation failure remain recorded in the
+[executable-selection report](reports/S066.md).
+
+There are 65 numbered local acceptances. S047 denominator safety and exact-scope
 contributions are retained; identity is accepted; residual aggregation remains S073.
-Remaining numbered work is S047 plus S066–S211 (147 unaccepted steps). Next is
-S066, followed by S067–S076 and mandatory independent complete-universe/reference
+Remaining numbered work is S047 plus S067–S211 (146 unaccepted steps). Next is
+S067, followed by S068–S076 and mandatory independent complete-universe/reference
 evaluator acceptance before S077; continue subsequent eligible work under the
 original gates.
 

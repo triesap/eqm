@@ -1,6 +1,8 @@
 # Contributing
 
-EquivalenceMatrix is a Rust 2024 workspace with current-only v1 contracts.
+EquivalenceMatrix is a Rust 2024 workspace with explicitly versioned v1 and v2
+contracts. Preserve each supported family's exact schema and semantics; do not
+introduce implicit version translation or legacy readers.
 Use Rust 1.99.0, the pinned development toolchain and minimum supported version.
 Install the toolchain pinned by `rust-toolchain.toml` and keep `Cargo.lock`
 committed. Normal Cargo target directories are ignored; generated EQM consumer

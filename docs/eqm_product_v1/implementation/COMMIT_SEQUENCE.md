@@ -8,6 +8,15 @@ and green checkpoint commits are authorized by the active `pfc all` directive. E
 implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
+**Current continuation — 2026-12-12:** the live
+[progress ledger](progress.json) and [status](STATUS.md) record 65 numbered local
+acceptances through S066, with S047 residual aggregation at S073. Recovered S066
+passed its original/allocated gates under Rust 1.99.0 and final independent
+acceptance. Resume S067 after the green S066 commit; S047 residual and S067–S211
+remain (146 unfinished steps). Earlier
+acceptance counts in the paragraphs below are historical checkpoints, not the
+current frontier. This reconciliation changes no product requirement or gate.
+
 Candidate b442b806e26a7ddd08ca8543b802c1b3d91251f0 is committed, not an
 uncommitted tree. RF79 is independently accepted for its allocated fail-closed
 matcher scope: ordinary target evidence cannot authorize Provider/TargetSet
@@ -25,7 +34,7 @@ acceptances). S057 subsequently passed its allocated gates (56 numbered local
 acceptances). S047 aggregation plus S058–S211 remain unfinished.
 See [independent review](reports/CODEX-b442b80.md).
 
-**Next order:** S058–S076, mandatory independent complete-universe
+**Next order:** S067–S076, mandatory independent complete-universe
 and reference-evaluator acceptance before S077, then S077–S211 subject to their
 existing dependencies and gates. RF84 is accepted for its allocated P04-R4C
 contribution. Retain DEV-033 representation/provenance decisions: exact checked
@@ -773,6 +782,43 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S066 implementation allocation:** interpret Test, StructuralCheck and
+Snapshot payloads through internally collected S064 histories under complete frozen
+S063 expectations; application binds opaque S054 identities before actual S059
+admission adaptation. Reject non-executable expectations explicitly. Retain full
+subject/case/attempt histories, all required sources, immutable conflicts, rejected
+raw audit and every typed reason. A later pass never erases earlier failures.
+
+Required case/source members compose with AND before actual composed policy/spec
+minimums. Count only distinct frozen logical cases whose complete source/subject
+histories and validated payload counts pass. Copies, attempts, larger runner totals
+and multiple sources never multiply units. Separate required fail/pass groups are
+Failed; same-case fail/pass retries Unstable; immutable contradictions, timeout,
+cancellation and execution errors Unknown. Missing, zero selections, skipped,
+filtered and quarantined counts/attempts remain non-success. Retain all reasons
+irrespective of precedence. Terminal exit or runner acquisition success grants no
+policy acceptance. Structural observations and all executable assertions retain
+independent supporting-fact/trust requirements; no trusted flags or fact providers
+are invented. S070 verified facts and S072/S073 complete consumers remain owning
+later integration.
+
+Lift the existing strict v2 count/outcome consistency predicate unchanged into
+ExecutionPayload in the pure domain layer. Strict v2 admission reuses it without
+changing bytes, schemas, projections or accepted semantics. The normalized runner
+reader applies the same predicate and rejects contradictory totals explicitly;
+engine interpretation likewise rejects any malformed matched pure payload without
+a partial conclusion. Rejected unrelated assertions cannot poison matched history.
+Correct contradictory legacy test fixtures rather than relaxing the shared guard.
+Use actual prepared/admitted bytes for all three executable kinds and literal
+counts/outcomes/minimum/AND/retry/conflict/context/bound tables, including invalid
+admission and no-effects controls; exercise actual normalized runner decoding.
+Original engine/runner owning/full standard plus application, domain and protocol
+owning and separate allocated acceptance are required because the shared predicate
+and admission boundary change. No dependency, wire, schema, digest or legacy DTO
+reader reinterpretation. RA02/RA03 remain contributions. Continue S067 after the
+green commit; mandatory independent whole-universe/reference-evaluator gate before
+S077 remains.
 
 **DEV-035 S065 implementation allocation:** evaluate manual-review claims through
 an internally collected S064 history under the identical full frozen S063

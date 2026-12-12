@@ -95,6 +95,9 @@ pub fn read_test_result(bytes: &[u8]) -> Result<NormalizedTestResult, TestResult
         .map_err(|_| TestResultReadError::InvalidAttempt)?;
     let execution = ExecutionPayload::new(attempts, counts, started_at, finished_at)
         .map_err(|_| TestResultReadError::InvalidAttempt)?;
+    if !execution.counts_match_outcomes() {
+        return Err(TestResultReadError::CountOutcomeContradiction);
+    }
     if dto.attachments.len() > MAX_ATTACHMENTS {
         return Err(TestResultReadError::AttachmentLimit);
     }
@@ -193,6 +196,8 @@ pub enum TestResultReadError {
     InvalidAttempt,
     /// Count totals were inconsistent.
     InvalidCounts,
+    /// Count presence flags contradict the immutable terminal history.
+    CountOutcomeContradiction,
     /// Attachment metadata was invalid.
     InvalidAttachment,
     /// Attachment names were repeated.
@@ -259,7 +264,7 @@ mod tests {
         }
         let retry = read_test_result(&result(
             &format!("{},{}", attempt(1, "failed"), attempt(2, "passed")),
-            r#"{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0}"#,
+            r#"{"selected":2,"passed":1,"failed":1,"skipped":0,"filtered":0,"quarantined":0}"#,
         ))?;
         assert_eq!(
             retry.execution().aggregate(PositiveCount::ONE),
@@ -298,5 +303,114 @@ mod tests {
             read_test_result(value.as_bytes()),
             Err(TestResultReadError::InvalidSelector)
         )));
+    }
+}
+
+#[cfg(test)]
+mod complete_execution_count_tests {
+    use super::*;
+    use eqm_domain::AttemptAggregate;
+
+    fn encoded(outcome: &str, counts: &str) -> Vec<u8> {
+        format!(r#"{{"schema":"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/test-result.schema.json","selector":{{"kind":"test","framework":"cargo","test_id":"suite::case","suite":null}},"attempts":[{{"number":1,"outcome":"{outcome}","started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","message":null}}],"counts":{counts},"started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:03Z","attachments":[]}}"#).into_bytes()
+    }
+
+    #[test]
+    fn actual_normalized_reader_preserves_every_terminal_and_zero_selection()
+    -> Result<(), Box<dyn Error>> {
+        let rows = [
+            (
+                "passed",
+                r#"{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0}"#,
+                AttemptAggregate::Satisfied,
+            ),
+            (
+                "failed",
+                r#"{"selected":1,"passed":0,"failed":1,"skipped":0,"filtered":0,"quarantined":0}"#,
+                AttemptAggregate::Failed,
+            ),
+            (
+                "skipped",
+                r#"{"selected":1,"passed":0,"failed":0,"skipped":1,"filtered":0,"quarantined":0}"#,
+                AttemptAggregate::Missing,
+            ),
+            (
+                "filtered",
+                r#"{"selected":1,"passed":0,"failed":0,"skipped":0,"filtered":1,"quarantined":0}"#,
+                AttemptAggregate::Missing,
+            ),
+            (
+                "quarantined",
+                r#"{"selected":1,"passed":0,"failed":0,"skipped":0,"filtered":0,"quarantined":1}"#,
+                AttemptAggregate::Missing,
+            ),
+            (
+                "timed_out",
+                r#"{"selected":0,"passed":0,"failed":0,"skipped":0,"filtered":0,"quarantined":0}"#,
+                AttemptAggregate::Unknown,
+            ),
+            (
+                "cancelled",
+                r#"{"selected":0,"passed":0,"failed":0,"skipped":0,"filtered":0,"quarantined":0}"#,
+                AttemptAggregate::Unknown,
+            ),
+            (
+                "error",
+                r#"{"selected":0,"passed":0,"failed":0,"skipped":0,"filtered":0,"quarantined":0}"#,
+                AttemptAggregate::Unknown,
+            ),
+        ];
+        for (outcome, counts, expected) in rows {
+            let read = read_test_result(&encoded(outcome, counts))?;
+            assert!(read.execution().counts_match_outcomes());
+            assert_eq!(
+                read.execution().aggregate(PositiveCount::ONE),
+                expected,
+                "{outcome}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn actual_normalized_reader_rejects_arithmetic_valid_contradictions() {
+        for (outcome, counts) in [
+            (
+                "passed",
+                r#"{"selected":0,"passed":0,"failed":0,"skipped":0,"filtered":0,"quarantined":0}"#,
+            ),
+            (
+                "failed",
+                r#"{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0}"#,
+            ),
+            (
+                "skipped",
+                r#"{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0}"#,
+            ),
+            (
+                "timed_out",
+                r#"{"selected":1,"passed":0,"failed":1,"skipped":0,"filtered":0,"quarantined":0}"#,
+            ),
+            (
+                "passed",
+                r#"{"selected":2,"passed":1,"failed":0,"skipped":1,"filtered":0,"quarantined":0}"#,
+            ),
+            (
+                "passed",
+                r#"{"selected":2,"passed":1,"failed":0,"skipped":0,"filtered":1,"quarantined":0}"#,
+            ),
+            (
+                "passed",
+                r#"{"selected":2,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":1}"#,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    read_test_result(&encoded(outcome, counts)),
+                    Err(TestResultReadError::CountOutcomeContradiction)
+                ),
+                "{outcome} {counts}"
+            );
+        }
     }
 }

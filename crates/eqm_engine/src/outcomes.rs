@@ -1259,45 +1259,21 @@ pub fn assess_manual_reviews<'a>(
             CampaignRetryReason::Terminal(_) | CampaignRetryReason::PendingKind(_) => {}
         }
     }
-    let incomplete_slots = history
-        .source_cases()
-        .iter()
-        .filter(|(_, groups)| groups.is_empty())
-        .map(|((_, case), _)| case.clone())
-        .collect::<BTreeSet<_>>();
-    let passing_slots = by_case
-        .into_iter()
-        .filter_map(|(case, outcomes)| {
-            (!incomplete_slots.contains(&case)
-                && outcomes.iter().all(|o| *o == EvidenceOutcome::Satisfied))
-            .then_some(case)
-        })
-        .collect::<BTreeSet<_>>();
+    let passing_slots = complete_passing_cases(&history, by_case);
     if u64::try_from(passing_slots.len()).unwrap_or(u64::MAX)
         < history.constraints().effective_minimum().get()
     {
         reasons.insert(ManualReviewReason::InsufficientPassingSlots);
     }
     let states = slots.values().map(|s| s.outcome).collect::<Vec<_>>();
-    let outcome = if states.contains(&EvidenceOutcome::Unknown)
-        || reasons.contains(&ManualReviewReason::ImmutableConflict)
-    {
-        EvidenceOutcome::Unknown
-    } else if states.contains(&EvidenceOutcome::Unstable) {
-        EvidenceOutcome::Unstable
-    } else if states.contains(&EvidenceOutcome::Failed) {
-        EvidenceOutcome::Failed
-    } else if states.contains(&EvidenceOutcome::Missing)
-        || states.is_empty()
-        || reasons.contains(&ManualReviewReason::InsufficientPassingSlots)
-        || reasons
+    let outcome = complete_outcome_summary(
+        &states,
+        reasons.contains(&ManualReviewReason::ImmutableConflict),
+        reasons
             .iter()
-            .any(|r| matches!(r, ManualReviewReason::MissingSelectedCase(..)))
-    {
-        EvidenceOutcome::Missing
-    } else {
-        EvidenceOutcome::Satisfied
-    };
+            .any(|r| matches!(r, ManualReviewReason::MissingSelectedCase(..))),
+        reasons.contains(&ManualReviewReason::InsufficientPassingSlots),
+    );
     let acceptance = if slots.is_empty() {
         outcome
     } else {
@@ -1336,4 +1312,333 @@ mod manual_review_interpretation_tests {
             EvidenceOutcome::Unstable
         );
     }
+}
+
+/// Every executable interpretation or unresolved independent acceptance check.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ExecutableSelectionReason {
+    /// Every terminal claim remains visible regardless of summary precedence.
+    Terminal(AttemptOutcome),
+    /// Exact immutable assertions contradict themselves.
+    ImmutableConflict,
+    /// Required source/case has no eligible matching assertion.
+    MissingSelectedCase(
+        eqm_domain::ExpectedSelectionSource,
+        eqm_domain::LogicalCaseId,
+    ),
+    /// No logical observation was selected by this payload.
+    ZeroSelection,
+    /// The payload claims no passing observation.
+    NoPassingCount,
+    /// Recorded failed observations prevent successful count eligibility.
+    FailedCount,
+    /// Skipped observations remain non-success.
+    SkippedCount,
+    /// Filtered observations remain non-success.
+    FilteredCount,
+    /// Quarantined observations remain non-success.
+    QuarantinedCount,
+    /// Distinct fully passing required cases are below the actual composed minimum.
+    InsufficientPassingCases,
+    /// Every assertion still requires independently established trust.
+    IndependentVerificationRequired,
+    /// Structural-check outcome claims require independent supporting facts.
+    StructuralFactsRequired,
+}
+
+/// Interpreted executable claims for one exact full-subject logical case.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutableCaseEvaluation {
+    outcome: EvidenceOutcome,
+    reasons: std::collections::BTreeSet<ExecutableSelectionReason>,
+}
+impl ExecutableCaseEvaluation {
+    /// Complete terminal/count interpretation only, not independently verified credit.
+    #[must_use]
+    pub const fn outcome(&self) -> EvidenceOutcome {
+        self.outcome
+    }
+    /// Every terminal/count/conflict and independent prerequisite reason.
+    #[must_use]
+    pub const fn reasons(&self) -> &std::collections::BTreeSet<ExecutableSelectionReason> {
+        &self.reasons
+    }
+}
+
+/// Explicit executable selection and count interpretation from internally collected history.
+/// Exit success and unverified outcome claims cannot construct authorizing facet status.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutableSelectionReport<'a> {
+    history: CampaignRetryReport<'a>,
+    cases: std::collections::BTreeMap<CampaignRetryCase, ExecutableCaseEvaluation>,
+    passing_cases: std::collections::BTreeSet<eqm_domain::LogicalCaseId>,
+    outcome: EvidenceOutcome,
+    acceptance: EvidenceOutcome,
+    reasons: std::collections::BTreeSet<ExecutableSelectionReason>,
+}
+impl<'a> ExecutableSelectionReport<'a> {
+    /// Full exact assertions, source memberships, rejected audit and structural constraints.
+    #[must_use]
+    pub const fn history(&self) -> &CampaignRetryReport<'a> {
+        &self.history
+    }
+    /// Every matched full-subject logical case interpreted explicitly.
+    #[must_use]
+    pub const fn cases(
+        &self,
+    ) -> &std::collections::BTreeMap<CampaignRetryCase, ExecutableCaseEvaluation> {
+        &self.cases
+    }
+    /// Distinct complete passing claimed cases; never independent trust/fact credit.
+    #[must_use]
+    pub const fn passing_cases(&self) -> &std::collections::BTreeSet<eqm_domain::LogicalCaseId> {
+        &self.passing_cases
+    }
+    /// Complete required-case conjunction and actual minimum over interpreted claims.
+    #[must_use]
+    pub const fn outcome(&self) -> EvidenceOutcome {
+        self.outcome
+    }
+    /// Matched unverified executions remain Unknown for acceptance.
+    #[must_use]
+    pub const fn acceptance(&self) -> EvidenceOutcome {
+        self.acceptance
+    }
+    /// All contributing reasons, including those below summary precedence.
+    #[must_use]
+    pub const fn reasons(&self) -> &std::collections::BTreeSet<ExecutableSelectionReason> {
+        &self.reasons
+    }
+}
+
+/// Invalid full frozen context, unsupported kind or malformed matched execution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutableSelectionError {
+    /// Existing internally collected history validation or resource bound failed.
+    History(CampaignRetryError),
+    /// Explicit executable evaluation requires Test, Snapshot or StructuralCheck.
+    Kind,
+    /// A matched pure payload contradicts the shared count/outcome contract.
+    CountOutcomeContradiction,
+}
+impl std::fmt::Display for ExecutableSelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "executable selection rejected: {self:?}")
+    }
+}
+impl std::error::Error for ExecutableSelectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::History(error) => Some(error),
+            Self::Kind | Self::CountOutcomeContradiction => None,
+        }
+    }
+}
+
+// These helpers consume only internally collected histories in this module.
+// No public report substitution can replace the validated frozen expectations.
+fn complete_passing_cases(
+    history: &CampaignRetryReport<'_>,
+    by_case: std::collections::BTreeMap<eqm_domain::LogicalCaseId, Vec<EvidenceOutcome>>,
+) -> std::collections::BTreeSet<eqm_domain::LogicalCaseId> {
+    use std::collections::BTreeSet;
+    let incomplete = history
+        .source_cases()
+        .iter()
+        .filter(|(_, groups)| groups.is_empty())
+        .map(|((_, case), _)| case.clone())
+        .collect::<BTreeSet<_>>();
+    by_case
+        .into_iter()
+        .filter_map(|(case, outcomes)| {
+            (!incomplete.contains(&case)
+                && outcomes.iter().all(|o| *o == EvidenceOutcome::Satisfied))
+            .then_some(case)
+        })
+        .collect()
+}
+fn complete_outcome_summary(
+    states: &[EvidenceOutcome],
+    conflicts: bool,
+    missing: bool,
+    low_count: bool,
+) -> EvidenceOutcome {
+    if states.contains(&EvidenceOutcome::Unknown) || conflicts {
+        EvidenceOutcome::Unknown
+    } else if states.contains(&EvidenceOutcome::Unstable) {
+        EvidenceOutcome::Unstable
+    } else if states.contains(&EvidenceOutcome::Failed) {
+        EvidenceOutcome::Failed
+    } else if states.contains(&EvidenceOutcome::Missing)
+        || states.is_empty()
+        || missing
+        || low_count
+    {
+        EvidenceOutcome::Missing
+    } else {
+        EvidenceOutcome::Satisfied
+    }
+}
+
+/// Interprets executable payloads over complete frozen selections and actual minima.
+/// All three kinds share exact subject/case retries and conjunctive required-source
+/// semantics. Claimed totals, zero exits, repeated transport and later passing retries
+/// cannot manufacture count eligibility, independent trust or structural facts.
+pub fn assess_executable_selections<'a>(
+    universe: &crate::RequiredUniverse,
+    expected: &[crate::CompleteCoverageExpectation],
+    candidates: &[crate::CompleteEvidenceCandidate<'a>],
+) -> Result<ExecutableSelectionReport<'a>, ExecutableSelectionError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let history = assess_campaign_retry_history(universe, expected, candidates)
+        .map_err(ExecutableSelectionError::History)?;
+    if expected.iter().any(|v| {
+        !matches!(
+            v.selection.kind(),
+            eqm_domain::EvidenceKind::Test
+                | eqm_domain::EvidenceKind::Snapshot
+                | eqm_domain::EvidenceKind::StructuralCheck
+        )
+    }) {
+        return Err(ExecutableSelectionError::Kind);
+    }
+    let structural = expected
+        .iter()
+        .any(|v| v.selection.kind() == eqm_domain::EvidenceKind::StructuralCheck);
+    let mut cases = BTreeMap::new();
+    let mut by_case: BTreeMap<eqm_domain::LogicalCaseId, Vec<EvidenceOutcome>> = BTreeMap::new();
+    let mut reasons = BTreeSet::new();
+    for (case, group) in history.histories() {
+        let mut case_reasons =
+            BTreeSet::from([ExecutableSelectionReason::IndependentVerificationRequired]);
+        if structural {
+            case_reasons.insert(ExecutableSelectionReason::StructuralFactsRequired);
+        }
+        let mut count_missing = false;
+        for result in group.attempts().values().flat_map(BTreeMap::values) {
+            let execution = match result.payload() {
+                EvidencePayload::Test(p)
+                | EvidencePayload::Snapshot(p)
+                | EvidencePayload::StructuralCheck(p) => p,
+                EvidencePayload::StaticInventory { .. }
+                | EvidencePayload::RuntimeSnapshot { .. }
+                | EvidencePayload::ManualReview { .. }
+                | EvidencePayload::ReleaseRecord { .. } => {
+                    return Err(ExecutableSelectionError::Kind);
+                }
+            };
+            if !execution.counts_match_outcomes() {
+                return Err(ExecutableSelectionError::CountOutcomeContradiction);
+            }
+            let counts = execution.counts();
+            for (present, reason) in [
+                (
+                    counts.selected == 0,
+                    ExecutableSelectionReason::ZeroSelection,
+                ),
+                (
+                    counts.passed == 0,
+                    ExecutableSelectionReason::NoPassingCount,
+                ),
+                (counts.failed > 0, ExecutableSelectionReason::FailedCount),
+                (counts.skipped > 0, ExecutableSelectionReason::SkippedCount),
+                (
+                    counts.filtered > 0,
+                    ExecutableSelectionReason::FilteredCount,
+                ),
+                (
+                    counts.quarantined > 0,
+                    ExecutableSelectionReason::QuarantinedCount,
+                ),
+            ] {
+                if present {
+                    case_reasons.insert(reason);
+                }
+            }
+            count_missing |= counts.selected == 0
+                || counts.passed == 0
+                || counts.skipped > 0
+                || counts.filtered > 0
+                || counts.quarantined > 0;
+            for attempt in execution.attempts() {
+                case_reasons.insert(ExecutableSelectionReason::Terminal(attempt.outcome()));
+            }
+        }
+        if group
+            .reasons()
+            .contains(&CampaignRetryReason::ImmutableConflict)
+        {
+            case_reasons.insert(ExecutableSelectionReason::ImmutableConflict);
+        }
+        let outcome = match group.state() {
+            CampaignRetryState::Unknown => EvidenceOutcome::Unknown,
+            CampaignRetryState::Unstable => EvidenceOutcome::Unstable,
+            CampaignRetryState::Failed => EvidenceOutcome::Failed,
+            CampaignRetryState::Missing => EvidenceOutcome::Missing,
+            CampaignRetryState::Passed => {
+                if count_missing {
+                    EvidenceOutcome::Missing
+                } else {
+                    EvidenceOutcome::Satisfied
+                }
+            }
+            CampaignRetryState::PendingKindEvaluation => {
+                return Err(ExecutableSelectionError::Kind);
+            }
+        };
+        by_case
+            .entry(case.logical_case.clone())
+            .or_default()
+            .push(outcome);
+        reasons.extend(case_reasons.iter().cloned());
+        cases.insert(
+            case.clone(),
+            ExecutableCaseEvaluation {
+                outcome,
+                reasons: case_reasons,
+            },
+        );
+    }
+    for reason in history.reasons() {
+        match reason {
+            CampaignRetryReason::MissingSelectedCase(source, case) => {
+                reasons.insert(ExecutableSelectionReason::MissingSelectedCase(
+                    source.clone(),
+                    case.clone(),
+                ));
+            }
+            CampaignRetryReason::ImmutableConflict => {
+                reasons.insert(ExecutableSelectionReason::ImmutableConflict);
+            }
+            CampaignRetryReason::Terminal(_) | CampaignRetryReason::PendingKind(_) => {}
+        }
+    }
+    let passing_cases = complete_passing_cases(&history, by_case);
+    let low_count = u64::try_from(passing_cases.len()).unwrap_or(u64::MAX)
+        < history.constraints().effective_minimum().get();
+    if low_count {
+        reasons.insert(ExecutableSelectionReason::InsufficientPassingCases);
+    }
+    let states = cases.values().map(|c| c.outcome).collect::<Vec<_>>();
+    let outcome = complete_outcome_summary(
+        &states,
+        reasons.contains(&ExecutableSelectionReason::ImmutableConflict),
+        reasons
+            .iter()
+            .any(|r| matches!(r, ExecutableSelectionReason::MissingSelectedCase(..))),
+        low_count,
+    );
+    let acceptance = if cases.is_empty() {
+        outcome
+    } else {
+        EvidenceOutcome::Unknown
+    };
+    Ok(ExecutableSelectionReport {
+        history,
+        cases,
+        passing_cases,
+        outcome,
+        acceptance,
+        reasons,
+    })
 }

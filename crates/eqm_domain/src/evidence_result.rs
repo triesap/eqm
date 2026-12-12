@@ -462,6 +462,20 @@ impl ExecutionPayload {
         })
     }
 
+    /// Checks the existing strict admission count/outcome consistency contract.
+    /// Presence flags describe claims, never independently eligible logical units.
+    #[must_use]
+    pub fn counts_match_outcomes(&self) -> bool {
+        let counts = self.counts;
+        let present =
+            |outcome: AttemptOutcome| self.attempts.iter().any(|item| item.outcome() == outcome);
+        (counts.passed > 0) == present(AttemptOutcome::Passed)
+            && (counts.failed > 0) == present(AttemptOutcome::Failed)
+            && (counts.skipped > 0) == present(AttemptOutcome::Skipped)
+            && (counts.filtered > 0) == present(AttemptOutcome::Filtered)
+            && (counts.quarantined > 0) == present(AttemptOutcome::Quarantined)
+    }
+
     /// Aggregates retries and counts without erasing failure history.
     #[must_use]
     pub fn aggregate(&self, minimum: PositiveCount) -> AttemptAggregate {
@@ -1629,6 +1643,92 @@ mod tests {
             lineage.validate_against(&run_variant, &expected),
             Err(EvidenceResultBuildError::RunMismatch)
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod execution_count_consistency_tests {
+    use super::*;
+    use std::error::Error;
+    #[test]
+    fn frozen_count_presence_contract_preserves_retries_and_rejects_ghost_claims()
+    -> Result<(), Box<dyn Error>> {
+        let start = "2026-08-07T12:00:00Z".parse()?;
+        let end = "2026-08-07T12:00:01Z".parse()?;
+        let rows = [
+            (
+                vec![AttemptOutcome::Passed],
+                EvidenceCounts::new(1, 1, 0, 0, 0, 0)?,
+                true,
+            ),
+            (
+                vec![AttemptOutcome::Passed, AttemptOutcome::Passed],
+                EvidenceCounts::new(1, 1, 0, 0, 0, 0)?,
+                true,
+            ),
+            (
+                vec![AttemptOutcome::Failed, AttemptOutcome::Passed],
+                EvidenceCounts::new(2, 1, 1, 0, 0, 0)?,
+                true,
+            ),
+            (
+                vec![AttemptOutcome::Failed, AttemptOutcome::Passed],
+                EvidenceCounts::new(1, 1, 0, 0, 0, 0)?,
+                false,
+            ),
+            (
+                vec![AttemptOutcome::Skipped],
+                EvidenceCounts::new(1, 1, 0, 0, 0, 0)?,
+                false,
+            ),
+            (
+                vec![AttemptOutcome::Passed],
+                EvidenceCounts::new(2, 1, 0, 1, 0, 0)?,
+                false,
+            ),
+            (
+                vec![AttemptOutcome::Passed],
+                EvidenceCounts::new(2, 1, 0, 0, 1, 0)?,
+                false,
+            ),
+            (
+                vec![AttemptOutcome::Passed],
+                EvidenceCounts::new(2, 1, 0, 0, 0, 1)?,
+                false,
+            ),
+            (
+                vec![AttemptOutcome::TimedOut],
+                EvidenceCounts::new(0, 0, 0, 0, 0, 0)?,
+                true,
+            ),
+            (
+                vec![AttemptOutcome::TimedOut],
+                EvidenceCounts::new(1, 0, 1, 0, 0, 0)?,
+                false,
+            ),
+        ];
+        for (outcomes, counts, expected) in rows {
+            let attempts = outcomes
+                .iter()
+                .enumerate()
+                .map(|(i, outcome)| -> Result<_, Box<dyn Error>> {
+                    Ok(EvidenceAttempt::new(
+                        PositiveCount::new(i as u64 + 1)?,
+                        *outcome,
+                        start,
+                        end,
+                        None,
+                    )?)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let payload = ExecutionPayload::new(attempts, counts, start, end)?;
+            assert_eq!(
+                payload.counts_match_outcomes(),
+                expected,
+                "{outcomes:?} {counts:?}"
+            );
+        }
         Ok(())
     }
 }

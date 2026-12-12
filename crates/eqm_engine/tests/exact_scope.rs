@@ -269,9 +269,6 @@ fn coverage_assertion(
     outcome: eqm_domain::AttemptOutcome,
 ) -> Result<eqm_domain::EvidenceResult, Box<dyn Error>> {
     use eqm_domain::*;
-    let base = &expected.structural;
-    let start: UtcInstant = "2026-01-02T03:00:00Z".parse()?;
-    let finish: UtcInstant = "2026-01-02T03:00:01Z".parse()?;
     let counts = EvidenceCounts::new(
         1,
         u64::from(outcome == AttemptOutcome::Passed),
@@ -280,6 +277,19 @@ fn coverage_assertion(
         0,
         0,
     )?;
+    coverage_assertion_with_counts(expected, identity, outcome, counts)
+}
+
+fn coverage_assertion_with_counts(
+    expected: &eqm_engine::CompleteCoverageExpectation,
+    identity: eqm_domain::SemanticEvidenceDigest,
+    outcome: eqm_domain::AttemptOutcome,
+    counts: eqm_domain::EvidenceCounts,
+) -> Result<eqm_domain::EvidenceResult, Box<dyn Error>> {
+    use eqm_domain::*;
+    let base = &expected.structural;
+    let start: UtcInstant = "2026-01-02T03:00:00Z".parse()?;
+    let finish: UtcInstant = "2026-01-02T03:00:01Z".parse()?;
     let execution = ExecutionPayload::new(
         vec![EvidenceAttempt::new(
             PositiveCount::new(1)?,
@@ -2558,6 +2568,83 @@ fn checked_retry_history_work_is_cumulative_and_never_truncated() -> Result<(), 
             assert_eq!(report.constraints().capacity(), 1);
         } else {
             assert_eq!(report, Err(CampaignRetryError::WorkLimitExceeded));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_executable_selection_rejects_matched_count_contradictions_and_retains_rejected_audit()
+-> Result<(), Box<dyn Error>> {
+    use eqm_domain::{AttemptOutcome, EvidenceCounts, SemanticEvidenceDigest, Sha256Digest};
+    use eqm_engine::{
+        EvidenceOutcome, ExecutableSelectionError, assess_executable_selections,
+        bind_expected_selections,
+    };
+    for provider in [false, true] {
+        let (_root, fixture, universe) = checked_count_coverage_fixture(provider)?;
+        let expected = vec![fixture.expected.clone()];
+        let universe = bind_expected_selections(
+            universe,
+            BTreeMap::from([(
+                fixture.expected.coordinate.clone(),
+                vec![fixture.expected.selection.clone()],
+            )]),
+        )?;
+        let baseline = assess_executable_selections(&universe, &expected, &[fixture.candidate()])?;
+        assert_eq!(baseline.outcome(), EvidenceOutcome::Satisfied);
+        assert_eq!(baseline.acceptance(), EvidenceOutcome::Unknown);
+        assert_eq!(baseline.passing_cases().len(), 1);
+        for (outcome, counts) in [
+            (
+                AttemptOutcome::Passed,
+                EvidenceCounts::new(0, 0, 0, 0, 0, 0)?,
+            ),
+            (
+                AttemptOutcome::Failed,
+                EvidenceCounts::new(1, 1, 0, 0, 0, 0)?,
+            ),
+            (
+                AttemptOutcome::Passed,
+                EvidenceCounts::new(2, 1, 0, 1, 0, 0)?,
+            ),
+            (
+                AttemptOutcome::Passed,
+                EvidenceCounts::new(2, 1, 0, 0, 1, 0)?,
+            ),
+            (
+                AttemptOutcome::Passed,
+                EvidenceCounts::new(2, 1, 0, 0, 0, 1)?,
+            ),
+        ] {
+            let id =
+                SemanticEvidenceDigest::hash_content(b"synthetic contradictory count assertion");
+            let invalid = coverage_assertion_with_counts(&fixture.expected, id, outcome, counts)?;
+            let mut candidate = fixture.candidate();
+            candidate.delivery.result = &invalid;
+            candidate.delivery.semantic_identity = id;
+            assert!(matches!(
+                assess_executable_selections(&universe, &expected, &[candidate]),
+                Err(ExecutableSelectionError::CountOutcomeContradiction)
+            ));
+            let mut foreign = fixture.expected.clone();
+            foreign.structural.policy_digest =
+                Sha256Digest::hash_content(b"synthetic foreign policy");
+            let rejected_result = coverage_assertion_with_counts(&foreign, id, outcome, counts)?;
+            candidate.delivery.result = &rejected_result;
+            let audited = assess_executable_selections(
+                &universe,
+                &expected,
+                &[candidate, fixture.candidate()],
+            )?;
+            assert_eq!(audited.outcome(), baseline.outcome());
+            assert_eq!(audited.passing_cases(), baseline.passing_cases());
+            assert!(
+                !audited.history().constraints().observations().matching()
+                    [fixture.expected.selection.source()]
+                .rejected()
+                .is_empty()
+            );
         }
     }
     Ok(())

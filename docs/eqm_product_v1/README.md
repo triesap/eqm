@@ -1,9 +1,13 @@
 # eqm_product_v1 — implementation handoff
 
-**Status:** revision 2 owner-approved execution scope; all implementation steps pending.
+**Status:** revision 2 owner-approved execution scope, with implementation in progress.
+Current acceptance and the exact continuation checkpoint are recorded in
+[the live ledger](implementation/progress.json) and
+[implementation status](implementation/STATUS.md). Package-creation statements
+below describe the original delivery, not current implementation progress.
 **Prepared:** 2026-09-26. **Repository baseline:** `triesap/eqm`, `master`, `7c8293837c09c627489cdf244a2fbd97b60aa8ed`.
 
-Start with [PROMPT.md](PROMPT.md). It directs an agent to a safe repository preflight and then the first pending commit. The complete ordered plan is [implementation/COMMIT_SEQUENCE.md](implementation/COMMIT_SEQUENCE.md); smaller chapter copies in `implementation/sequence/` and `implementation/steps.json` support selective loading. Do not run hundreds of commits as an unattended unreviewed batch.
+For continuation, start with repository instructions, `docs/agent-context.md`, the live ledger, and the current amendment in [implementation/COMMIT_SEQUENCE.md](implementation/COMMIT_SEQUENCE.md). [PROMPT.md](PROMPT.md) preserves the initial package-admission prompt; do not repeat initial admission or restart at S001. Smaller chapter copies in `implementation/sequence/` and `implementation/steps.json` support selective loading. Preserve every independent review and acceptance gate.
 
 ## Contract stack
 

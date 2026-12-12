@@ -1,5 +1,13 @@
 # Initial prompt for Codex — eqm_product_v1
 
+This is the historical package-admission prompt. For an existing checkout,
+read repository instructions and `docs/agent-context.md`, then resume the exact
+checkpoint in `implementation/progress.json` under the current governing
+`implementation/COMMIT_SEQUENCE.md` amendment. Initial outside-checkout package
+staging and the pre-S001 baseline below are not continuation prerequisites.
+Historical role allocations and progress are superseded by the governing
+amendment and live ledger; the original requirements and acceptance gates remain.
+
 You are implementing the approved `eqm_product_v1` specification in `https://github.com/triesap/eqm`. Continue the existing Rust codebase rather than rewriting it. The reviewed baseline is `7c8293837c09c627489cdf244a2fbd97b60aa8ed` on `master`, dated 2026-08-09; revalidate against the actual checkout. This package is the context source; the original chat is unnecessary.
 
 ## Build objective and boundaries

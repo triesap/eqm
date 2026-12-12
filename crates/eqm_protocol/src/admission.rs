@@ -526,15 +526,6 @@ fn requirements_belong_to_unit(requirements: &BTreeSet<FullRequirementId>, unit:
     })
 }
 
-fn counts_match_outcomes(counts: EvidenceCounts, attempts: &[EvidenceAttempt]) -> bool {
-    let present = |outcome: AttemptOutcome| attempts.iter().any(|item| item.outcome() == outcome);
-    (counts.passed > 0) == present(AttemptOutcome::Passed)
-        && (counts.failed > 0) == present(AttemptOutcome::Failed)
-        && (counts.skipped > 0) == present(AttemptOutcome::Skipped)
-        && (counts.filtered > 0) == present(AttemptOutcome::Filtered)
-        && (counts.quarantined > 0) == present(AttemptOutcome::Quarantined)
-}
-
 /// Requires each numbered retry to begin at or after the preceding retry's
 /// finish. Equal boundaries are allowed; the comparison preserves nanoseconds.
 fn retries_are_ordered(attempts: &[EvidenceAttempt]) -> bool {
@@ -674,7 +665,7 @@ pub fn admit_evidence(
         return Err(EvidenceAdmissionError::ReleaseReferenceMismatch);
     }
     if let Some(attempted) = execution_of(&admitted_payload) {
-        if !counts_match_outcomes(attempted.counts(), attempted.attempts()) {
+        if !attempted.counts_match_outcomes() {
             return Err(EvidenceAdmissionError::CountOutcomeContradiction);
         }
         if !retries_are_ordered(attempted.attempts()) {

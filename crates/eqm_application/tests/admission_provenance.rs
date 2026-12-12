@@ -3569,6 +3569,43 @@ fn actual_all_kind_count_constraints_preserve_one_unit_and_independent_prerequis
                     ))
                 ));
             }
+            if matches!(
+                kind,
+                EvidenceKind::Test | EvidenceKind::Snapshot | EvidenceKind::StructuralCheck
+            ) {
+                let executable = eqm_application::assess_admitted_executable_selections(
+                    &prepared,
+                    &expected,
+                    &[delivery; 10],
+                )?;
+                assert_eq!(executable.passing_cases().len(), 1);
+                assert_eq!(
+                    executable.outcome(),
+                    if minimum == 1 {
+                        eqm_engine::EvidenceOutcome::Satisfied
+                    } else {
+                        eqm_engine::EvidenceOutcome::Missing
+                    }
+                );
+                assert_eq!(
+                    executable.acceptance(),
+                    eqm_engine::EvidenceOutcome::Unknown
+                );
+                assert_eq!(executable.history().constraints(), &report);
+            } else {
+                assert!(matches!(
+                    eqm_application::assess_admitted_executable_selections(
+                        &prepared,
+                        &expected,
+                        &[delivery]
+                    ),
+                    Err(
+                        eqm_application::AdmittedExecutableSelectionError::Executable(
+                            eqm_engine::ExecutableSelectionError::Kind
+                        )
+                    )
+                ));
+            }
             let history = eqm_application::assess_admitted_campaign_retry_history(
                 &prepared,
                 &expected,
@@ -4152,6 +4189,27 @@ fn actual_selected_campaign_retry_history_preserves_case_conjunction_and_reasons
     let internal_history =
         assess_admitted_campaign_retry_history(&prepared, &expected, &[delivery])?;
     assert_eq!(internal_history.state(), State::Unstable);
+    let executable =
+        eqm_application::assess_admitted_executable_selections(&prepared, &expected, &[delivery])?;
+    assert_eq!(executable.outcome(), eqm_engine::EvidenceOutcome::Unstable);
+    assert_eq!(
+        executable.acceptance(),
+        eqm_engine::EvidenceOutcome::Unknown
+    );
+    assert!(executable.passing_cases().is_empty());
+    assert_eq!(executable.history(), &internal_history);
+    for reason in [
+        eqm_engine::ExecutableSelectionReason::FailedCount,
+        eqm_engine::ExecutableSelectionReason::Terminal(AttemptOutcome::Failed),
+        eqm_engine::ExecutableSelectionReason::Terminal(AttemptOutcome::Passed),
+        eqm_engine::ExecutableSelectionReason::MissingSelectedCase(
+            selection.source().clone(),
+            cases[1].clone(),
+        ),
+    ] {
+        assert!(executable.reasons().contains(&reason));
+    }
+
     assert_eq!(internal_history.constraints().capacity(), 1);
     assert!(
         internal_history
@@ -4794,6 +4852,635 @@ fn actual_manual_review_sources_require_complete_slots_without_principal_claim_c
         ));
         assert!(
             assess_admitted_manual_reviews(&prepared, &expected[..1], &[first_delivery]).is_err()
+        );
+        assert_eq!(file_snapshot(repository.path())?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn actual_executable_selections_preserve_all_required_cases_and_count_reasons()
+-> Result<(), Box<dyn Error>> {
+    use eqm_application::{CompleteEvidenceDelivery, assess_admitted_executable_selections};
+    use eqm_domain::{AttemptId, AttemptOutcome};
+    use eqm_engine::{
+        CompleteCoverageExpectation, EvidenceOutcome as State, ExecutableSelectionReason as Reason,
+    };
+    for kind in [
+        EvidenceKind::Test,
+        EvidenceKind::Snapshot,
+        EvidenceKind::StructuralCheck,
+    ] {
+        for minimum in [1, 2] {
+            let repository = kind_fixture(kind)?;
+            let policy = repository
+                .path()
+                .join("eqm/policies/consumer.critical_flow.toml");
+            fs::write(
+                &policy,
+                fs::read_to_string(&policy)?
+                    .replace("minimum_count = 1", &format!("minimum_count = {minimum}")),
+            )?;
+            let session = session_for(repository.path())?;
+            let provenance = projections(&session)?;
+            let (template, context) = record_for_kind(&provenance, kind)?;
+            let cases = vec![
+                LogicalCaseId::new("case.executable_a")?,
+                LogicalCaseId::new("case.executable_b")?,
+            ];
+            let (prepared, key, selection) = prepared_coordinates_with_selection(
+                &session,
+                "eu",
+                None,
+                cases.clone(),
+                vec![],
+                false,
+            )?;
+            let identity = prepared.identities().get(&key).ok_or("identity")?.digest();
+            let spec = EvidenceSpecId::new("identifier_behavior")?;
+            let expected = vec![CompleteCoverageExpectation {
+                structural: coverage_context(&context, &spec),
+                coordinate: key.clone(),
+                identity,
+                selection: selection.clone(),
+                subjects: None,
+            }];
+            let receipt = SelectorText::new("receipt.executable.selection")?;
+            let before = file_snapshot(repository.path())?;
+            let rows = [
+                (
+                    vec![(0, "first", "passed"), (1, "first", "passed")],
+                    State::Satisfied,
+                    2,
+                ),
+                (
+                    vec![(0, "first", "failed"), (1, "first", "passed")],
+                    State::Failed,
+                    1,
+                ),
+                (
+                    vec![
+                        (0, "first", "failed"),
+                        (0, "retry", "passed"),
+                        (1, "first", "passed"),
+                    ],
+                    State::Unstable,
+                    1,
+                ),
+                (
+                    vec![
+                        (0, "first", "failed"),
+                        (0, "first", "passed"),
+                        (1, "first", "passed"),
+                    ],
+                    State::Unknown,
+                    1,
+                ),
+                (
+                    vec![(0, "first", "timed_out"), (1, "first", "passed")],
+                    State::Unknown,
+                    1,
+                ),
+                (
+                    vec![(0, "first", "cancelled"), (1, "first", "passed")],
+                    State::Unknown,
+                    1,
+                ),
+                (
+                    vec![(0, "first", "error"), (1, "first", "passed")],
+                    State::Unknown,
+                    1,
+                ),
+                (
+                    vec![(0, "first", "skipped"), (1, "first", "passed")],
+                    State::Missing,
+                    1,
+                ),
+                (
+                    vec![(0, "first", "filtered"), (1, "first", "passed")],
+                    State::Missing,
+                    1,
+                ),
+                (
+                    vec![(0, "first", "quarantined"), (1, "first", "passed")],
+                    State::Missing,
+                    1,
+                ),
+                (vec![(0, "first", "passed")], State::Missing, 1),
+                (vec![], State::Missing, 0),
+            ];
+            for (row, literal, passing) in rows {
+                let mut admissions = Vec::new();
+                for (case, attempt_name, outcome) in &row {
+                    let mut value = template.clone();
+                    let payload = match &mut value.payload {
+                        EvidencePayloadV2Dto::Test { execution }
+                        | EvidencePayloadV2Dto::Snapshot { execution }
+                        | EvidencePayloadV2Dto::StructuralCheck { execution } => execution,
+                        _ => return Err("executable payload".into()),
+                    };
+                    payload.attempts[0].outcome = (*outcome).to_owned();
+                    payload.counts.passed = WireUint::new(u64::from(*outcome == "passed"));
+                    payload.counts.failed = WireUint::new(u64::from(*outcome == "failed"));
+                    payload.counts.skipped = WireUint::new(u64::from(*outcome == "skipped"));
+                    payload.counts.filtered = WireUint::new(u64::from(*outcome == "filtered"));
+                    payload.counts.quarantined =
+                        WireUint::new(u64::from(*outcome == "quarantined"));
+                    payload.counts.selected = WireUint::new(u64::from(matches!(
+                        *outcome,
+                        "passed" | "failed" | "skipped" | "filtered" | "quarantined"
+                    )));
+                    let checked = seal(value)?;
+                    let attempt = AttemptId::new(format!("attempt.{attempt_name}"))?;
+                    let selected = EvidenceLineage::from_parts(EvidenceLineageParts {
+                        plan: Some(selection.source().plan.clone()),
+                        campaign: Some(selection.source().campaign.clone()),
+                        run: Some(RunId::new(format!("run.{attempt_name}"))?),
+                        logical_case: Some(cases[*case].clone()),
+                        attempt: Some(attempt.clone()),
+                    })?;
+                    let execution = EvidenceExecution::new(
+                        selected.run().clone(),
+                        cases[*case].clone(),
+                        vec![attempt],
+                    )?;
+                    admissions.push(admit_evidence_bytes(
+                        checked.raw_bytes(),
+                        &selected,
+                        &execution,
+                        &context,
+                    )?);
+                }
+                let deliveries = admissions
+                    .iter()
+                    .map(|admitted| CompleteEvidenceDelivery {
+                        delivery: AdmittedEvidenceDelivery {
+                            admitted,
+                            evidence_spec_id: &spec,
+                            provenance: &receipt,
+                        },
+                        coordinate: Some(&key),
+                        identity: Some(identity),
+                        subjects: None,
+                    })
+                    .collect::<Vec<_>>();
+                let report =
+                    assess_admitted_executable_selections(&prepared, &expected, &deliveries)?;
+                assert_eq!(report.outcome(), literal, "{kind} {row:?}");
+                assert_eq!(report.passing_cases().len(), passing, "{kind} {row:?}");
+                assert_eq!(
+                    report.history().constraints().effective_minimum().get(),
+                    minimum
+                );
+                assert_eq!(
+                    report.acceptance(),
+                    if row.is_empty() {
+                        State::Missing
+                    } else {
+                        State::Unknown
+                    }
+                );
+                assert_eq!(
+                    report
+                        .reasons()
+                        .contains(&Reason::IndependentVerificationRequired),
+                    !row.is_empty()
+                );
+                assert_eq!(
+                    report.reasons().contains(&Reason::StructuralFactsRequired),
+                    kind == EvidenceKind::StructuralCheck && !row.is_empty()
+                );
+                assert_eq!(
+                    report.reasons().contains(&Reason::InsufficientPassingCases),
+                    passing < minimum as usize
+                );
+                let literal_terminal = row
+                    .iter()
+                    .map(|(_, _, outcome)| outcome.parse::<AttemptOutcome>())
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                let actual_terminal = report
+                    .reasons()
+                    .iter()
+                    .filter_map(|r| {
+                        if let Reason::Terminal(o) = r {
+                            Some(*o)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(actual_terminal, literal_terminal);
+                for (flag, reason) in [
+                    ("failed", Reason::FailedCount),
+                    ("skipped", Reason::SkippedCount),
+                    ("filtered", Reason::FilteredCount),
+                    ("quarantined", Reason::QuarantinedCount),
+                ] {
+                    assert_eq!(
+                        report.reasons().contains(&reason),
+                        row.iter().any(|(_, _, outcome)| *outcome == flag)
+                    );
+                }
+                let unknown_row = row
+                    .iter()
+                    .any(|(_, _, outcome)| matches!(*outcome, "timed_out" | "cancelled" | "error"));
+                assert_eq!(
+                    report.reasons().contains(&Reason::ZeroSelection),
+                    unknown_row
+                );
+                if literal == State::Unknown && !unknown_row {
+                    assert!(report.reasons().contains(&Reason::ImmutableConflict));
+                }
+                let mut repeated = deliveries.clone();
+                repeated.reverse();
+                repeated.extend(deliveries.iter().copied());
+                assert_eq!(
+                    assess_admitted_executable_selections(&prepared, &expected, &repeated)?,
+                    report
+                );
+                if row.len() == 1 {
+                    assert!(report.reasons().contains(&Reason::MissingSelectedCase(
+                        selection.source().clone(),
+                        cases[1].clone()
+                    )));
+                }
+                assert_eq!(file_snapshot(repository.path())?, before);
+            }
+            // Larger raw counts never become independent declared logical cases.
+            let (single_prepared, single_key, single_selection) =
+                prepared_coordinates_with_selection(
+                    &session,
+                    "eu",
+                    None,
+                    vec![lineage()?.logical_case().clone()],
+                    vec![],
+                    false,
+                )?;
+            let single_identity = single_prepared
+                .identities()
+                .get(&single_key)
+                .ok_or("single identity")?
+                .digest();
+            let single_expected = vec![CompleteCoverageExpectation {
+                structural: coverage_context(&context, &spec),
+                coordinate: single_key.clone(),
+                identity: single_identity,
+                selection: single_selection,
+                subjects: None,
+            }];
+            let mut larger = template.clone();
+            let payload = match &mut larger.payload {
+                EvidencePayloadV2Dto::Test { execution }
+                | EvidencePayloadV2Dto::Snapshot { execution }
+                | EvidencePayloadV2Dto::StructuralCheck { execution } => execution,
+                _ => return Err("executable payload".into()),
+            };
+            payload.counts.selected = WireUint::new(50);
+            payload.counts.passed = WireUint::new(50);
+            let checked = seal(larger)?;
+            let admitted =
+                admit_evidence_bytes(checked.raw_bytes(), &lineage()?, &execution()?, &context)?;
+            let delivery = CompleteEvidenceDelivery {
+                delivery: AdmittedEvidenceDelivery {
+                    admitted: &admitted,
+                    evidence_spec_id: &spec,
+                    provenance: &receipt,
+                },
+                coordinate: Some(&single_key),
+                identity: Some(single_identity),
+                subjects: None,
+            };
+            let report = assess_admitted_executable_selections(
+                &single_prepared,
+                &single_expected,
+                &[delivery; 10],
+            )?;
+            assert_eq!(report.passing_cases().len(), 1);
+            assert_eq!(
+                report.outcome(),
+                if minimum == 1 {
+                    State::Satisfied
+                } else {
+                    State::Missing
+                }
+            );
+            assert_eq!(report.acceptance(), State::Unknown);
+            let mut substituted = single_expected.clone();
+            substituted[0].identity = identity;
+            assert!(matches!(
+                assess_admitted_executable_selections(&single_prepared, &substituted, &[delivery]),
+                Err(eqm_application::AdmittedExecutableSelectionError::Context(
+                    eqm_application::AdmittedCountConstraintError::FrozenContext
+                ))
+            ));
+            assert!(
+                assess_admitted_executable_selections(&single_prepared, &[], &[delivery]).is_err()
+            );
+            // Arithmetically valid but contradictory required payloads reject actual admission.
+            for (outcome, passed, failed, skipped, filtered, quarantined) in [
+                ("passed", 0, 0, 0, 0, 0),
+                ("failed", 1, 0, 0, 0, 0),
+                ("skipped", 1, 0, 0, 0, 0),
+                ("passed", 1, 0, 1, 0, 0),
+                ("passed", 1, 0, 0, 1, 0),
+                ("passed", 1, 0, 0, 0, 1),
+            ] {
+                let mut invalid = template.clone();
+                let payload = match &mut invalid.payload {
+                    EvidencePayloadV2Dto::Test { execution }
+                    | EvidencePayloadV2Dto::Snapshot { execution }
+                    | EvidencePayloadV2Dto::StructuralCheck { execution } => execution,
+                    _ => return Err("executable payload".into()),
+                };
+                payload.attempts[0].outcome = outcome.to_owned();
+                payload.counts = CountsV2Dto {
+                    selected: WireUint::new(passed + failed + skipped + filtered + quarantined),
+                    passed: WireUint::new(passed),
+                    failed: WireUint::new(failed),
+                    skipped: WireUint::new(skipped),
+                    filtered: WireUint::new(filtered),
+                    quarantined: WireUint::new(quarantined),
+                };
+                let checked = seal(invalid)?;
+                assert!(matches!(
+                    admit_evidence_bytes(checked.raw_bytes(), &lineage()?, &execution()?, &context),
+                    Err(EvidenceConversionError::Admission(
+                        EvidenceAdmissionError::CountOutcomeContradiction
+                    ))
+                ));
+                let unresolved = assess_admitted_executable_selections(&prepared, &expected, &[])?;
+                assert_eq!(unresolved.outcome(), State::Missing);
+                assert!(unresolved.passing_cases().is_empty());
+            }
+            assert_eq!(file_snapshot(repository.path())?, before);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn actual_executable_sources_require_complete_cases_without_copy_credit()
+-> Result<(), Box<dyn Error>> {
+    use eqm_application::{CompleteEvidenceDelivery, assess_admitted_executable_selections};
+    use eqm_domain::{ExpectedSelectionManifest, SelectionCountUnit};
+    use eqm_engine::{
+        CompleteCoverageExpectation, EvidenceOutcome as State, ExecutableSelectionReason as Reason,
+    };
+    for minimum in [1, 2] {
+        let repository = kind_fixture(EvidenceKind::Test)?;
+        let policy = repository
+            .path()
+            .join("eqm/policies/consumer.critical_flow.toml");
+        fs::write(
+            &policy,
+            fs::read_to_string(&policy)?
+                .replace("minimum_count = 1", &format!("minimum_count = {minimum}")),
+        )?;
+        let path = repository
+            .path()
+            .join("eqm/bindings/android.auth_signup.toml");
+        let mut text = fs::read_to_string(&path)?;
+        text.push_str(
+            r#"
+[[evidence]]
+id = "second_execution"
+kind = "test"
+requirements = ["account.create.signup.identifier#email_default"]
+facets = ["behavior"]
+runner = "runner.android"
+[evidence.selector]
+kind = "test"
+framework = "junit"
+test_id = "secondExactSelector"
+"#,
+        );
+        fs::write(&path, text)?;
+        let session = session_for(repository.path())?;
+        let original = projections(&session)?;
+        let (_, key, first_selection) = prepared_coordinates_with_selection(
+            &session,
+            "eu",
+            None,
+            vec![lineage()?.logical_case().clone()],
+            vec![],
+            false,
+        )?;
+        let first_spec = EvidenceSpecId::new("identifier_behavior")?;
+        let second_spec = EvidenceSpecId::new("second_execution")?;
+        let binding = session
+            .finalized()
+            .graph()
+            .bindings()
+            .get(&BindingId::new("binding.android.auth_signup")?)
+            .ok_or("binding")?;
+        let mut second_provenance = original.clone();
+        second_provenance.evidence_spec_digest = canonicalize_evidence_spec_v2(
+            binding.evidence().get(&second_spec).ok_or("second spec")?,
+        )?
+        .digest();
+        let mut second_source = first_selection.source().clone();
+        second_source.specification = second_spec.clone();
+        second_source.specification_digest = second_provenance.evidence_spec_digest;
+        let second_selection = ExpectedSelectionManifest::new(
+            second_source,
+            EvidenceKind::Test,
+            SelectionCountUnit::LogicalTestCase,
+            vec![lineage()?.logical_case().clone()],
+            vec![],
+            false,
+        )?;
+        // Freeze both required sources before admitting either assertion.
+        let prepared = prepared_multi_source_identities(
+            &session,
+            &key,
+            None,
+            vec![first_selection.clone(), second_selection.clone()],
+        )?;
+        let identity = prepared.identities().get(&key).ok_or("identity")?.digest();
+        let (first_value, first_context) = record_for_kind(&original, EvidenceKind::Test)?;
+        let (second_value, second_context) =
+            record_for_kind(&second_provenance, EvidenceKind::Test)?;
+        let expected = vec![
+            CompleteCoverageExpectation {
+                structural: coverage_context(&first_context, &first_spec),
+                coordinate: key.clone(),
+                identity,
+                selection: first_selection.clone(),
+                subjects: None,
+            },
+            CompleteCoverageExpectation {
+                structural: coverage_context(&second_context, &second_spec),
+                coordinate: key.clone(),
+                identity,
+                selection: second_selection.clone(),
+                subjects: None,
+            },
+        ];
+        let first_checked = seal(first_value.clone())?;
+        let second_checked = seal(second_value)?;
+        let first = admit_evidence_bytes(
+            first_checked.raw_bytes(),
+            &lineage()?,
+            &execution()?,
+            &first_context,
+        )?;
+        let second_attempt = eqm_domain::AttemptId::new("attempt.second_execution")?;
+        let second_lineage = EvidenceLineage::from_parts(EvidenceLineageParts {
+            plan: Some(lineage()?.plan().clone()),
+            campaign: Some(lineage()?.campaign().clone()),
+            run: Some(lineage()?.run().clone()),
+            logical_case: Some(lineage()?.logical_case().clone()),
+            attempt: Some(second_attempt.clone()),
+        })?;
+        let second = admit_evidence_bytes(
+            second_checked.raw_bytes(),
+            &second_lineage,
+            &EvidenceExecution::new(
+                second_lineage.run().clone(),
+                second_lineage.logical_case().clone(),
+                vec![second_attempt],
+            )?,
+            &second_context,
+        )?;
+        let receipt = SelectorText::new("receipt.execution.sources")?;
+        let first_delivery = CompleteEvidenceDelivery {
+            delivery: AdmittedEvidenceDelivery {
+                admitted: &first,
+                evidence_spec_id: &first_spec,
+                provenance: &receipt,
+            },
+            coordinate: Some(&key),
+            identity: Some(identity),
+            subjects: None,
+        };
+        let second_delivery = CompleteEvidenceDelivery {
+            delivery: AdmittedEvidenceDelivery {
+                admitted: &second,
+                evidence_spec_id: &second_spec,
+                provenance: &receipt,
+            },
+            ..first_delivery
+        };
+        let before = file_snapshot(repository.path())?;
+        let missing =
+            assess_admitted_executable_selections(&prepared, &expected, &[first_delivery; 10])?;
+        assert_eq!(missing.outcome(), State::Missing);
+        assert_eq!(missing.acceptance(), State::Unknown);
+        assert!(missing.passing_cases().is_empty());
+        assert!(missing.reasons().contains(&Reason::MissingSelectedCase(
+            second_selection.source().clone(),
+            lineage()?.logical_case().clone()
+        )));
+        let complete = assess_admitted_executable_selections(
+            &prepared,
+            &expected,
+            &[first_delivery, second_delivery],
+        )?;
+        assert_eq!(
+            complete.passing_cases(),
+            &BTreeSet::from([lineage()?.logical_case().clone()])
+        );
+        assert_eq!(
+            complete.outcome(),
+            if minimum == 1 {
+                State::Satisfied
+            } else {
+                State::Missing
+            }
+        );
+        assert_eq!(complete.acceptance(), State::Unknown);
+        assert!(
+            complete
+                .reasons()
+                .contains(&Reason::IndependentVerificationRequired)
+        );
+        let mut reversed_expected = expected.clone();
+        reversed_expected.reverse();
+        assert_eq!(
+            assess_admitted_executable_selections(
+                &prepared,
+                &reversed_expected,
+                &[
+                    second_delivery,
+                    first_delivery,
+                    second_delivery,
+                    first_delivery
+                ]
+            )?,
+            complete
+        );
+        // Rejected assertions remain raw audit and cannot poison the matched executable outcome.
+        let mut failed_value = first_value;
+        let EvidencePayloadV2Dto::Test { execution: payload } = &mut failed_value.payload else {
+            return Err("test payload".into());
+        };
+        payload.attempts[0].outcome = "failed".to_owned();
+        payload.counts.passed = WireUint::new(0);
+        payload.counts.failed = WireUint::new(1);
+        let failed_checked = seal(failed_value)?;
+        let failed = admit_evidence_bytes(
+            failed_checked.raw_bytes(),
+            &lineage()?,
+            &execution()?,
+            &first_context,
+        )?;
+        let failed_delivery = CompleteEvidenceDelivery {
+            delivery: AdmittedEvidenceDelivery {
+                admitted: &failed,
+                evidence_spec_id: &first_spec,
+                provenance: &receipt,
+            },
+            ..first_delivery
+        };
+        let foreign_identity =
+            eqm_domain::ObligationDigest::hash_content(b"synthetic foreign execution claim");
+        let rejected = CompleteEvidenceDelivery {
+            identity: Some(foreign_identity),
+            ..failed_delivery
+        };
+        let audited = assess_admitted_executable_selections(
+            &prepared,
+            &expected,
+            &[first_delivery, second_delivery, rejected],
+        )?;
+        assert_eq!(audited.outcome(), complete.outcome());
+        assert_eq!(audited.passing_cases(), complete.passing_cases());
+        assert!(
+            !audited
+                .reasons()
+                .contains(&Reason::Terminal(eqm_domain::AttemptOutcome::Failed))
+        );
+        assert!(
+            !audited.history().constraints().observations().matching()[first_selection.source()]
+                .rejected()
+                .is_empty()
+        );
+        let conflicted = assess_admitted_executable_selections(
+            &prepared,
+            &expected,
+            &[first_delivery, second_delivery, failed_delivery],
+        )?;
+        assert_eq!(conflicted.outcome(), State::Unknown);
+        assert!(conflicted.passing_cases().is_empty());
+        assert!(conflicted.reasons().contains(&Reason::ImmutableConflict));
+        assert!(matches!(
+            assess_admitted_executable_selections(
+                &prepared,
+                &expected,
+                &vec![first_delivery; MAX_CANDIDATE_DELIVERIES + 1]
+            ),
+            Err(eqm_application::AdmittedExecutableSelectionError::Context(
+                eqm_application::AdmittedCountConstraintError::Observations(
+                    eqm_engine::LogicalObservationError::Matching(
+                        eqm_engine::CompleteCoverageError::Normalization(
+                            eqm_engine::CandidateNormalizationError::LimitExceeded
+                        )
+                    )
+                )
+            ))
+        ));
+        assert!(
+            assess_admitted_executable_selections(&prepared, &expected[..1], &[first_delivery])
+                .is_err()
         );
         assert_eq!(file_snapshot(repository.path())?, before);
     }

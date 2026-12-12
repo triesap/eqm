@@ -531,3 +531,40 @@ pub fn assess_admitted_manual_reviews<'a>(
     )
     .map_err(AdmittedManualReviewError::Review)
 }
+
+/// Actual opaque admission or complete executable interpretation failed.
+#[derive(Debug)]
+pub enum AdmittedExecutableSelectionError {
+    /// Complete frozen expectations and opaque pre-result identity did not validate.
+    Context(AdmittedCountConstraintError),
+    /// Internally collected executable interpretation failed without a partial conclusion.
+    Executable(eqm_engine::ExecutableSelectionError),
+}
+impl Display for AdmittedExecutableSelectionError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "admitted executable selection rejected: {self:?}")
+    }
+}
+impl Error for AdmittedExecutableSelectionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Context(error) => Some(error),
+            Self::Executable(error) => Some(error),
+        }
+    }
+}
+/// Interprets actual strict executable admissions without trust, facts or effects.
+pub fn assess_admitted_executable_selections<'a>(
+    prepared: &crate::PreparedObligationIdentities,
+    expected: &[CompleteCoverageExpectation],
+    deliveries: &[CompleteEvidenceDelivery<'a>],
+) -> Result<eqm_engine::ExecutableSelectionReport<'a>, AdmittedExecutableSelectionError> {
+    validate_prepared_count_request(prepared, expected, deliveries.len())
+        .map_err(AdmittedExecutableSelectionError::Context)?;
+    eqm_engine::assess_executable_selections(
+        prepared.universe(),
+        expected,
+        &complete_candidates(deliveries),
+    )
+    .map_err(AdmittedExecutableSelectionError::Executable)
+}
