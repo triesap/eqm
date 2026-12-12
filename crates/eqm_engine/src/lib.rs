@@ -111,9 +111,10 @@ pub use release::{
 };
 pub use resolve::{ResolutionError, resolution_diagnostics, resolve_graph};
 pub use selection::{
-    AuthorityOrigin, EvaluationMode, PolicyProfileRequest, PolicyRef, ProfileRequest,
-    SelectedPolicyProfiles, SelectedProfile, SelectionError, matching_policy_rules,
-    select_policy_profiles,
+    AuthorityOrigin, CampaignPolicy, CampaignSelectionError, CampaignSelectionReport,
+    CampaignSelectionState, EvaluationMode, PolicyProfileRequest, PolicyRef, ProfileRequest,
+    SelectedPolicyProfiles, SelectedProfile, SelectionError, assess_authorized_campaign,
+    matching_policy_rules, select_policy_profiles,
 };
 pub use structure::{
     RepositoryEntry, RepositoryEntryKind, RepositoryView, StructureFinding, StructureFindingKind,

@@ -9,11 +9,11 @@ implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
 **Current continuation — 2026-12-12:** the live
-[progress ledger](progress.json) and [status](STATUS.md) record 66 numbered local
-acceptances through S067, with S047 residual aggregation at S073. Recovered S066
-and the S067 reference comparisons passed their original and allocated gates
-under Rust 1.99.0 and final independent local acceptance. S047 residual and
-S068–S211 remain (145 unfinished steps). Earlier
+[progress ledger](progress.json) and [status](STATUS.md) record 67 numbered local
+acceptances through S068, with S047 residual aggregation at S073. S066 recovery,
+S067 reference comparisons and S068 campaign selection passed their original and
+allocated gates under Rust 1.99.0 and final independent local acceptance.
+S047 residual and S069–S211 remain (144 unfinished steps). Earlier
 acceptance counts in the paragraphs below are historical checkpoints, not the
 current frontier. This reconciliation changes no product requirement or gate.
 
@@ -34,7 +34,7 @@ acceptances). S057 subsequently passed its allocated gates (56 numbered local
 acceptances). S047 aggregation plus S058–S211 remain unfinished.
 See [independent review](reports/CODEX-b442b80.md).
 
-**Next order:** S068–S076, mandatory independent complete-universe
+**Next order:** S069–S076, mandatory independent complete-universe
 and reference-evaluator acceptance before S077, then S077–S211 subject to their
 existing dependencies and gates. RF84 is accepted for its allocated P04-R4C
 contribution. Retain DEV-033 representation/provenance decisions: exact checked
@@ -782,6 +782,18 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S068 allocation:** An independently supplied campaign policy input
+names one exact obligation identity and coordinate, authority origin and plan.
+Its eligible campaign set and directed supersession relations are explicit.
+Validate that edges stay within the eligible set and form an acyclic graph.
+Select its unique unsuperseded campaign, or report missing or ambiguous
+selection. Neither evidence arrivals nor timestamps influence the graph.
+Bind the result back to the actual frozen selected plan and campaign before
+evaluating retry history. If the authorized head has no evidence, retain the
+missing outcome without falling back to an older campaign. Keep rejected,
+superseded and foreign attempts in the existing audit. The pure input carries no
+independent authentication, and protected acceptance remains with S073.
 
 **DEV-035 S067 allocation:** Use the frozen logical case and full subject retry
 history. Supply explicit per-case inventory entry predicates, typed runtime

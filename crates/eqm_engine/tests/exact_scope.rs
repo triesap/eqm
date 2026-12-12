@@ -356,6 +356,15 @@ fn coverage_assertion_with_payload(
     identity: eqm_domain::SemanticEvidenceDigest,
     payload: eqm_domain::EvidencePayload,
 ) -> Result<eqm_domain::EvidenceResult, Box<dyn Error>> {
+    coverage_assertion_observed_at(expected, identity, payload, "2026-01-02T03:00:01Z".parse()?)
+}
+
+fn coverage_assertion_observed_at(
+    expected: &eqm_engine::CompleteCoverageExpectation,
+    identity: eqm_domain::SemanticEvidenceDigest,
+    payload: eqm_domain::EvidencePayload,
+    observed_at: eqm_domain::UtcInstant,
+) -> Result<eqm_domain::EvidenceResult, Box<dyn Error>> {
     use eqm_domain::*;
     let base = &expected.structural;
     Ok(EvidenceResult::new(
@@ -377,7 +386,7 @@ fn coverage_assertion_with_payload(
         base.profiles.values().cloned().collect(),
         "producer://local/fixture/grouped".parse()?,
         TrustLevel::UntrustedLocal,
-        "2026-01-02T03:00:01Z".parse()?,
+        observed_at,
         payload,
         vec![],
         identity.as_digest(),
@@ -467,6 +476,157 @@ fn checked_count_coverage_fixture_for(
         .ok_or("checked grouped behavior missing")?
         .clone();
     Ok((root, coverage_fixture_for(&graph, key, kind)?, required))
+}
+
+#[test]
+fn campaign_policy_supersession_excludes_older_failures_and_newer_forged_deliveries()
+-> Result<(), Box<dyn Error>> {
+    use eqm_domain::*;
+    use eqm_engine::{
+        CampaignPolicy, CampaignRetryState, CampaignSelectionError, CampaignSelectionState,
+        CompleteCoverageMismatch, assess_authorized_campaign, bind_expected_selections,
+    };
+    let (_root, fixture, required) = checked_count_coverage_fixture(false)?;
+    let universe = bind_expected_selections(
+        required,
+        BTreeMap::from([(
+            fixture.expected.coordinate.clone(),
+            vec![fixture.expected.selection.clone()],
+        )]),
+    )?;
+    let expected = std::slice::from_ref(&fixture.expected);
+    let old = CampaignId::new("campaign.previous")?;
+    let current = fixture.lineage.campaign().clone();
+    let outsider = CampaignId::new("campaign.forged")?;
+    let policy = CampaignPolicy {
+        coordinate: fixture.expected.coordinate.clone(),
+        identity: fixture.expected.identity,
+        origin: universe.authority_origin(),
+        plan: fixture.lineage.plan().clone(),
+        eligible: BTreeSet::from([old.clone(), current.clone()]),
+        supersessions: BTreeSet::from([(old.clone(), current.clone())]),
+    };
+    let selected = fixture.candidate();
+    let rejected_lineage = |campaign, attempt| {
+        EvidenceLineage::from_parts(EvidenceLineageParts {
+            plan: Some(fixture.lineage.plan().clone()),
+            campaign: Some(campaign),
+            run: Some(fixture.lineage.run().clone()),
+            logical_case: Some(fixture.lineage.logical_case().clone()),
+            attempt: Some(attempt),
+        })
+    };
+    let old_lineage = rejected_lineage(old.clone(), fixture.lineage.attempt().clone())?;
+    let retry_lineage = rejected_lineage(old.clone(), AttemptId::new("fixture.old_retry")?)?;
+    let forged_lineage = rejected_lineage(outsider, fixture.lineage.attempt().clone())?;
+    let old_identity = SemanticEvidenceDigest::hash_content(b"older raised failure");
+    let retry_identity = SemanticEvidenceDigest::hash_content(b"older passing retry");
+    let forged_identity = SemanticEvidenceDigest::hash_content(b"forged future success");
+    let failure = coverage_assertion(&fixture.expected, old_identity, AttemptOutcome::Failed)?;
+    let retry = coverage_assertion(&fixture.expected, retry_identity, AttemptOutcome::Passed)?;
+    let forged = coverage_assertion_observed_at(
+        &fixture.expected,
+        forged_identity,
+        fixture.result.payload().clone(),
+        "2099-01-02T03:00:01Z".parse()?,
+    )?;
+    let older_failure = eqm_engine::CompleteEvidenceCandidate {
+        delivery: eqm_engine::EvidenceNormalizationCandidate {
+            result: &failure,
+            lineage: &old_lineage,
+            semantic_identity: old_identity,
+            raw_identity: RawObjectDigest::hash_content(b"old failure bytes"),
+            ..selected.delivery
+        },
+        ..selected
+    };
+    let newer_forgery = eqm_engine::CompleteEvidenceCandidate {
+        delivery: eqm_engine::EvidenceNormalizationCandidate {
+            result: &forged,
+            lineage: &forged_lineage,
+            semantic_identity: forged_identity,
+            raw_identity: RawObjectDigest::hash_content(b"forged bytes"),
+            ..selected.delivery
+        },
+        ..selected
+    };
+    let older_retry = eqm_engine::CompleteEvidenceCandidate {
+        delivery: eqm_engine::EvidenceNormalizationCandidate {
+            result: &retry,
+            lineage: &retry_lineage,
+            semantic_identity: retry_identity,
+            raw_identity: RawObjectDigest::hash_content(b"old passing retry bytes"),
+            ..selected.delivery
+        },
+        ..selected
+    };
+    let historical = [older_failure, older_retry, newer_forgery];
+    let deliveries = [older_failure, older_retry, newer_forgery, selected];
+    let report = assess_authorized_campaign(&universe, expected, Some(&policy), &deliveries)?;
+    assert_eq!(
+        report.state(),
+        &CampaignSelectionState::Selected(ExpectedLineageAuthority::new(
+            fixture.lineage.plan().clone(),
+            current.clone(),
+        ))
+    );
+    let history = report.history().ok_or("selected campaign history")?;
+    assert_eq!(history.state(), CampaignRetryState::Passed);
+    let audit = &report.audit().matching()[fixture.expected.selection.source()];
+    for rejected in [&failure, &retry, &forged] {
+        assert!(audit.rejected()[&rejected.id()].contains(&CompleteCoverageMismatch::Campaign));
+    }
+    assert_eq!(audit.normalized().attempts().len(), 4);
+    let missing = assess_authorized_campaign(&universe, expected, Some(&policy), &historical)?;
+    assert_eq!(missing.state(), report.state());
+    assert_eq!(
+        missing.history().ok_or("missing evidence history")?.state(),
+        CampaignRetryState::Missing
+    );
+    let missing_authority = assess_authorized_campaign(&universe, expected, None, &deliveries)?;
+    assert_eq!(
+        missing_authority.state(),
+        &CampaignSelectionState::MissingAuthority
+    );
+    assert!(missing_authority.history().is_none());
+    assert_eq!(missing_authority.audit(), report.audit());
+
+    let mut alternate = policy.clone();
+    alternate.supersessions.clear();
+    let ambiguous = assess_authorized_campaign(&universe, expected, Some(&alternate), &deliveries)?;
+    assert_eq!(
+        ambiguous.state(),
+        &CampaignSelectionState::Ambiguous(policy.eligible.clone())
+    );
+    assert!(ambiguous.history().is_none());
+    assert_eq!(ambiguous.audit(), report.audit());
+    alternate.eligible.clear();
+    let missing_campaign =
+        assess_authorized_campaign(&universe, expected, Some(&alternate), &deliveries)?;
+    assert_eq!(
+        missing_campaign.state(),
+        &CampaignSelectionState::MissingCampaign
+    );
+    assert_eq!(missing_campaign.audit(), report.audit());
+    alternate.eligible.insert(old.clone());
+    assert_eq!(
+        assess_authorized_campaign(&universe, expected, Some(&alternate), &[selected]),
+        Err(CampaignSelectionError::AuthorityContext),
+    );
+    alternate
+        .supersessions
+        .insert((old.clone(), current.clone()));
+    assert_eq!(
+        assess_authorized_campaign(&universe, expected, Some(&alternate), &[selected]),
+        Err(CampaignSelectionError::InvalidSupersession),
+    );
+    alternate.eligible.insert(current.clone());
+    alternate.supersessions.insert((current, old));
+    assert_eq!(
+        assess_authorized_campaign(&universe, expected, Some(&alternate), &[selected]),
+        Err(CampaignSelectionError::InvalidSupersession),
+    );
+    Ok(())
 }
 
 #[test]

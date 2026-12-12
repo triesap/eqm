@@ -102,10 +102,16 @@ Final independent local review passed. Exact object eligibility, observed values
 conjunctive selection, and distinct fact counts remain separate from independent
 verification. See the [reference evaluation report](reports/S067.md).
 
-There are 66 numbered local acceptances. S047 denominator safety and exact-scope
+S068 explicit campaign selection passed 280 engine/domain and 966 standard test
+executions, with zero failures or ignored tests. Final independent local review
+passed. Superseded retries and unrelated deliveries remain auditable, and only
+the authorized frozen campaign contributes retry outcomes. See the
+[campaign selection report](reports/S068.md).
+
+There are 67 numbered local acceptances. S047 denominator safety and exact-scope
 contributions are retained; identity is accepted; residual aggregation remains S073.
-Remaining numbered work is S047 plus S068–S211 (145 unaccepted steps). Next is
-S068, followed by S069–S076 and mandatory independent complete-universe/reference
+Remaining numbered work is S047 plus S069–S211 (144 unaccepted steps). Next is
+S069, followed by S070–S076 and mandatory independent complete-universe/reference
 evaluator acceptance before S077; continue subsequent eligible work under the
 original gates.
 

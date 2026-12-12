@@ -1,5 +1,11 @@
 //! Exact policy/profile selection over prepared authority.
 
+mod campaigns;
+pub use campaigns::{
+    CampaignPolicy, CampaignSelectionError, CampaignSelectionReport, CampaignSelectionState,
+    assess_authorized_campaign,
+};
+
 use eqm_domain::{
     DimensionId, Facet, FullRequirementId, Policy, PolicyId, PolicyRule, Profile, ProfileId,
     RequirementScope, Revision, RiskClass, SymbolicValueId, UnitId, WorkspaceGraph,
