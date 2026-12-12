@@ -43,6 +43,9 @@ use std::path::Path;
 
 const REPOSITORY: &str = "https://example.com/team/project";
 
+#[path = "support/storage_contract.rs"]
+mod storage_contract;
+
 fn copy_directory(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(destination)?;
     for entry in fs::read_dir(source)? {

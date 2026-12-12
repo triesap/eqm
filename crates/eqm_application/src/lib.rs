@@ -45,6 +45,7 @@ pub mod query;
 pub mod selection;
 pub mod session;
 pub mod source;
+pub mod storage;
 pub mod structure;
 
 pub use acquisition::{

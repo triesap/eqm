@@ -784,6 +784,17 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S078 allocation:** Define separate digest-addressed object and
+read-index capabilities in the application. A snapshot supplies one fixed index
+generation and bounded references for a complete evidence subject and execution
+lineage. Reuse the existing read-record limit and raw evidence object type.
+Require an explicit cumulative byte limit for retrieving an attempt. Validate
+every returned object against its raw digest, keep equivalent transports, and
+return typed errors on missing data, corrupt bytes, competing semantic identities
+and bounds. Returned material is available for later admission and verification.
+SQLite writes, object installation and concrete snapshot transactions retain
+their original owning steps.
+
 **DEV-035 S077 allocation:** The independent whole-evaluator gate accepted
 `ff2fd6d`. [ADR-0014](../decisions/ADR-0014-linked-sqlite-runtime.md) selects
 the exact bundled SQLite runtime and durability design before dependency

@@ -163,7 +163,11 @@ reproduced on the baseline and remain open at the full supply-chain gate.
 Owning and standard checks passed 167 and 994 executions, respectively.
 See the [S077 storage runtime report](reports/S077.md).
 
-There are 77 numbered local acceptances. S078–S211 remain (134 unaccepted steps).
+S078 added bounded object and index reads and explicit storage failures.
+Owning and standard checks passed 168 and 995 executions, respectively.
+See the [S078 store boundaries report](reports/S078.md).
+
+There are 78 numbered local acceptances. S079–S211 remain (133 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,
