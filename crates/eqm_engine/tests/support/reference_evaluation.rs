@@ -35,6 +35,7 @@ pub(super) struct ReferenceCampaign {
     pub(super) state: CampaignSelectionState,
     pub(super) interpreted: bool,
     pub(super) sources: BTreeMap<ExpectedSelectionSource, AuditedSource>,
+    pub(super) selected_units: Option<BTreeSet<eqm_engine::LogicalObservationUnit>>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -77,6 +78,9 @@ impl ReferenceCampaign {
             state: report.state().clone(),
             interpreted,
             sources,
+            selected_units: report
+                .history()
+                .map(|history| history.constraints().observations().units().clone()),
         }
     }
 }

@@ -1,5 +1,7 @@
 //! S052 owning exact-scope controls over real authored workspace ingestion.
 
+#[path = "support/adversarial_reference.rs"]
+mod adversarial_reference;
 #[path = "support/reference_evaluation.rs"]
 mod reference_evaluation;
 mod support;
@@ -490,7 +492,20 @@ fn checked_count_coverage_fixture_with(
 
 fn complete_reference_scenario()
 -> Result<(tempfile::TempDir, CoverageFixture, RequiredUniverse), Box<dyn Error>> {
-    checked_count_coverage_fixture_with(false, eqm_domain::EvidenceKind::Test, |root| {
+    complete_reference_fixture(eqm_domain::EvidenceKind::Test)
+}
+
+fn complete_reference_fixture(
+    kind: eqm_domain::EvidenceKind,
+) -> Result<(tempfile::TempDir, CoverageFixture, RequiredUniverse), Box<dyn Error>> {
+    complete_reference_fixture_with(kind, |_| Ok(()))
+}
+
+fn complete_reference_fixture_with(
+    kind: eqm_domain::EvidenceKind,
+    mutate: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+) -> Result<(tempfile::TempDir, CoverageFixture, RequiredUniverse), Box<dyn Error>> {
+    checked_count_coverage_fixture_with(false, kind, |root| {
         let contracts = root.join("eqm/contracts");
         let identifier = contracts.join("auth.signup.identifier.toml");
         fs::write(
@@ -505,7 +520,7 @@ fn complete_reference_scenario()
             .ok_or("fixture fragment")?;
         fs::write(otp, format!("{definition}\n"))?;
         fs::remove_file(contracts.join("participation.signup.otp_six_digits.toml"))?;
-        Ok(())
+        mutate(root)
     })
 }
 
@@ -1646,9 +1661,21 @@ fn universe(
     map: &RequirementScenarioBindings,
     region: Option<&str>,
 ) -> Result<RequiredUniverse, Box<dyn Error>> {
+    universe_at_policy_revision(graph, map, region, 1)
+}
+
+fn universe_at_policy_revision(
+    graph: &FinalizedWorkspaceGraph,
+    map: &RequirementScenarioBindings,
+    region: Option<&str>,
+    policy_revision: u64,
+) -> Result<RequiredUniverse, Box<dyn Error>> {
     let request = PolicyProfileRequest::new(
         AuthorityOrigin::TrustedInvocation,
-        PolicyRef::new(PolicyId::new("consumer.critical_flow")?, Revision::new(1)?),
+        PolicyRef::new(
+            PolicyId::new("consumer.critical_flow")?,
+            Revision::new(policy_revision)?,
+        ),
         vec![ProfileRequest::new(
             ProfileId::new("audience.default")?,
             Revision::new(1)?,

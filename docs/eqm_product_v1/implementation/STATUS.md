@@ -147,9 +147,14 @@ local evidence review passed. Literal lifecycle outcomes and both complete
 participant conclusions agree with the reference. See the
 [reference evaluation report](reports/S075.md).
 
-There are 75 numbered local acceptances. S076–S211 remain (136 unaccepted steps).
-S076 is next. Mandatory independent complete-universe/reference-evaluator
-acceptance still follows S076 before S077.
+S076 adversarial evaluation passed 332 engine/application and 989 standard
+test executions without failures or ignored tests. Independent allocated
+source and local evidence review passed. See the
+[adversarial evaluation report](reports/S076.md).
+
+There are 76 numbered local acceptances. S077–S211 remain (135 unaccepted steps).
+S077 is held pending independent complete-universe/reference-evaluator
+acceptance against the committed S076 checkpoint.
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

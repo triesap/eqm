@@ -9,11 +9,12 @@ implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
 **Current continuation — 2026-12-12:** the live
-[progress ledger](progress.json) and [status](STATUS.md) record 75 numbered local
-acceptances through S075, including S047's residual participant aggregation.
-S066 recovery and the S067–S075 evaluator contributions passed their original
+[progress ledger](progress.json) and [status](STATUS.md) record 76 numbered local
+acceptances through S076, including S047's residual participant aggregation.
+S066 recovery and the S067–S076 evaluator contributions passed their original
 and allocated gates under Rust 1.99.0 and final independent local acceptance.
-S076–S211 remain (136 unfinished steps). Earlier
+S077–S211 remain (135 unfinished steps). The independent complete-universe
+and reference-evaluator gate still holds S077. Earlier
 acceptance counts in the paragraphs below are historical checkpoints, not the
 current frontier. This reconciliation changes no product requirement or gate.
 
@@ -782,6 +783,22 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S076 allocation:** Exercise the test-only reference and production
+path together against literal adversarial fixture outcomes. Include frozen
+AND selections, duplicate transport, rejected foreign grouped evidence,
+relevant immutable conflicts and retries, and a monotonic table for removing
+required evidence. Preserve unresolved scope when authority or applicability
+is unavailable. Drive known non-test failures through actual inventory and
+runtime comparisons with exact independent verification and distinguish
+unknown verification. Check a real policy-strength transition and pinned
+fragment risk through the finalized evaluator denominator. The protected
+application fixture binds genuine admitted evidence to each exact revision
+and rejects replay. Its owning application suite joins the engine suite. These are
+local RA03/RA05/RA08 contributions. Store reopen, native performance and live
+authority evidence remain at their owning gates. After the original owning
+and standard checks, independently review the complete universe and reference
+evaluator against the governing contracts before S077.
 
 **DEV-035 S075 allocation:** Compose the existing checked facet primitives
 over frozen fixture inputs in an unoptimized test-only reference path.

@@ -4009,6 +4009,210 @@ fn actual_count_constraints_reject_frozen_context_substitution_and_keep_conflict
 }
 
 #[test]
+fn actual_protected_policy_strengthening_rejects_prior_revision_evidence()
+-> Result<(), Box<dyn Error>> {
+    use eqm_application::{
+        CompleteEvidenceDelivery, PolicyReference, PolicySelectionRequest,
+        assess_admitted_count_constraints, prepare_expected_selections,
+        prepare_obligation_identities, prepare_protected_obligations,
+    };
+    use eqm_engine::{
+        CompleteCoverageExpectation, CompleteCoverageMismatch,
+        LogicalCountConstraintStatus as Status, ScopeSubject,
+    };
+
+    let repository = example()?;
+    let policies = repository.path().join("eqm/policies");
+    let original = fs::read_to_string(policies.join("consumer.critical_flow.toml"))?;
+    fs::write(
+        policies.join("consumer.critical_flow.stronger.toml"),
+        original
+            .replace("revision = 1\n", "revision = 2\n")
+            .replace("minimum_count = 1", "minimum_count = 2"),
+    )?;
+    let session = session_for(repository.path())?;
+    let graph = session.finalized();
+    let (_, _, selection_manifest) = prepared_coordinates_with_selection(
+        &session,
+        "eu",
+        None,
+        vec![lineage()?.logical_case().clone()],
+        vec![],
+        false,
+    )?;
+    let scope_authority = ObservationSelectionAuthority {
+        graph,
+        scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
+        selections: BTreeMap::new(),
+    };
+    let spec = EvidenceSpecId::new("identifier_behavior")?;
+    let target = ScopeSubject::Target(TargetId::new("android")?);
+    let prepare_fixture = |revision| {
+        let revision = Revision::new(revision)?;
+        let policy = PolicyId::new("consumer.critical_flow")?;
+        let profile = ProfileId::new("audience.default")?;
+        let first = Revision::new(1)?;
+        let dimensions = vec![(
+            DimensionId::new("region")?,
+            Some(SymbolicValueId::new("eu")?),
+        )];
+        let request = PolicySelectionRequest::development(
+            Some(PolicyReference::new(policy.clone(), Some(revision))),
+            vec![eqm_application::ProfileSelection::new(
+                profile.clone(),
+                Some(first),
+                dimensions.clone(),
+            )],
+        );
+        let obligations = prepare_protected_obligations(
+            graph,
+            EvaluationMode::Release,
+            &request,
+            Some(&scope_authority),
+            None,
+        )?;
+        assert_eq!(
+            obligations.universe().authority_origin(),
+            AuthorityOrigin::ProtectedBaseline
+        );
+        let coordinate = obligations
+            .universe()
+            .coordinates()
+            .iter()
+            .find(|key| {
+                key.requirement.as_str() == "account.create.signup.identifier#email_default"
+                    && key.facet == Facet::Behavior
+                    && key.subject == target
+            })
+            .ok_or("protected target obligation")?
+            .clone();
+        assert_eq!(coordinate.policy_revision, revision);
+        let independent_selections = ObservationSelectionAuthority {
+            graph,
+            scopes: scope_authority.scopes.clone(),
+            selections: BTreeMap::from([(coordinate.clone(), vec![selection_manifest.clone()])]),
+        };
+        let frozen =
+            prepare_expected_selections(graph, &obligations, None, Some(&independent_selections))?;
+        let identities = prepare_obligation_identities(graph, &frozen)?;
+        let provenance = projections_for_selection(
+            &session,
+            &PolicyProfileRequest::new(
+                AuthorityOrigin::CandidateLocal,
+                PolicyRef::new(policy, revision),
+                vec![ProfileRequest::new(profile, first, dimensions)?],
+            )?,
+        )?;
+        let admission = context(&provenance, None)?;
+        let expected = CompleteCoverageExpectation {
+            structural: coverage_context(&admission, &spec),
+            identity: identities.identities()[&coordinate].digest(),
+            coordinate,
+            selection: selection_manifest.clone(),
+            subjects: None,
+        };
+        let sealed = seal(record(&provenance, None)?)?;
+        Ok::<_, Box<dyn Error>>((identities, expected, admission, sealed))
+    };
+    let (baseline, baseline_expected, baseline_context, baseline_wire) = prepare_fixture(1)?;
+    let (stronger, stronger_expected, stronger_context, stronger_wire) = prepare_fixture(2)?;
+    assert_ne!(baseline_expected.identity, stronger_expected.identity);
+    assert_ne!(
+        baseline_context.policy_digest,
+        stronger_context.policy_digest
+    );
+    let lineage = lineage()?;
+    let execution = execution()?;
+    let admitted_baseline = admit_evidence_bytes(
+        baseline_wire.raw_bytes(),
+        &lineage,
+        &execution,
+        &baseline_context,
+    )?;
+    assert!(matches!(
+        admit_evidence_bytes(
+            baseline_wire.raw_bytes(),
+            &lineage,
+            &execution,
+            &stronger_context
+        ),
+        Err(EvidenceConversionError::Admission(
+            EvidenceAdmissionError::DigestMismatch
+        ))
+    ));
+    let admitted_stronger = admit_evidence_bytes(
+        stronger_wire.raw_bytes(),
+        &lineage,
+        &execution,
+        &stronger_context,
+    )?;
+    let provenance = SelectorText::new("receipt.policy.strength")?;
+    let baseline_delivery = CompleteEvidenceDelivery {
+        delivery: AdmittedEvidenceDelivery {
+            admitted: &admitted_baseline,
+            evidence_spec_id: &spec,
+            provenance: &provenance,
+        },
+        coordinate: Some(&baseline_expected.coordinate),
+        identity: Some(baseline_expected.identity),
+        subjects: None,
+    };
+    let prior = assess_admitted_count_constraints(
+        &baseline,
+        std::slice::from_ref(&baseline_expected),
+        &[baseline_delivery],
+    )?;
+    assert_eq!(prior.status(), Status::CapacityMet);
+    assert_eq!(prior.effective_minimum().get(), 1);
+
+    let stronger_expectations = std::slice::from_ref(&stronger_expected);
+    for (input, expected_mismatches) in [
+        (
+            baseline_delivery,
+            BTreeSet::from([
+                CompleteCoverageMismatch::Coordinate,
+                CompleteCoverageMismatch::ObligationIdentity,
+                CompleteCoverageMismatch::Structural(CoverageMismatch::PolicyDigest),
+            ]),
+        ),
+        (
+            CompleteEvidenceDelivery {
+                coordinate: Some(&stronger_expected.coordinate),
+                identity: Some(stronger_expected.identity),
+                ..baseline_delivery
+            },
+            BTreeSet::from([CompleteCoverageMismatch::Structural(
+                CoverageMismatch::PolicyDigest,
+            )]),
+        ),
+    ] {
+        let replay = assess_admitted_count_constraints(&stronger, stronger_expectations, &[input])?;
+        assert_eq!(replay.status(), Status::Missing);
+        assert_eq!(replay.capacity(), 0);
+        let audit = &replay.observations().matching()[selection_manifest.source()];
+        assert_eq!(
+            audit.rejected()[&baseline_wire.semantic_identity().as_digest()],
+            expected_mismatches
+        );
+    }
+    let current = CompleteEvidenceDelivery {
+        delivery: AdmittedEvidenceDelivery {
+            admitted: &admitted_stronger,
+            ..baseline_delivery.delivery
+        },
+        coordinate: Some(&stronger_expected.coordinate),
+        identity: Some(stronger_expected.identity),
+        subjects: None,
+    };
+    let refreshed =
+        assess_admitted_count_constraints(&stronger, stronger_expectations, &[current; 2])?;
+    assert_eq!(refreshed.effective_minimum().get(), 2);
+    assert_eq!(refreshed.capacity(), 1);
+    assert_eq!(refreshed.status(), Status::Missing);
+    Ok(())
+}
+
+#[test]
 fn actual_selected_campaign_retry_history_preserves_case_conjunction_and_reasons()
 -> Result<(), Box<dyn Error>> {
     use eqm_application::{CompleteEvidenceDelivery, assess_admitted_campaign_retry_history};
