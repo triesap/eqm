@@ -4,12 +4,21 @@ use eqm_domain::{
     DimensionId, DurationMillis, EvidenceScopeSubject, EvidenceSubject, ProfileId,
     ProfileSelection, Revision, Sha256Digest, SymbolicValueId, TargetId, ToolVersion,
 };
-use eqm_engine::{FreshnessKey, FreshnessMismatch, FreshnessStatus, evaluate_evidence_freshness};
+use eqm_engine::{
+    FreshnessKey, FreshnessLimits, FreshnessMismatch, FreshnessStatus, evaluate_evidence_freshness,
+};
 use std::collections::BTreeMap;
 use std::error::Error;
 
 fn digest(value: u8) -> Sha256Digest {
     Sha256Digest::from_bytes([value; 32])
+}
+
+fn limits(maximum_age: u64, future_skew: u64) -> Result<FreshnessLimits, Box<dyn Error>> {
+    Ok(FreshnessLimits {
+        maximum_age: DurationMillis::new(maximum_age)?,
+        future_skew: DurationMillis::new(future_skew)?,
+    })
 }
 
 fn key() -> Result<FreshnessKey, Box<dyn Error>> {
@@ -56,7 +65,7 @@ fn unchanged_boundary_is_fresh_and_age_or_future_time_fails() -> Result<(), Box<
             &key,
             &key,
             Some(observed),
-            Some(DurationMillis::new(60_000)?),
+            Some(limits(60_000, 0)?),
             boundary,
         )
         .status,
@@ -67,7 +76,7 @@ fn unchanged_boundary_is_fresh_and_age_or_future_time_fails() -> Result<(), Box<
             &key,
             &key,
             Some(observed),
-            Some(DurationMillis::new(59_999)?),
+            Some(limits(59_999, 0)?),
             boundary,
         )
         .status,
@@ -78,7 +87,7 @@ fn unchanged_boundary_is_fresh_and_age_or_future_time_fails() -> Result<(), Box<
             &key,
             &key,
             Some("2026-08-07T12:05:01Z".parse()?),
-            Some(DurationMillis::new(60_000)?),
+            Some(limits(60_000, 100)?),
             observed,
         )
         .status,
@@ -92,11 +101,88 @@ fn unchanged_boundary_is_fresh_and_age_or_future_time_fails() -> Result<(), Box<
 }
 
 #[test]
+fn nanosecond_boundaries_and_historical_evaluation_are_exact() -> Result<(), Box<dyn Error>> {
+    let key = key()?;
+    let limits = Some(limits(1, 1)?);
+    let evaluated_at = "1970-01-01T00:00:00.000000001Z".parse()?;
+    let cases = [
+        ("1969-12-31T23:59:59.998999999Z", FreshnessStatus::Stale),
+        ("1969-12-31T23:59:59.999Z", FreshnessStatus::Stale),
+        ("1969-12-31T23:59:59.999000001Z", FreshnessStatus::Fresh),
+        ("1969-12-31T23:59:59.999000002Z", FreshnessStatus::Fresh),
+        ("1970-01-01T00:00:00.001Z", FreshnessStatus::Fresh),
+        ("1970-01-01T00:00:00.001000001Z", FreshnessStatus::Fresh),
+        ("1970-01-01T00:00:00.001000002Z", FreshnessStatus::Unknown),
+    ];
+    for (observed, expected) in cases {
+        let report =
+            evaluate_evidence_freshness(&key, &key, Some(observed.parse()?), limits, evaluated_at);
+        assert_eq!(report.status, expected, "{observed}");
+        assert_eq!(report.evaluated_at, evaluated_at);
+    }
+    let observed_at = Some("1969-12-31T23:59:59.999000001Z".parse()?);
+    let later_at = "1970-01-01T00:00:00.000000002Z".parse()?;
+    assert_eq!(
+        evaluate_evidence_freshness(&key, &key, observed_at, limits, evaluated_at).status,
+        FreshnessStatus::Fresh,
+    );
+    let current = evaluate_evidence_freshness(&key, &key, observed_at, limits, later_at);
+    assert_eq!(current.status, FreshnessStatus::Stale);
+    assert_eq!(current.evaluated_at, later_at);
+    Ok(())
+}
+
+#[test]
+fn missing_or_future_time_preserves_all_key_mismatches() -> Result<(), Box<dyn Error>> {
+    let expected = key()?;
+    let mut observed = expected.clone();
+    observed.policy_digest = digest(44);
+    observed.runner_digest = None;
+    let clock = "2026-08-07T12:00:00Z".parse()?;
+    let cases = [
+        (Some(clock), None),
+        (None, Some(limits(60_000, 100)?)),
+        (
+            Some("2026-08-07T12:00:00.000000001Z".parse()?),
+            Some(limits(60_000, 0)?),
+        ),
+    ];
+    for (observed_at, policy) in cases {
+        let report = evaluate_evidence_freshness(&observed, &expected, observed_at, policy, clock);
+        assert_eq!(report.status, FreshnessStatus::Unknown);
+        assert_eq!(
+            report.mismatches,
+            [FreshnessMismatch::Policy, FreshnessMismatch::Runner].into()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_leap_second_cannot_alias_the_next_utc_instant() -> Result<(), Box<dyn Error>> {
+    let expected = key()?;
+    let leap = "2016-12-31T23:59:60Z".parse()?;
+    let next = "2017-01-01T00:00:00Z".parse()?;
+    let policy = Some(limits(0, 0)?);
+    for (observed_at, evaluated_at) in [(leap, next), (next, leap)] {
+        let report = evaluate_evidence_freshness(
+            &expected,
+            &expected,
+            Some(observed_at),
+            policy,
+            evaluated_at,
+        );
+        assert_eq!(report.status, FreshnessStatus::Unknown);
+    }
+    Ok(())
+}
+
+#[test]
 fn every_mutable_semantic_key_axis_is_independently_stale() -> Result<(), Box<dyn Error>> {
     let expected = key()?;
     let observed_at = Some("2026-08-07T12:00:00Z".parse()?);
     let evaluated_at = "2026-08-07T12:00:01Z".parse()?;
-    let maximum_age = Some(DurationMillis::new(60_000)?);
+    let maximum_age = Some(limits(60_000, 0)?);
     let cases: Vec<(FreshnessMismatch, FreshnessKey)> = vec![
         (FreshnessMismatch::Subject, {
             let mut value = expected.clone();

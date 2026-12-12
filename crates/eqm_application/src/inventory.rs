@@ -4,7 +4,10 @@ use eqm_domain::{
     AdapterId, DurationMillis, EvidenceScopeSubject, EvidenceSubject, InventoryCompleteness,
     SelectorText, Sha256Digest, TargetId, TrustLevel, UtcInstant,
 };
-use eqm_engine::{ExposureFacts, ExposureReconciliation, ObservedExposure, reconcile_exposure};
+use eqm_engine::{
+    ExposureFacts, ExposureReconciliation, FreshnessLimits, ObservationAge, ObservedExposure,
+    classify_observation_age, reconcile_exposure,
+};
 use eqm_protocol::{EvidenceSubjectDto, InventoryDto};
 use eqm_runner::{InventoryExposureInput, InventoryObservation};
 use std::collections::BTreeSet;
@@ -124,6 +127,8 @@ pub enum InventoryFactReason {
     MissingPolicy,
     /// Inventory generation time is invalid.
     GenerationTime,
+    /// Observation or evaluation time is outside the exact elapsed-time representation.
+    TemporalContext,
     /// Inventory exceeds the exact maximum age.
     Stale,
     /// Inventory exceeds the exact allowed future skew.
@@ -261,12 +266,21 @@ pub fn prepare_inventory_facts(
     if let Some(policy) = policy {
         if let Some(inventory) = inventory {
             if let Ok(generated) = inventory.generated_at.parse::<UtcInstant>() {
-                let age = instant_nanos(evaluated_at) - instant_nanos(generated);
-                if age > i128::from(policy.maximum_age.get()) * 1_000_000 {
-                    reasons.insert(InventoryFactReason::Stale);
-                }
-                if -age > i128::from(policy.future_skew.get()) * 1_000_000 {
-                    reasons.insert(InventoryFactReason::Future);
+                let limits = FreshnessLimits {
+                    maximum_age: policy.maximum_age,
+                    future_skew: policy.future_skew,
+                };
+                match classify_observation_age(generated, evaluated_at, limits) {
+                    ObservationAge::WithinLimits => {}
+                    ObservationAge::TooOld => {
+                        reasons.insert(InventoryFactReason::Stale);
+                    }
+                    ObservationAge::TooFarInFuture => {
+                        reasons.insert(InventoryFactReason::Future);
+                    }
+                    ObservationAge::UnsupportedInstant => {
+                        reasons.insert(InventoryFactReason::TemporalContext);
+                    }
                 }
             } else {
                 reasons.insert(InventoryFactReason::GenerationTime);
@@ -308,10 +322,6 @@ pub fn prepare_inventory_facts(
         reasons,
         eligible,
     }
-}
-
-fn instant_nanos(instant: UtcInstant) -> i128 {
-    i128::from(instant.unix_seconds()) * 1_000_000_000 + i128::from(instant.subsec_nanos())
 }
 
 /// Actual checked reconciliation consumes opaque prepared facts, never raw claims.

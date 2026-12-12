@@ -9,11 +9,11 @@ implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
 **Current continuation — 2026-12-12:** the live
-[progress ledger](progress.json) and [status](STATUS.md) record 67 numbered local
-acceptances through S068, with S047 residual aggregation at S073. S066 recovery,
-S067 reference comparisons and S068 campaign selection passed their original and
-allocated gates under Rust 1.99.0 and final independent local acceptance.
-S047 residual and S069–S211 remain (144 unfinished steps). Earlier
+[progress ledger](progress.json) and [status](STATUS.md) record 68 numbered local
+acceptances through S069, with S047 residual aggregation at S073. S066 recovery,
+S067 reference comparisons, S068 campaign selection and S069 freshness passed
+their original and allocated gates under Rust 1.99.0 and final independent
+local acceptance. S047 residual and S070–S211 remain (143 unfinished steps). Earlier
 acceptance counts in the paragraphs below are historical checkpoints, not the
 current frontier. This reconciliation changes no product requirement or gate.
 
@@ -34,7 +34,7 @@ acceptances). S057 subsequently passed its allocated gates (56 numbered local
 acceptances). S047 aggregation plus S058–S211 remain unfinished.
 See [independent review](reports/CODEX-b442b80.md).
 
-**Next order:** S069–S076, mandatory independent complete-universe
+**Next order:** S070–S076, mandatory independent complete-universe
 and reference-evaluator acceptance before S077, then S077–S211 subject to their
 existing dependencies and gates. RF84 is accepted for its allocated P04-R4C
 contribution. Retain DEV-033 representation/provenance decisions: exact checked
@@ -782,6 +782,18 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S069 allocation:** Use a shared pure elapsed-time classifier for
+exact evidence and independently prepared inventory. Require explicit age and
+future-skew limits and an injected evaluation instant. Compare the signed
+nanosecond difference to the duration limits, with both boundaries inclusive.
+Missing observation or limits and observations beyond future skew yield Unknown
+while retaining every exact key mismatch. A legacy leap-second instant also
+yields Unknown because it would alias another Unix time; retain the v1 parser.
+Known age or key changes yield Stale.
+Record the checked instant in the result so a historical evaluation cannot be
+confused with a check at a new instant. Runtime snapshots retain their explicit
+exclusive expiry and exact subject checks. Cache reuse is outside this step.
 
 **DEV-035 S068 allocation:** An independently supplied campaign policy input
 names one exact obligation identity and coordinate, authority origin and plan.

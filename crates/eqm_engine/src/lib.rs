@@ -75,7 +75,8 @@ pub use exposure::{
 };
 pub use finalized::FinalizedWorkspaceGraph;
 pub use freshness::{
-    FreshnessKey, FreshnessMismatch, FreshnessReport, FreshnessStatus, evaluate_evidence_freshness,
+    FreshnessKey, FreshnessLimits, FreshnessMismatch, FreshnessReport, FreshnessStatus,
+    ObservationAge, classify_observation_age, evaluate_evidence_freshness,
 };
 pub use invariants::validate_graph_invariants;
 pub use matrix::{

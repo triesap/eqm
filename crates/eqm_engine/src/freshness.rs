@@ -1,4 +1,4 @@
-//! Exact evidence freshness and cache-identity evaluation.
+//! Exact evidence freshness at an explicit evaluation instant.
 
 use eqm_domain::{
     DurationMillis, EvidenceSubject, ProducerRef, ProfileId, ProfileSelection, Sha256Digest,
@@ -6,7 +6,48 @@ use eqm_domain::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-const CLOCK_TOLERANCE_MILLIS: i128 = 5 * 60 * 1_000;
+/// Explicit inclusive age and skew bounds from the applicable policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FreshnessLimits {
+    /// Permitted elapsed time after observation.
+    pub maximum_age: DurationMillis,
+    /// Permitted future offset of the observation.
+    pub future_skew: DurationMillis,
+}
+
+/// Time-only classification of a supplied observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObservationAge {
+    /// Observation is within both inclusive limits.
+    WithinLimits,
+    /// Observation exceeds the maximum age.
+    TooOld,
+    /// Observation exceeds the permitted future skew.
+    TooFarInFuture,
+    /// A retained v1 leap second has no unique Unix nanosecond coordinate.
+    UnsupportedInstant,
+}
+
+/// Compares exact elapsed nanoseconds against explicit policy, without rounding
+/// timestamps across the age or skew boundaries.
+#[must_use]
+pub fn classify_observation_age(
+    observed_at: UtcInstant,
+    evaluated_at: UtcInstant,
+    limits: FreshnessLimits,
+) -> ObservationAge {
+    if observed_at.subsec_nanos() >= 1_000_000_000 || evaluated_at.subsec_nanos() >= 1_000_000_000 {
+        return ObservationAge::UnsupportedInstant;
+    }
+    let age = instant_nanos(evaluated_at) - instant_nanos(observed_at);
+    if age > i128::from(limits.maximum_age.get()) * 1_000_000 {
+        ObservationAge::TooOld
+    } else if -age > i128::from(limits.future_skew.get()) * 1_000_000 {
+        ObservationAge::TooFarInFuture
+    } else {
+        ObservationAge::WithinLimits
+    }
+}
 
 /// Complete exact semantic freshness tuple.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -92,6 +133,8 @@ pub struct FreshnessReport {
     pub status: FreshnessStatus,
     /// Every changed semantic key axis.
     pub mismatches: BTreeSet<FreshnessMismatch>,
+    /// Exact instant of this evaluation, including historical evaluations.
+    pub evaluated_at: UtcInstant,
 }
 
 /// Evaluates exact semantic identity and age against an injected clock.
@@ -100,38 +143,23 @@ pub fn evaluate_evidence_freshness(
     observed: &FreshnessKey,
     expected: &FreshnessKey,
     observed_at: Option<UtcInstant>,
-    maximum_age: Option<DurationMillis>,
+    limits: Option<FreshnessLimits>,
     evaluated_at: UtcInstant,
 ) -> FreshnessReport {
     let mismatches = key_mismatches(observed, expected);
-    let Some(observed_at) = observed_at else {
-        return FreshnessReport {
-            status: FreshnessStatus::Unknown,
-            mismatches,
-        };
-    };
-    let Some(maximum_age) = maximum_age else {
-        return FreshnessReport {
-            status: FreshnessStatus::Unknown,
-            mismatches,
-        };
-    };
-    let observed_millis = instant_nanos(observed_at) / 1_000_000;
-    let evaluated_millis = instant_nanos(evaluated_at) / 1_000_000;
-    if observed_millis > evaluated_millis + CLOCK_TOLERANCE_MILLIS {
-        return FreshnessReport {
-            status: FreshnessStatus::Unknown,
-            mismatches,
-        };
-    }
-    let stale_by_age = observed_millis + i128::from(maximum_age.get()) < evaluated_millis;
+    let age = observed_at
+        .zip(limits)
+        .map(|(instant, limits)| classify_observation_age(instant, evaluated_at, limits));
     FreshnessReport {
-        status: if mismatches.is_empty() && !stale_by_age {
-            FreshnessStatus::Fresh
-        } else {
-            FreshnessStatus::Stale
+        status: match age {
+            None | Some(ObservationAge::TooFarInFuture | ObservationAge::UnsupportedInstant) => {
+                FreshnessStatus::Unknown
+            }
+            Some(ObservationAge::WithinLimits) if mismatches.is_empty() => FreshnessStatus::Fresh,
+            Some(ObservationAge::WithinLimits | ObservationAge::TooOld) => FreshnessStatus::Stale,
         },
         mismatches,
+        evaluated_at,
     }
 }
 
