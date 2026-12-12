@@ -200,7 +200,10 @@ pub fn evaluate_precise_participants(
             }
             let facts = required_facet_input(input.facts.input.clone());
             let evidence = input.evidence.filter(|evidence| {
-                input.campaign.and_then(CampaignSelectionReport::history)
+                input
+                    .campaign
+                    .filter(|report| report.matches_universe(universe))
+                    .and_then(CampaignSelectionReport::history)
                     == Some(evidence.history())
             });
             let mut decision: FacetDecision = evaluate_precise_facet_decision(

@@ -10,7 +10,7 @@
  "optional_native": "not_activated",
  "complete_universe_reference_gate": {
   "status": "pending_independent_reacceptance",
-  "reviewed_commit": "333591897eb76e6358e759e288020a1018494258",
+  "reviewed_commit": "7048baf832cfb5e7f9ab2f3402283ce4195d40f7",
   "repair_report": "implementation/reports/S076-GATE-REPAIR.md",
   "required_after": "S076",
   "blocks": "S077"

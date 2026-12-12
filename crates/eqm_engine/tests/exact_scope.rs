@@ -1730,8 +1730,29 @@ fn universe_in_context(
     policy_revision: u64,
     release_context: Option<eqm_domain::Sha256Digest>,
 ) -> Result<RequiredUniverse, Box<dyn Error>> {
+    universe_with_authority(
+        graph,
+        map,
+        region,
+        policy_revision,
+        release_context,
+        (
+            EvaluationMode::PullRequest,
+            AuthorityOrigin::TrustedInvocation,
+        ),
+    )
+}
+
+fn universe_with_authority(
+    graph: &FinalizedWorkspaceGraph,
+    map: &RequirementScenarioBindings,
+    region: Option<&str>,
+    policy_revision: u64,
+    release_context: Option<eqm_domain::Sha256Digest>,
+    (mode, origin): (EvaluationMode, AuthorityOrigin),
+) -> Result<RequiredUniverse, Box<dyn Error>> {
     let request = PolicyProfileRequest::new(
-        AuthorityOrigin::TrustedInvocation,
+        origin,
         PolicyRef::new(
             PolicyId::new("consumer.critical_flow")?,
             Revision::new(policy_revision)?,
@@ -1745,12 +1766,7 @@ fn universe_in_context(
             )],
         )?],
     )?;
-    let selection = select_policy_profiles(
-        graph.graph(),
-        EvaluationMode::PullRequest,
-        Some(&request),
-        None,
-    )?;
+    let selection = select_policy_profiles(graph.graph(), mode, Some(&request), None)?;
     let profile = graph
         .graph()
         .profiles()
@@ -2729,7 +2745,17 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
         WaiverControls, WaiverFacetFacts, WaiverRequest, assess_executable_selections,
         bind_expected_selections, evaluate_precise_facet_decision,
     };
-    let (_root, fixture, universe) = complete_reference_scenario()?;
+    let (fixture_root, fixture, universe) =
+        complete_reference_fixture_with(EvidenceKind::Test, |root| {
+            let path = root.join("eqm/bindings/android.fixture_otp.toml");
+            let text = fs::read_to_string(&path)?;
+            let (_, evidence) = text.split_once("[[evidence]]").ok_or("evidence")?;
+            let second = evidence
+                .replace("identifier_behavior", "identifier_second")
+                .replace("signupIdentifierDefaultsToEmail", "signupIdentifierSecond");
+            fs::write(path, format!("{text}\n[[evidence]]{second}"))?;
+            Ok(())
+        })?;
     let key = &fixture.expected.coordinate;
     let universe = bind_expected_selections(
         universe,
@@ -3005,9 +3031,114 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
             .is_none_or(|report| report.contributing.is_none())
     );
 
+    let replay_graph = finalize(&eqm_manifest::load_workspace(fixture_root.path(), None)?)?;
+    for (mode, origin, golden) in [
+        (
+            EvaluationMode::PullRequest,
+            AuthorityOrigin::TrustedInvocation,
+            FacetStatus::Waived,
+        ),
+        (
+            EvaluationMode::Development,
+            AuthorityOrigin::CandidateLocal,
+            FacetStatus::Unknown,
+        ),
+    ] {
+        let other = universe_with_authority(
+            &replay_graph,
+            universe.scope_bindings(),
+            Some("us"),
+            1,
+            None,
+            (mode, origin),
+        )?;
+        let other = bind_expected_selections(
+            other,
+            BTreeMap::from([(key.clone(), vec![fixture.expected.selection.clone()])]),
+        )?;
+        let replay = eqm_engine::assess_authorized_campaign(
+            &other,
+            expected,
+            Some(&eqm_engine::CampaignPolicy {
+                origin,
+                ..policy.clone()
+            }),
+            &[delivery],
+        )?;
+        assert_eq!(replay.history(), campaign.history());
+        assert_eq!(
+            replay.matches_universe(&universe),
+            golden == FacetStatus::Waived
+        );
+        let input = eqm_engine::PreciseParticipantFacet {
+            campaign: Some(&replay),
+            ..precise
+        };
+        let oracle = reference_evaluation::evaluate(
+            &universe,
+            evaluated_at,
+            configuration,
+            [(key.clone(), input)],
+        )?;
+        let actual = eqm_engine::evaluate_precise_participants(
+            &universe,
+            evaluated_at,
+            configuration,
+            BTreeMap::from([(key.clone(), input)]),
+        )?;
+        reference_evaluation::assert_matches(&oracle, &actual);
+        let decision = &actual.resolution().decisions()[key];
+        assert_eq!(decision.status(), golden);
+        assert_eq!(
+            decision
+                .waiver()
+                .and_then(|report| report.contributing.as_ref()),
+            (golden == FacetStatus::Waived).then_some(waiver.id()),
+        );
+        if golden == FacetStatus::Unknown {
+            assert!(
+                actual
+                    .targets()
+                    .values()
+                    .all(|target| target.status() == TargetConformance::Nonconformant)
+            );
+        }
+    }
+
+    let mut second = fixture.expected.clone();
+    let mut source = second.selection.source().clone();
+    source.specification = EvidenceSpecId::new("identifier_second")?;
+    let definition =
+        &replay_graph.graph().bindings()[&source.binding].evidence()[&source.specification];
+    source.specification_digest = eqm_manifest::canonicalize_evidence_spec_v2(definition)?.digest();
+    second.structural.evidence_spec_id = source.specification.clone();
+    second.structural.evidence_spec_digest = source.specification_digest.as_digest();
+    second.selection = ExpectedSelectionManifest::new(
+        source,
+        EvidenceKind::Test,
+        SelectionCountUnit::LogicalTestCase,
+        vec![LogicalCaseId::new("fixture.second")?],
+        vec![],
+        false,
+    )?;
+    let two_expected = [fixture.expected.clone(), second];
+    let manifests = two_expected
+        .iter()
+        .map(|expected| expected.selection.clone())
+        .collect::<Vec<_>>();
+    let multiple = bind_expected_selections(
+        universe.clone(),
+        BTreeMap::from([(key.clone(), manifests.clone())]),
+    )?;
+    let reversed = bind_expected_selections(
+        universe.clone(),
+        BTreeMap::from([(key.clone(), manifests.into_iter().rev().collect())]),
+    )?;
     let empty_campaign =
-        eqm_engine::assess_authorized_campaign(&universe, expected, Some(&policy), &[])?;
-    let empty_selection = assess_executable_selections(&universe, expected, &[])?;
+        eqm_engine::assess_authorized_campaign(&reversed, &two_expected, Some(&policy), &[])?;
+    let empty_selection = assess_executable_selections(&multiple, &two_expected, &[])?;
+    assert!(empty_campaign.matches_universe(&multiple));
+    assert_eq!(empty_campaign.history(), Some(empty_selection.history()));
     let prior_fresh = FacetEvaluationInput {
         freshness: FreshnessStatus::Fresh,
         ..input.clone()
@@ -3031,11 +3162,14 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
             ..precise
         };
         let result = eqm_engine::evaluate_precise_participants(
-            &universe,
+            &multiple,
             at,
             configuration,
             BTreeMap::from([(key.clone(), empty)]),
         )?;
+        let oracle =
+            reference_evaluation::evaluate(&multiple, at, configuration, [(key.clone(), empty)])?;
+        reference_evaluation::assert_matches(&oracle, &result);
         let decision = &result.resolution().decisions()[key];
         assert_eq!(decision.status(), golden);
         let contributing = decision

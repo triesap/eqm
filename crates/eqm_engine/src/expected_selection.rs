@@ -43,12 +43,13 @@ impl Error for ExpectedSelectionBindingError {}
 
 /// Attaches explicit pre-result expectations to the private semantic context.
 /// The application must verify supplied semantic digests and protected origin;
-/// this pure operation checks graph association and retains all definitions.
+/// this pure operation checks graph association and freezes all definitions
+/// in source order within each coordinate.
 pub fn bind_expected_selections(
     mut universe: RequiredUniverse,
-    selections: ExpectedSelectionMap,
+    mut selections: ExpectedSelectionMap,
 ) -> Result<RequiredUniverse, ExpectedSelectionBindingError> {
-    for (key, manifests) in &selections {
+    for (key, manifests) in &mut selections {
         if !universe.contains(key) {
             return Err(ExpectedSelectionBindingError::Coordinate);
         }
@@ -64,7 +65,7 @@ pub fn bind_expected_selections(
         }) {
             return Err(ExpectedSelectionBindingError::AmbiguousCountUnit);
         }
-        for manifest in manifests {
+        for manifest in manifests.iter() {
             let source = manifest.source();
             if !seen.insert((source.binding.clone(), source.specification.clone())) {
                 return Err(ExpectedSelectionBindingError::Duplicate);
@@ -89,14 +90,15 @@ pub fn bind_expected_selections(
                 return Err(ExpectedSelectionBindingError::Specification);
             }
         }
+        manifests.sort_unstable_by(|left, right| left.source().cmp(right.source()));
     }
-    universe.context.expected_selections = Some(selections);
+    std::sync::Arc::make_mut(&mut universe.context).expected_selections = Some(selections);
     Ok(universe)
 }
 impl RequiredUniverse {
     /// Returns explicit expectations, including a deliberately empty unresolved map.
     #[must_use]
-    pub const fn expected_selections(&self) -> Option<&ExpectedSelectionMap> {
+    pub fn expected_selections(&self) -> Option<&ExpectedSelectionMap> {
         self.context.expected_selections.as_ref()
     }
     /// Same finalized semantic graph check for application component preparation.

@@ -784,6 +784,16 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S076 campaign authority follow-up:** The independent review of
+`7048baf` found that identical retry histories could carry campaign selection
+across different evaluation authorities. Retain the exact immutable selecting
+context in each campaign report and require it along with history equality.
+Freeze each coordinate's expected manifests in source order, preserving the
+complete conjunction across input permutations. Exercise a candidate-local
+report against the trusted universe and preserve the explicit waiver and
+no-waiver controls, including the reversed manifest order. Require fresh
+complete-evaluator acceptance of the committed follow-up before S077.
+
 **DEV-035 S076 gate repair:** The independent review of `3335918` holds
 S077. Admit exact provider-only scenario evidence through an assigned,
 participating execution target without adding a target occurrence to the

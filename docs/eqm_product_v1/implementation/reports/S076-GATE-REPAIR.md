@@ -39,6 +39,37 @@ source candidate's receipts count toward qualification. Independent local
 source and evidence review accepted the repair and matched all nine
 changed Rust files to the tested manifest.
 
+## Campaign authority follow-up
+
+Separate gate review of `7048baf832cfb5e7f9ab2f3402283ce4195d40f7`
+found that a development report could supply evidence to a trusted evaluation
+when both histories were equal. A report now retains the immutable semantic
+context of its selection. Both evaluator paths check that context and the typed
+history before the campaign can contribute evidence to a facet decision or waiver.
+Independently derived contexts with equal graph, policy, authority, expectations
+and all other frozen inputs remain interchangeable. Expected manifests within
+each coordinate form a conjunction and are stored in canonical source order.
+
+The exact-scope regression selects the same retry history in both candidate-local
+Development and trusted Pull Request contexts. The trusted selection retains its
+contributing waiver. Applying the development report in the trusted context leaves
+the facet unknown and unable to contribute a waiver. Both evaluator paths agree
+on the rejected report and affected target decisions.
+With two frozen manifests supplied in opposite orders, both evaluators retain
+the matching campaign and the waiver still contributes.
+
+Campaign reports share the frozen context with their universe. The eight
+universe accessors that read that context now require runtime calls.
+The workspace has no constant-context callers of those accessors.
+
+The follow-up passed the focused exact-scope regression, formatting, locked
+workspace compilation and strict workspace Clippy under Rust 1.99.0. The
+engine and application gate passed 336 executions across 33 summaries.
+The standard gate passed 993 executions across 92 summaries, including seven
+end-to-end executions. Both test gates had zero failures and zero ignored tests.
+Independent local source and evidence review accepted the follow-up and
+matched all eight changed Rust files to the final tested manifest.
+
 ## Gate
 
 S077 remains held until separate independent acceptance of the committed

@@ -227,7 +227,7 @@ fn participates(subject: &ScopeSubject, target: &TargetId) -> bool {
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvaluatedFacets {
-    context: crate::obligations::EvaluationContext,
+    context: std::sync::Arc<crate::obligations::EvaluationContext>,
     decisions: BTreeMap<ObligationKey, FacetDecision>,
 }
 

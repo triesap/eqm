@@ -119,7 +119,9 @@ fn omission_and_independent_strength_weakening_are_detected() -> Result<(), Box<
         .clone();
     let mut omitted = baseline.clone();
     omitted.coordinates.remove(&key);
-    omitted.context.obligations.remove(&key);
+    std::sync::Arc::make_mut(&mut omitted.context)
+        .obligations
+        .remove(&key);
     assert_eq!(
         enforce_required_universe_strengthening(&omitted, &baseline),
         Err(MonotonicityError::Weakening)
@@ -127,8 +129,7 @@ fn omission_and_independent_strength_weakening_are_detected() -> Result<(), Box<
     assert!(!baseline.is_subset_of(&omitted));
     for axis in 0..3 {
         let mut candidate = baseline.clone();
-        let strength = &mut candidate
-            .context
+        let strength = &mut std::sync::Arc::make_mut(&mut candidate.context)
             .obligations
             .get_mut(&key)
             .ok_or("obligation")?
@@ -188,11 +189,13 @@ fn mode_origin_scope_and_expected_selection_contexts_are_not_interchangeable()
 -> Result<(), Box<dyn Error>> {
     let baseline = checked(false)?;
     let mut mode = baseline.clone();
-    mode.context.mode = crate::EvaluationMode::Release;
+    std::sync::Arc::make_mut(&mut mode.context).mode = crate::EvaluationMode::Release;
     let mut origin = baseline.clone();
-    origin.context.origin = crate::AuthorityOrigin::ProtectedBaseline;
+    std::sync::Arc::make_mut(&mut origin.context).origin =
+        crate::AuthorityOrigin::ProtectedBaseline;
     let mut scope = baseline.clone();
-    scope.context.scope_bindings = RequirementScenarioBindings::new(Vec::new())?;
+    std::sync::Arc::make_mut(&mut scope.context).scope_bindings =
+        RequirementScenarioBindings::new(Vec::new())?;
     let selection = crate::bind_expected_selections(baseline.clone(), BTreeMap::new())?;
     for candidate in [mode, origin, scope, selection] {
         assert_eq!(

@@ -84,11 +84,18 @@ enum CampaignEvidence<'a> {
 /// Current campaign policy decision and its full evidence audit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CampaignSelectionReport<'a> {
+    context: std::sync::Arc<crate::obligations::EvaluationContext>,
     state: CampaignSelectionState,
     evidence: CampaignEvidence<'a>,
 }
 
 impl<'a> CampaignSelectionReport<'a> {
+    /// Whether the report belongs to this exact frozen evaluation context.
+    #[must_use]
+    pub fn matches_universe(&self, universe: &RequiredUniverse) -> bool {
+        std::sync::Arc::ptr_eq(&self.context, &universe.context) || self.context == universe.context
+    }
+
     /// Selected, missing, or ambiguous explicit authority.
     #[must_use]
     pub const fn state(&self) -> &CampaignSelectionState {
@@ -211,5 +218,9 @@ pub fn assess_authorized_campaign<'a>(
                 .map_err(CampaignSelectionError::Audit)?,
         ))
     };
-    Ok(CampaignSelectionReport { state, evidence })
+    Ok(CampaignSelectionReport {
+        context: universe.context.clone(),
+        state,
+        evidence,
+    })
 }

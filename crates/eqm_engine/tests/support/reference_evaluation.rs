@@ -137,7 +137,10 @@ pub(super) fn evaluate<'a, 'input: 'a>(
             facts.context_valid = false;
         }
         let selected = prepared.evidence.filter(|evidence| {
-            prepared.campaign.and_then(CampaignSelectionReport::history)
+            prepared
+                .campaign
+                .filter(|report| report.matches_universe(universe))
+                .and_then(CampaignSelectionReport::history)
                 == Some(evidence_history(*evidence))
         });
         let decision = evaluate_precise_facet_decision(
