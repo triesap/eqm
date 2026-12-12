@@ -141,8 +141,14 @@ source and local evidence review passed. Exact cohort verification and shared
 history reconciliation prevent evidence reuse and split-history comparison.
 See the [comparison conclusion report](reports/S074.md).
 
-There are 74 numbered local acceptances. S075–S211 remain (137 unaccepted steps).
-S075 is next. Mandatory independent complete-universe/reference-evaluator
+S075 reference evaluation passed 177 engine/test-support and 983 standard
+test executions without failures or ignored tests. Independent source and
+local evidence review passed. Literal lifecycle outcomes and both complete
+participant conclusions agree with the reference. See the
+[reference evaluation report](reports/S075.md).
+
+There are 75 numbered local acceptances. S076–S211 remain (136 unaccepted steps).
+S076 is next. Mandatory independent complete-universe/reference-evaluator
 acceptance still follows S076 before S077.
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or

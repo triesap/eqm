@@ -1,5 +1,7 @@
 //! S052 owning exact-scope controls over real authored workspace ingestion.
 
+#[path = "support/reference_evaluation.rs"]
+mod reference_evaluation;
 mod support;
 
 use eqm_domain::{
@@ -411,6 +413,14 @@ fn checked_count_coverage_fixture_for(
     provider: bool,
     kind: eqm_domain::EvidenceKind,
 ) -> Result<(tempfile::TempDir, CoverageFixture, RequiredUniverse), Box<dyn Error>> {
+    checked_count_coverage_fixture_with(provider, kind, |_| Ok(()))
+}
+
+fn checked_count_coverage_fixture_with(
+    provider: bool,
+    kind: eqm_domain::EvidenceKind,
+    mutate: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+) -> Result<(tempfile::TempDir, CoverageFixture, RequiredUniverse), Box<dyn Error>> {
     let (root, loaded) = support::loaded_example_with(|root| {
         // The example intentionally has no OTP binding. Declare an explicit
         // synthetic mapping before ingestion; never reuse the identifier mapping
@@ -453,7 +463,7 @@ fn checked_count_coverage_fixture_for(
                 ),
             )?;
         }
-        Ok(())
+        mutate(root)
     })?;
     let graph = finalize(&loaded)?;
     let map = if provider {
@@ -476,6 +486,27 @@ fn checked_count_coverage_fixture_for(
         .ok_or("checked grouped behavior missing")?
         .clone();
     Ok((root, coverage_fixture_for(&graph, key, kind)?, required))
+}
+
+fn complete_reference_scenario()
+-> Result<(tempfile::TempDir, CoverageFixture, RequiredUniverse), Box<dyn Error>> {
+    checked_count_coverage_fixture_with(false, eqm_domain::EvidenceKind::Test, |root| {
+        let contracts = root.join("eqm/contracts");
+        let identifier = contracts.join("auth.signup.identifier.toml");
+        fs::write(
+            &identifier,
+            fs::read_to_string(&identifier)?
+                .replace("level = \"required\"", "level = \"optional\""),
+        )?;
+        let otp = contracts.join("auth.signup.otp.toml");
+        let definition = fs::read_to_string(&otp)?;
+        let (definition, _) = definition
+            .split_once("\n[[fragments]]")
+            .ok_or("fixture fragment")?;
+        fs::write(otp, format!("{definition}\n"))?;
+        fs::remove_file(contracts.join("participation.signup.otp_six_digits.toml"))?;
+        Ok(())
+    })
 }
 
 #[test]
@@ -1786,30 +1817,35 @@ fn participant_aggregation_preserves_group_denominators_and_complete_blocking_de
         let evaluated_at = "2026-01-02T03:00:00Z".parse()?;
         let configuration = eqm_domain::TrustConfigurationDigest::hash_content(b"fixture trust");
         let unverified = BTreeMap::new();
+        let precise = PreciseParticipantFacet {
+            facts: WaiverFacetFacts {
+                context: &context,
+                input: &false_input,
+            },
+            expected: &context,
+            controls: None,
+            waivers: &[],
+            evidence: None,
+            campaign: None,
+            verification: FacetVerification {
+                configuration,
+                evaluated_at,
+                inputs: &unverified,
+            },
+        };
         let asserted_false = evaluate_precise_participants(
             &universe,
             evaluated_at,
             configuration,
-            BTreeMap::from([(
-                group.clone(),
-                PreciseParticipantFacet {
-                    facts: WaiverFacetFacts {
-                        context: &context,
-                        input: &false_input,
-                    },
-                    expected: &context,
-                    controls: None,
-                    waivers: &[],
-                    evidence: None,
-                    campaign: None,
-                    verification: FacetVerification {
-                        configuration,
-                        evaluated_at,
-                        inputs: &unverified,
-                    },
-                },
-            )]),
+            BTreeMap::from([(group.clone(), precise)]),
         )?;
+        let reference = reference_evaluation::evaluate(
+            &universe,
+            evaluated_at,
+            configuration,
+            [(group.clone(), precise)],
+        )?;
+        reference_evaluation::assert_matches(&reference, &asserted_false);
         assert_eq!(
             asserted_false.resolution().facets()[group],
             FacetStatus::Unknown
@@ -2601,7 +2637,7 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
         WaiverControls, WaiverFacetFacts, WaiverRequest, assess_executable_selections,
         bind_expected_selections, evaluate_precise_facet_decision,
     };
-    let (_root, fixture, universe) = checked_count_coverage_fixture(false)?;
+    let (_root, fixture, universe) = complete_reference_scenario()?;
     let key = &fixture.expected.coordinate;
     let universe = bind_expected_selections(
         universe,
@@ -2806,6 +2842,53 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
             .and_then(|report| report.contributing.as_ref()),
         Some(waiver.id())
     );
+    let policy = eqm_engine::CampaignPolicy {
+        coordinate: key.clone(),
+        identity: context.identity,
+        origin: universe.authority_origin(),
+        plan: fixture.lineage.plan().clone(),
+        eligible: BTreeSet::from([fixture.lineage.campaign().clone()]),
+        supersessions: BTreeSet::new(),
+    };
+    let campaign =
+        eqm_engine::assess_authorized_campaign(&universe, expected, Some(&policy), &[delivery])?;
+    let precise = eqm_engine::PreciseParticipantFacet {
+        facts,
+        expected: &context,
+        controls: request.controls,
+        waivers: &candidates,
+        evidence: Some(FacetEvidence::Executable(&selected)),
+        campaign: Some(&campaign),
+        verification: FacetVerification {
+            configuration,
+            evaluated_at,
+            inputs: &independently_assessed,
+        },
+    };
+    let reference = reference_evaluation::evaluate(
+        &universe,
+        evaluated_at,
+        configuration,
+        [(key.clone(), precise)],
+    )?;
+    let actual = eqm_engine::evaluate_precise_participants(
+        &universe,
+        evaluated_at,
+        configuration,
+        BTreeMap::from([(key.clone(), precise)]),
+    )?;
+    reference_evaluation::assert_matches(&reference, &actual);
+    assert_eq!(reference.decisions[key].status(), FacetStatus::Waived);
+    assert_eq!(reference.targets.len(), 2);
+    for assessment in reference.targets.values() {
+        assert_eq!(
+            assessment.status,
+            TargetConformance::ConditionallyConformant
+        );
+        assert_eq!(assessment.waivers, BTreeSet::from([waiver.id().clone()]));
+        assert_eq!(assessment.required, BTreeSet::from([key.clone()]));
+        assert!(assessment.missing.is_empty());
+    }
 
     let mut expected_runtime = fixture.expected.clone();
     let runtime_digest = Sha256Digest::hash_content(b"mandatory runtime object");
@@ -3017,6 +3100,18 @@ fn unknown_requirement_and_false_coordinate_participation_is_visible_not_applica
                 .coordinates()
                 .iter()
                 .any(|key| key.requirement.as_str() == REQUIREMENT)
+        );
+        let at = support::evaluation_time()?;
+        let trust =
+            eqm_domain::TrustConfigurationDigest::hash_content(b"fixture trust configuration");
+        let reference = reference_evaluation::evaluate(&required, at, trust, [])?;
+        let actual =
+            eqm_engine::evaluate_precise_participants(&required, at, trust, BTreeMap::new())?;
+        reference_evaluation::assert_matches(&reference, &actual);
+        assert!(
+            outcomes
+                .iter()
+                .all(|coordinate| reference.unresolved.contains(*coordinate))
         );
     }
     Ok(())

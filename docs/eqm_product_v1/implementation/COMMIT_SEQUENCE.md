@@ -9,11 +9,11 @@ implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
 **Current continuation — 2026-12-12:** the live
-[progress ledger](progress.json) and [status](STATUS.md) record 74 numbered local
-acceptances through S074, including S047's residual participant aggregation.
-S066 recovery and the S067–S074 evaluator contributions passed their original
+[progress ledger](progress.json) and [status](STATUS.md) record 75 numbered local
+acceptances through S075, including S047's residual participant aggregation.
+S066 recovery and the S067–S075 evaluator contributions passed their original
 and allocated gates under Rust 1.99.0 and final independent local acceptance.
-S075–S211 remain (137 unfinished steps). Earlier
+S076–S211 remain (136 unfinished steps). Earlier
 acceptance counts in the paragraphs below are historical checkpoints, not the
 current frontier. This reconciliation changes no product requirement or gate.
 
@@ -782,6 +782,20 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S075 allocation:** Compose the existing checked facet primitives
+over frozen fixture inputs in an unoptimized test-only reference path.
+Traverse every derived coordinate and visible unresolved scope, retain
+exact decisions and evidence provenance, then independently enumerate the
+target, provider and scenario participation denominator. Compare the
+reference result against literal lifecycle outcomes and the complete
+participant evaluator. Exercise explicit current campaign selection,
+conjunctive selections, distinct-case failure, same-case retry instability,
+immutable conflict, missing evidence, freshness, precise waiver and declared
+inapplicability. Permute only semantically unordered fixture inputs.
+The original owning and standard gates and independent review remain
+required. This is the S075 contribution to RA03. The broader adversarial
+matrix and complete-universe/reference-evaluator gate remain at S076.
 
 **DEV-035 S074 allocation:** Derive contract-relative equivalence at the
 checked application comparison boundary. Bind the complete participant
