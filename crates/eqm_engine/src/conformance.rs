@@ -91,11 +91,27 @@ pub struct FacetEvaluationInput {
 /// Applies the normative facet-status precedence table.
 #[must_use]
 pub fn evaluate_facet_status(input: &FacetEvaluationInput) -> FacetStatus {
+    let status = provisional_facet_status(input, input.context_valid);
+    if matches!(
+        status,
+        FacetStatus::Failed | FacetStatus::Stale | FacetStatus::Missing
+    ) && matches!(input.waiver, WaiverEvaluation::Waived(_))
+    {
+        FacetStatus::Waived
+    } else {
+        status
+    }
+}
+
+pub(crate) fn provisional_facet_status(
+    input: &FacetEvaluationInput,
+    context_valid: bool,
+) -> FacetStatus {
     if input.applicability == TruthValue::False {
         return FacetStatus::NotApplicable;
     }
     if input.applicability == TruthValue::Unknown
-        || !input.context_valid
+        || !context_valid
         || input.coverage == CoverageStatus::Unknown
         || input.outcome == EvidenceOutcome::Unknown
         || input.freshness == FreshnessStatus::Unknown
@@ -107,27 +123,18 @@ pub fn evaluate_facet_status(input: &FacetEvaluationInput) -> FacetStatus {
     if input.outcome == EvidenceOutcome::Unstable {
         return FacetStatus::Unstable;
     }
-    let provisional = if input.outcome == EvidenceOutcome::Failed
+    if input.outcome == EvidenceOutcome::Failed
         || input.trust == TrustEvaluation::Insufficient
         || supporting_contains(input, SupportingCheck::Failed)
     {
-        Some(FacetStatus::Failed)
+        FacetStatus::Failed
     } else if input.freshness == FreshnessStatus::Stale {
-        Some(FacetStatus::Stale)
+        FacetStatus::Stale
     } else if input.coverage == CoverageStatus::Missing
         || input.outcome == EvidenceOutcome::Missing
         || supporting_contains(input, SupportingCheck::Missing)
     {
-        Some(FacetStatus::Missing)
-    } else {
-        None
-    };
-    if let Some(status) = provisional {
-        if matches!(input.waiver, WaiverEvaluation::Waived(_)) {
-            FacetStatus::Waived
-        } else {
-            status
-        }
+        FacetStatus::Missing
     } else {
         FacetStatus::Satisfied
     }
@@ -239,7 +246,7 @@ pub(crate) fn evaluate_prepared_facets(
         context: universe.context.clone(),
         facets: inputs
             .into_iter()
-            .map(|(key, input)| (key, evaluate_facet_status(&input)))
+            .map(|(key, input)| (key, provisional_facet_status(&input, input.context_valid)))
             .collect(),
     })
 }

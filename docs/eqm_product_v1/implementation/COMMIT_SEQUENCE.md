@@ -9,11 +9,11 @@ implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
 **Current continuation — 2026-12-12:** the live
-[progress ledger](progress.json) and [status](STATUS.md) record 69 numbered local
-acceptances through S070, with S047 residual aggregation at S073. S066 recovery
-and the S067–S070 evaluator contributions passed their original and allocated
+[progress ledger](progress.json) and [status](STATUS.md) record 70 numbered local
+acceptances through S071, with S047 residual aggregation at S073. S066 recovery
+and the S067–S071 evaluator contributions passed their original and allocated
 gates under Rust 1.99.0 and final independent local acceptance.
-S047 residual and S071–S211 remain (142 unfinished steps). Earlier
+S047 residual and S072–S211 remain (141 unfinished steps). Earlier
 acceptance counts in the paragraphs below are historical checkpoints, not the
 current frontier. This reconciliation changes no product requirement or gate.
 
@@ -34,7 +34,7 @@ acceptances). S057 subsequently passed its allocated gates (56 numbered local
 acceptances). S047 aggregation plus S058–S211 remain unfinished.
 See [independent review](reports/CODEX-b442b80.md).
 
-**Next order:** S071–S076, mandatory independent complete-universe
+**Next order:** S072–S076, mandatory independent complete-universe
 and reference-evaluator acceptance before S077, then S077–S211 subject to their
 existing dependencies and gates. RF84 is accepted for its allocated P04-R4C
 contribution. Retain DEV-033 representation/provenance decisions: exact checked
@@ -782,6 +782,22 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S071 allocation:** Evaluate precise waivers against the actual
+derived policy and coordinate, independent matching contexts for the facet
+facts and approval, and a protected approval of the entire waiver definition.
+Bind the full subject, grouped participant assignments and pre-result identity.
+Require both policy and waiver compensating controls for this same context. Use the
+existing calendar window, duration, and approver rules. Derive the provisional
+facet status from the canonical precedence after exact context admission and
+before examining waivers. A foreign or incomplete context is Unknown even
+when the supplied facts say inapplicable. Only a
+sole eligible waiver on Failed, Stale, or Missing contributes. Duplicate
+waiver identities cannot contribute. Keep competing and rejected waivers
+visible, and preserve the original status for
+non-waivable or ambiguous cases. The pure evaluation cannot authenticate or
+issue approvals. The checked facet carrier ignores bare asserted waiver IDs.
+Protected ingress and decision reporting remain later steps.
 
 **DEV-035 S070 allocation:** Represent one mandatory input with a typed object
 identity, pre-result obligation identity, exact subject, trust configuration,

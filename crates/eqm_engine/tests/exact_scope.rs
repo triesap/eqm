@@ -2349,6 +2349,63 @@ fn legacy_waiver_cannot_flatten_exact_scenario_subject() -> Result<(), Box<dyn E
 }
 
 #[test]
+fn precise_waiver_evaluation_requires_complete_group_subject_assignments()
+-> Result<(), Box<dyn Error>> {
+    use eqm_engine::{
+        FacetStatus, WaiverContext, WaiverFacetFacts, WaiverRequest, evaluate_facet_waivers,
+    };
+    for provider in [false, true] {
+        let (_root, fixture, universe) = checked_count_coverage_fixture(provider)?;
+        let mut context = WaiverContext {
+            coordinate: fixture.expected.coordinate.clone(),
+            identity: fixture.expected.identity,
+            subject: fixture.expected.structural.subject.clone(),
+            target: fixture.expected.structural.target.clone(),
+            subjects: fixture.expected.subjects.clone(),
+        };
+        let input = FacetEvaluationInput {
+            applicability: TruthValue::True,
+            context_valid: true,
+            coverage: CoverageStatus::Missing,
+            outcome: EvidenceOutcome::Missing,
+            freshness: FreshnessStatus::Fresh,
+            trust: TrustEvaluation::Sufficient,
+            structure: SupportingCheck::NotRequired,
+            exposure: SupportingCheck::NotRequired,
+            release: SupportingCheck::NotRequired,
+            waiver: WaiverEvaluation::NotApplied(BTreeMap::new()),
+        };
+        let evaluated_on = "2026-08-15".parse()?;
+        let assess = |context: &WaiverContext| {
+            evaluate_facet_waivers(
+                WaiverFacetFacts {
+                    context,
+                    input: &input,
+                },
+                &WaiverRequest {
+                    context,
+                    universe: &universe,
+                    evaluated_on,
+                    controls: None,
+                },
+                &[],
+            )
+        };
+        assert_eq!(assess(&context).status, FacetStatus::Missing);
+        let _ = context
+            .subjects
+            .as_mut()
+            .ok_or("group manifest")?
+            .participants
+            .pop_first();
+        assert_eq!(assess(&context).status, FacetStatus::Unknown);
+        context.subjects = None;
+        assert_eq!(assess(&context).status, FacetStatus::Unknown);
+    }
+    Ok(())
+}
+
+#[test]
 fn false_provider_depender_is_not_promoted_by_an_unknown_depender() -> Result<(), Box<dyn Error>> {
     let (_root, loaded) = support::loaded_example_with(|root| {
         provider_workspace(root, true, false)?;

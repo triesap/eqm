@@ -124,7 +124,11 @@ pub use structure::{
     RepositoryEntry, RepositoryEntryKind, RepositoryView, StructureFinding, StructureFindingKind,
     StructureReport, evaluate_structure, evaluate_structure_with_roots,
 };
-pub use waivers::{WaivableStatus, WaiverEvaluation, WaiverInvalidReason, evaluate_waivers};
+pub use waivers::{
+    FacetWaiverReport, WaivableStatus, WaiverApproval, WaiverCandidate, WaiverContext,
+    WaiverControls, WaiverEvaluation, WaiverFacetFacts, WaiverInvalidReason, WaiverRequest,
+    evaluate_facet_waivers, evaluate_waivers,
+};
 
 pub use scope::{ProviderScope, ScenarioScope, ScopeBindingFailure, validate_scope_bindings};
 

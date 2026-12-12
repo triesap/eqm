@@ -202,7 +202,19 @@ fn expected_valid(expected: &CompleteCoverageExpectation) -> bool {
     {
         return false;
     }
-    match (&key.subject, base.subject.scope(), &expected.subjects) {
+    exact_coverage_scope(key, &base.subject, &base.target, expected.subjects.as_ref())
+}
+
+pub(crate) fn exact_coverage_scope(
+    key: &ObligationKey,
+    subject: &EvidenceSubject,
+    target: &eqm_domain::TargetId,
+    subjects: Option<&CoverageSubjectManifest>,
+) -> bool {
+    if !key.subject.participates(target) {
+        return false;
+    }
+    match (&key.subject, subject.scope(), subjects) {
         (ScopeSubject::Target(target), EvidenceScopeSubject::Target(actual), None) => {
             target == actual
         }
@@ -214,7 +226,7 @@ fn expected_valid(expected: &CompleteCoverageExpectation) -> bool {
             targets == scope.selected_targets()
                 && subjects.participants == *scope.participants()
                 && subjects_valid(subjects)
-                && primary_subject_matches(base, subjects)
+                && primary_subject_matches(subject, target, subjects)
         }
         (
             ScopeSubject::CheckedProvider(scope),
@@ -240,13 +252,17 @@ fn expected_valid(expected: &CompleteCoverageExpectation) -> bool {
                 && actual == required
                 && actual.len() == subjects.participants.len()
                 && subjects_valid(subjects)
-                && primary_subject_matches(base, subjects)
+                && primary_subject_matches(subject, target, subjects)
         }
         _ => false,
     }
 }
 
-fn primary_subject_matches(base: &CoverageExpectation, subjects: &CoverageSubjectManifest) -> bool {
+fn primary_subject_matches(
+    subject: &EvidenceSubject,
+    target: &eqm_domain::TargetId,
+    subjects: &CoverageSubjectManifest,
+) -> bool {
     let assignments: BTreeMap<_, _> = subjects
         .subjects
         .assignments()
@@ -254,18 +270,18 @@ fn primary_subject_matches(base: &CoverageExpectation, subjects: &CoverageSubjec
         .map(|assignment| (assignment.occurrence(), assignment))
         .collect();
     subjects.participants.iter().any(|participant| {
-        participant.subject() == &ScenarioSubject::Target(base.target.clone())
+        participant.subject() == &ScenarioSubject::Target(target.clone())
             && assignments
                 .get(participant.occurrence())
                 .is_some_and(|assignment| {
-                    assignment.repository() == base.subject.repository()
-                        && assignment.source_commit() == base.subject.source_commit()
-                        && assignment.build_id() == base.subject.build_id()
-                        && assignment.artifact_digest() == base.subject.artifact_digest()
+                    assignment.repository() == subject.repository()
+                        && assignment.source_commit() == subject.source_commit()
+                        && assignment.build_id() == subject.build_id()
+                        && assignment.artifact_digest() == subject.artifact_digest()
                         && assignment
                             .target_configuration()
                             .map(|value| value.as_digest())
-                            == Some(base.subject.target_configuration_digest())
+                            == Some(subject.target_configuration_digest())
                 })
     })
 }

@@ -119,10 +119,15 @@ tests. Final independent local review passed. Missing dimensions, known
 rejections and a low verified level remain distinct. See the
 [verification facts report](reports/S070.md).
 
-There are 69 numbered local acceptances. S047 denominator safety and exact-scope
+S071 precise waiver application passed 156 engine and 976 standard test
+executions, with zero failures or ignored tests. Independent local review
+passed. Only a uniquely approved waiver for the exact contributing blocker
+can change the pure facet result. See the [waiver report](reports/S071.md).
+
+There are 70 numbered local acceptances. S047 denominator safety and exact-scope
 contributions are retained; identity is accepted; residual aggregation remains S073.
-Remaining numbered work is S047 plus S071–S211 (142 unaccepted steps). Next is
-S071, followed by S072–S076 and mandatory independent complete-universe/reference
+Remaining numbered work is S047 plus S072–S211 (141 unaccepted steps). Next is
+S072, followed by S073–S076 and mandatory independent complete-universe/reference
 evaluator acceptance before S077; continue subsequent eligible work under the
 original gates.
 
