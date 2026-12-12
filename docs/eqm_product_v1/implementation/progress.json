@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S072",
+ "next_step": "S073",
  "implementation": "in_progress",
- "local_verification": "S071_allocated_accepted_Rust1.99_owning156_standard969workspace_plus7endtoend;70_numbered_accepted;S072_next;whole_MVP_incomplete",
+ "local_verification": "S072_allocated_accepted_Rust1.99_owning292_doc5_standard971workspace_plus7endtoend;71_numbered_accepted;S073_next;whole_MVP_incomplete",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -1982,7 +1982,7 @@
   {
    "id": "S071",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "3351217cec8b757012158962c7531baa7d3e223c",
    "report": "implementation/reports/S071.md",
    "verification": [
     "Rust 1.99.0 formatting, locked workspace all-targets check and strict Clippy exited zero on the repaired candidate",
@@ -1996,11 +1996,19 @@
   },
   {
    "id": "S072",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S072.md",
+   "verification": [
+    "Rust 1.99.0 formatting, locked workspace all-targets check and strict Clippy exited zero on the repaired candidate",
+    "Owning eqm_engine and eqm_domain all-targets locked exited zero: 292 executions in 29 summaries, zero failures or ignored tests",
+    "Standard cargo xtask check exited zero: 971 workspace and seven end-to-end executions in 92 summaries, zero failures or ignored tests",
+    "Engine locked doctests exited zero: all five including the corrected private decision carrier construction rejection",
+    "Final independent local acceptance matched all nine changed Rust hashes, all three gate exits, and confirmed the only post-owning change was the reverified doctest comment"
+   ],
+   "baseline_exceptions": [],
+   "implementation_status": "implemented",
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S073",
@@ -3447,7 +3455,7 @@
   "limits": "Approval settles recommended direction; it does not supply undisclosed product repositories, business policies, operational identities or access. Optional embedding remains inactive; publication/deployment and live enforcement remain separately authorized."
  },
  "next_cycle": "EQM-P05",
- "active_step": "S072",
+ "active_step": "S073",
  "cycles": [
   {
    "id": "EQM-P01",
@@ -3500,11 +3508,11 @@
    "first_step": "S059",
    "last_step": "S076",
    "status": "in_progress",
-   "completed_steps": 13,
+   "completed_steps": 14,
    "total_steps": 18,
-   "accepted_steps": 13,
-   "retained_implemented_steps": 13,
-   "next_step": "S072"
+   "accepted_steps": 14,
+   "retained_implemented_steps": 14,
+   "next_step": "S073"
   },
   {
    "id": "EQM-P06",
@@ -3801,7 +3809,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S072",
+ "next_checkpoint": "S073",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",

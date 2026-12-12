@@ -7,7 +7,7 @@ use eqm_domain::{
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Typed identity of a mandatory input.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum VerificationObject {
     /// Exact semantic evidence assertion.
     Evidence(SemanticEvidenceDigest),
@@ -22,7 +22,7 @@ pub enum VerificationObject {
 }
 
 /// Immutable verification coordinates. This binding does not authenticate results.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct VerificationBinding {
     /// Independently expected input identity.
     pub object: VerificationObject,

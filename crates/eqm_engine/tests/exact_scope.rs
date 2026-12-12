@@ -691,8 +691,8 @@ fn reference_selection_uses_frozen_inventory_selector_counts_and_attempts()
         &objects,
         at,
     )?;
-    assert_eq!(report.matched_units, 1);
-    assert_eq!(report.outcome, EvidenceOutcome::Satisfied);
+    assert_eq!(report.matched_units(), 1);
+    assert_eq!(report.outcome(), EvidenceOutcome::Satisfied);
     assert_eq!(report.acceptance(), EvidenceOutcome::Unknown);
     let missing = assess_reference_selections(
         &universe,
@@ -702,8 +702,8 @@ fn reference_selection_uses_frozen_inventory_selector_counts_and_attempts()
         &ReferenceObjects::default(),
         at,
     )?;
-    assert_eq!(missing.outcome, EvidenceOutcome::Missing);
-    assert_eq!(missing.matched_units, 0);
+    assert_eq!(missing.outcome(), EvidenceOutcome::Missing);
+    assert_eq!(missing.matched_units(), 0);
     let wrong_selector = BTreeMap::from([(
         fixture.lineage.logical_case().clone(),
         ReferenceExpectation::Inventory {
@@ -746,7 +746,7 @@ fn reference_selection_uses_frozen_inventory_selector_counts_and_attempts()
         &objects,
         at,
     )?;
-    assert_eq!(failed.outcome, EvidenceOutcome::Failed);
+    assert_eq!(failed.outcome(), EvidenceOutcome::Failed);
     let conflict = assess_reference_selections(
         &universe,
         expected,
@@ -755,8 +755,8 @@ fn reference_selection_uses_frozen_inventory_selector_counts_and_attempts()
         &objects,
         at,
     )?;
-    assert_eq!(conflict.outcome, EvidenceOutcome::Unknown);
-    assert_eq!(conflict.matched_units, 0);
+    assert_eq!(conflict.outcome(), EvidenceOutcome::Unknown);
+    assert_eq!(conflict.matched_units(), 0);
     let retry = EvidenceLineage::from_parts(EvidenceLineageParts {
         plan: Some(fixture.lineage.plan().clone()),
         campaign: Some(fixture.lineage.campaign().clone()),
@@ -780,7 +780,7 @@ fn reference_selection_uses_frozen_inventory_selector_counts_and_attempts()
             &objects,
             at
         )?
-        .outcome,
+        .outcome(),
         EvidenceOutcome::Unstable,
     );
     let missing_object = coverage_assertion_with_payload(
@@ -806,8 +806,8 @@ fn reference_selection_uses_frozen_inventory_selector_counts_and_attempts()
         &objects,
         at,
     )?;
-    assert_eq!(unavailable.outcome, EvidenceOutcome::Missing);
-    assert_eq!(unavailable.matched_units, 0);
+    assert_eq!(unavailable.outcome(), EvidenceOutcome::Missing);
+    assert_eq!(unavailable.matched_units(), 0);
     Ok(())
 }
 
@@ -816,8 +816,9 @@ fn reference_selection_matches_runtime_selector_and_observation_interval()
 -> Result<(), Box<dyn Error>> {
     use eqm_domain::*;
     use eqm_engine::{
-        ReferenceComparison, ReferenceExpectation, ReferenceObjects, assess_reference_selections,
-        bind_expected_selections,
+        FacetEvidence, FacetReason, FacetStatus, FacetVerification, ReferenceComparison,
+        ReferenceExpectation, ReferenceObjects, WaiverContext, WaiverFacetFacts, WaiverRequest,
+        assess_reference_selections, bind_expected_selections, evaluate_precise_facet_decision,
     };
     let (_root, fixture, required) =
         checked_count_coverage_fixture_for(false, EvidenceKind::RuntimeSnapshot)?;
@@ -883,10 +884,68 @@ fn reference_selection_matches_runtime_selector_and_observation_interval()
             evaluated_at,
         )?;
         assert_eq!(
-            report.comparisons.values().next(),
+            report.comparisons().values().next(),
             Some(&BTreeSet::from([expected]))
         );
         assert_eq!(report.acceptance(), EvidenceOutcome::Unknown);
+        let context = WaiverContext {
+            coordinate: fixture.expected.coordinate.clone(),
+            identity: fixture.expected.identity,
+            subject: fixture.result.subject().clone(),
+            target: fixture.result.target().clone(),
+            subjects: fixture.expected.subjects.clone(),
+        };
+        let input = FacetEvaluationInput {
+            applicability: TruthValue::True,
+            context_valid: true,
+            coverage: CoverageStatus::Covered,
+            outcome: EvidenceOutcome::Satisfied,
+            freshness: FreshnessStatus::Fresh,
+            trust: TrustEvaluation::Sufficient,
+            structure: SupportingCheck::NotRequired,
+            exposure: SupportingCheck::Passed,
+            release: SupportingCheck::NotRequired,
+            waiver: WaiverEvaluation::NotApplied(BTreeMap::new()),
+        };
+        let request = WaiverRequest {
+            universe: &universe,
+            context: &context,
+            evaluated_on: evaluated_at.calendar_date(),
+            controls: None,
+        };
+        let inputs = BTreeMap::new();
+        let clock = FacetVerification {
+            configuration: TrustConfigurationDigest::hash_content(b"runtime configuration"),
+            evaluated_at,
+            inputs: &inputs,
+        };
+        let decision = |verification| {
+            evaluate_precise_facet_decision(
+                WaiverFacetFacts {
+                    context: &context,
+                    input: &input,
+                },
+                &request,
+                &[],
+                Some(FacetEvidence::Reference(&report)),
+                verification,
+            )
+        };
+        if expected == ReferenceComparison::Match {
+            let replay = decision(FacetVerification {
+                evaluated_at: snapshot.expires_at(),
+                ..clock
+            });
+            assert_eq!(replay.status(), FacetStatus::Unknown);
+            assert!(replay.reasons().contains(&FacetReason::EvaluationTime));
+        } else {
+            let blocked = decision(clock);
+            assert_eq!(blocked.status(), FacetStatus::Unknown);
+            assert!(blocked.reasons().contains(&FacetReason::ReferenceCount {
+                matched: 0,
+                minimum: report.history().constraints().effective_minimum(),
+            }));
+        }
     }
     Ok(())
 }
@@ -2345,6 +2404,277 @@ fn legacy_waiver_cannot_flatten_exact_scenario_subject() -> Result<(), Box<dyn E
             BTreeSet::from([WaiverInvalidReason::Subject])
         )]))
     );
+    Ok(())
+}
+
+#[test]
+fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver()
+-> Result<(), Box<dyn Error>> {
+    use eqm_domain::*;
+    use eqm_engine::{
+        ExecutableSelectionReason, FacetEvidence, FacetReason, FacetStatus, FacetVerification,
+        VerificationBinding, VerificationCheck, VerificationDimension, VerificationFacts,
+        VerificationObject, VerificationReason, WaiverApproval, WaiverCandidate, WaiverContext,
+        WaiverControls, WaiverFacetFacts, WaiverRequest, assess_executable_selections,
+        bind_expected_selections, evaluate_precise_facet_decision,
+    };
+    let (_root, fixture, universe) = checked_count_coverage_fixture(false)?;
+    let key = &fixture.expected.coordinate;
+    let universe = bind_expected_selections(
+        universe,
+        BTreeMap::from([(key.clone(), vec![fixture.expected.selection.clone()])]),
+    )?;
+    let expected = std::slice::from_ref(&fixture.expected);
+    let delivery = fixture.candidate();
+    let selected = assess_executable_selections(&universe, expected, &[delivery])?;
+    let context = WaiverContext {
+        coordinate: key.clone(),
+        identity: fixture.expected.identity,
+        subject: fixture.result.subject().clone(),
+        target: fixture.result.target().clone(),
+        subjects: fixture.expected.subjects.clone(),
+    };
+    let input = FacetEvaluationInput {
+        applicability: TruthValue::True,
+        context_valid: true,
+        coverage: CoverageStatus::Covered,
+        outcome: EvidenceOutcome::Satisfied,
+        freshness: FreshnessStatus::Stale,
+        trust: TrustEvaluation::Sufficient,
+        structure: SupportingCheck::NotRequired,
+        exposure: SupportingCheck::Missing,
+        release: SupportingCheck::NotRequired,
+        waiver: WaiverEvaluation::NotApplied(BTreeMap::new()),
+    };
+    let controls = BTreeSet::from([Facet::Behavior]);
+    let request = WaiverRequest {
+        universe: &universe,
+        context: &context,
+        evaluated_on: "2026-08-15".parse()?,
+        controls: Some(WaiverControls {
+            context: &context,
+            satisfied: &controls,
+        }),
+    };
+    let facts = WaiverFacetFacts {
+        context: &context,
+        input: &input,
+    };
+    let evaluated_at = "2026-08-15T00:00:00Z".parse()?;
+    let configuration =
+        TrustConfigurationDigest::hash_content(b"fixture protected trust configuration");
+    let assess = |inputs, evidence, candidates| {
+        evaluate_precise_facet_decision(
+            facts,
+            &request,
+            candidates,
+            Some(evidence),
+            FacetVerification {
+                configuration,
+                evaluated_at,
+                inputs,
+            },
+        )
+    };
+    let missing_facts = BTreeMap::new();
+    let unknown = assess(&missing_facts, FacetEvidence::Executable(&selected), &[]);
+    assert_eq!(unknown.status(), FacetStatus::Unknown);
+    assert!(
+        unknown
+            .reasons()
+            .contains(&FacetReason::Trust(TrustEvaluation::Unknown))
+    );
+    assert!(
+        unknown
+            .reasons()
+            .contains(&FacetReason::Freshness(FreshnessStatus::Stale))
+    );
+    assert!(
+        unknown
+            .reasons()
+            .contains(&FacetReason::Exposure(SupportingCheck::Missing))
+    );
+    assert_eq!(unknown.verification().len(), 1);
+    assert!(
+        unknown.verification()[0]
+            .reasons()
+            .contains(&VerificationReason::MissingFacts)
+    );
+
+    let binding = VerificationBinding {
+        object: VerificationObject::Evidence(fixture.identity),
+        obligation: fixture.expected.identity,
+        subject: fixture.result.subject().clone(),
+        trust_configuration: configuration,
+        evaluated_at,
+    };
+    let independently_checked = VerificationFacts {
+        binding: binding.clone(),
+        checks: VerificationDimension::ALL
+            .into_iter()
+            .map(|dimension| (dimension, VerificationCheck::Passed))
+            .collect(),
+        effective_trust: Some(TrustLevel::SignedCi),
+    };
+    let independently_assessed = BTreeMap::from([(binding, Some(&independently_checked))]);
+    assert_eq!(
+        assess(
+            &independently_assessed,
+            FacetEvidence::Executable(&selected),
+            &[]
+        )
+        .status(),
+        FacetStatus::Stale,
+    );
+
+    let conflicting_identity = SemanticEvidenceDigest::hash_content(b"contradictory failure");
+    let failure = coverage_assertion(
+        &fixture.expected,
+        conflicting_identity,
+        AttemptOutcome::Failed,
+    )?;
+    let conflict = eqm_engine::CompleteEvidenceCandidate {
+        delivery: eqm_engine::EvidenceNormalizationCandidate {
+            result: &failure,
+            semantic_identity: conflicting_identity,
+            raw_identity: RawObjectDigest::hash_content(b"conflicting transport"),
+            ..delivery.delivery
+        },
+        ..delivery
+    };
+    let conflicted = assess_executable_selections(&universe, expected, &[delivery, conflict])?;
+    let unknown = assess(
+        &independently_assessed,
+        FacetEvidence::Executable(&conflicted),
+        &[],
+    );
+    assert_eq!(unknown.status(), FacetStatus::Unknown);
+    assert!(unknown.reasons().contains(&FacetReason::Executable(
+        ExecutableSelectionReason::ImmutableConflict
+    )));
+    for outcome in [AttemptOutcome::Passed, AttemptOutcome::Failed] {
+        assert!(unknown.reasons().contains(&FacetReason::Executable(
+            ExecutableSelectionReason::Terminal(outcome)
+        )));
+    }
+    assert_eq!(unknown.verification().len(), 2);
+    assert!(unknown.verification().iter().any(|assessment| {
+        assessment
+            .reasons()
+            .contains(&VerificationReason::MissingFacts)
+    }));
+
+    let (_root, loaded) = support::loaded_example()?;
+    let graph = finalize(&loaded)?;
+    let template = graph
+        .graph()
+        .waivers()
+        .values()
+        .next()
+        .ok_or("waiver template")?;
+    let scope = WaiverScope::new(
+        context.subject.scope().clone(),
+        key.unit.clone(),
+        key.requirement.clone(),
+        vec![key.facet],
+        template.scope().profiles().values().cloned().collect(),
+    )?;
+    let waiver = Waiver::new(
+        WaiverId::new("waiver.synthetic_decision")?,
+        Revision::new(1)?,
+        template.owners().iter().cloned().collect(),
+        key.policy.clone(),
+        scope,
+        WaiverReason::new("Synthetic decision regression")?,
+        "issue://SCOPE-1".parse()?,
+        template.approvers().iter().cloned().collect(),
+        template.starts_on(),
+        template.expires_on(),
+        template.controls().iter().copied().collect(),
+        Extensions::default(),
+    )?;
+    let approval = WaiverApproval {
+        origin: AuthorityOrigin::ProtectedBaseline,
+        waiver: &waiver,
+        context: &context,
+        approvers: template.approvers(),
+    };
+    let candidates = [WaiverCandidate {
+        waiver: &waiver,
+        approval: Some(&approval),
+    }];
+    let applied = assess(
+        &independently_assessed,
+        FacetEvidence::Executable(&selected),
+        &candidates,
+    );
+    assert_eq!(applied.provisional(), FacetStatus::Stale);
+    assert_eq!(applied.status(), FacetStatus::Waived);
+    assert!(
+        applied
+            .reasons()
+            .contains(&FacetReason::Freshness(FreshnessStatus::Stale))
+    );
+    assert_eq!(
+        applied
+            .waiver()
+            .and_then(|report| report.contributing.as_ref()),
+        Some(waiver.id())
+    );
+
+    let mut expected_runtime = fixture.expected.clone();
+    let runtime_digest = Sha256Digest::hash_content(b"mandatory runtime object");
+    expected_runtime.structural.runtime_facts_digest = Some(runtime_digest);
+    let missing_delivery = assess_executable_selections(&universe, &[expected_runtime], &[])?;
+    let unresolved = assess(
+        &missing_facts,
+        FacetEvidence::Executable(&missing_delivery),
+        &candidates,
+    );
+    assert_eq!(unresolved.status(), FacetStatus::Unknown);
+    assert!(
+        unresolved
+            .waiver()
+            .and_then(|report| report.contributing.as_ref())
+            .is_none()
+    );
+    assert!(unresolved.verification().iter().any(|assessment| {
+        assessment.binding().object == VerificationObject::Runtime(runtime_digest)
+            && assessment
+                .reasons()
+                .contains(&VerificationReason::MissingFacts)
+    }));
+
+    let foreign_context = WaiverContext {
+        identity: ObligationDigest::hash_content(b"foreign prepared context"),
+        ..context.clone()
+    };
+    let mut supposedly_inapplicable = input.clone();
+    supposedly_inapplicable.applicability = TruthValue::False;
+    let foreign = evaluate_precise_facet_decision(
+        WaiverFacetFacts {
+            context: &foreign_context,
+            input: &supposedly_inapplicable,
+        },
+        &WaiverRequest {
+            context: &foreign_context,
+            ..request
+        },
+        &[],
+        Some(FacetEvidence::Executable(&selected)),
+        FacetVerification {
+            configuration,
+            evaluated_at,
+            inputs: &missing_facts,
+        },
+    );
+    assert_eq!(foreign.status(), FacetStatus::Unknown);
+    assert!(
+        foreign
+            .reasons()
+            .contains(&FacetReason::Applicability(TruthValue::False))
+    );
+    assert!(foreign.reasons().contains(&FacetReason::Context));
     Ok(())
 }
 

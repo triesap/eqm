@@ -1,5 +1,11 @@
 //! Normative facet-status precedence and target conformance.
 
+mod decision;
+pub use decision::{
+    FacetDecision, FacetEvidence, FacetReason, FacetVerification, evaluate_facet_decision,
+    evaluate_precise_facet_decision,
+};
+
 mod verification;
 pub use verification::{
     VerificationAssessment, VerificationBinding, VerificationCheck, VerificationDimension,
@@ -209,12 +215,14 @@ fn participates(subject: &ScopeSubject, target: &TargetId) -> bool {
 ///
 /// ```compile_fail
 /// use eqm_engine::EvaluatedFacets;
-/// let forged = EvaluatedFacets { facets: Default::default() };
+/// fn forge(evaluated: EvaluatedFacets) -> EvaluatedFacets {
+///     EvaluatedFacets { decisions: Default::default(), ..evaluated }
+/// }
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvaluatedFacets {
     context: crate::obligations::EvaluationContext,
-    facets: BTreeMap<ObligationKey, FacetStatus>,
+    decisions: BTreeMap<ObligationKey, FacetDecision>,
 }
 
 /// Evaluates prepared facet facts in one checked derivation context.
@@ -244,9 +252,9 @@ pub(crate) fn evaluate_prepared_facets(
     }
     Ok(EvaluatedFacets {
         context: universe.context.clone(),
-        facets: inputs
+        decisions: inputs
             .into_iter()
-            .map(|(key, input)| (key, provisional_facet_status(&input, input.context_valid)))
+            .map(|(key, input)| (key, evaluate_facet_decision(&input)))
             .collect(),
     })
 }
@@ -257,6 +265,7 @@ pub(crate) fn evaluate_prepared_facets(
 pub struct CompletePolicyResolution {
     universe: crate::RequiredUniverse,
     facets: BTreeMap<ObligationKey, FacetStatus>,
+    decisions: BTreeMap<ObligationKey, FacetDecision>,
 }
 
 impl CompletePolicyResolution {
@@ -274,7 +283,12 @@ impl CompletePolicyResolution {
         }
         Ok(Self {
             universe,
-            facets: evaluated.facets,
+            facets: evaluated
+                .decisions
+                .iter()
+                .map(|(key, decision)| (key.clone(), decision.status()))
+                .collect(),
+            decisions: evaluated.decisions,
         })
     }
 
@@ -288,6 +302,12 @@ impl CompletePolicyResolution {
     #[must_use]
     pub const fn facets(&self) -> &BTreeMap<ObligationKey, FacetStatus> {
         &self.facets
+    }
+
+    /// Structured decisions from the same immutable derivation context.
+    #[must_use]
+    pub const fn decisions(&self) -> &BTreeMap<ObligationKey, FacetDecision> {
+        &self.decisions
     }
 }
 
@@ -380,6 +400,56 @@ mod tests {
             exposure: SupportingCheck::NotRequired,
             release: SupportingCheck::NotRequired,
             waiver: WaiverEvaluation::NotApplied(BTreeMap::new()),
+        }
+    }
+
+    #[test]
+    fn structured_precedence_retains_every_simultaneous_blocker() {
+        for mask in 0..32 {
+            let mut input = base();
+            let mut expected = Vec::new();
+            if mask & 1 != 0 {
+                input.structure = SupportingCheck::Unknown;
+                expected.push(FacetReason::Structure(SupportingCheck::Unknown));
+            }
+            if mask & 2 != 0 {
+                input.outcome = EvidenceOutcome::Unstable;
+                expected.push(FacetReason::Outcome(EvidenceOutcome::Unstable));
+            }
+            if mask & 4 != 0 {
+                input.trust = TrustEvaluation::Insufficient;
+                expected.push(FacetReason::Trust(TrustEvaluation::Insufficient));
+            }
+            if mask & 8 != 0 {
+                input.freshness = FreshnessStatus::Stale;
+                expected.push(FacetReason::Freshness(FreshnessStatus::Stale));
+            }
+            if mask & 16 != 0 {
+                input.coverage = CoverageStatus::Missing;
+                expected.push(FacetReason::Coverage(CoverageStatus::Missing));
+            }
+            let status = match mask {
+                0 => FacetStatus::Satisfied,
+                mask if mask & 1 != 0 => FacetStatus::Unknown,
+                mask if mask & 2 != 0 => FacetStatus::Unstable,
+                mask if mask & 4 != 0 => FacetStatus::Failed,
+                mask if mask & 8 != 0 => FacetStatus::Stale,
+                _ => FacetStatus::Missing,
+            };
+            let decision = evaluate_facet_decision(&input);
+            assert_eq!(decision.status(), status, "{mask}");
+            assert_eq!(decision.provisional(), status, "{mask}");
+            assert_eq!(decision.reasons().len(), expected.len(), "{mask}");
+            assert!(
+                expected
+                    .iter()
+                    .all(|reason| decision.reasons().contains(reason)),
+                "{mask}"
+            );
+            input.applicability = TruthValue::False;
+            let inapplicable = evaluate_facet_decision(&input);
+            assert_eq!(inapplicable.status(), FacetStatus::NotApplicable, "{mask}");
+            assert_eq!(inapplicable.reasons().len(), expected.len() + 1, "{mask}");
         }
     }
 

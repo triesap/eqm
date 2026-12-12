@@ -9,11 +9,11 @@ implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
 **Current continuation — 2026-12-12:** the live
-[progress ledger](progress.json) and [status](STATUS.md) record 70 numbered local
-acceptances through S071, with S047 residual aggregation at S073. S066 recovery
-and the S067–S071 evaluator contributions passed their original and allocated
+[progress ledger](progress.json) and [status](STATUS.md) record 71 numbered local
+acceptances through S072, with S047 residual aggregation at S073. S066 recovery
+and the S067–S072 evaluator contributions passed their original and allocated
 gates under Rust 1.99.0 and final independent local acceptance.
-S047 residual and S072–S211 remain (141 unfinished steps). Earlier
+S047 residual and S073–S211 remain (140 unfinished steps). Earlier
 acceptance counts in the paragraphs below are historical checkpoints, not the
 current frontier. This reconciliation changes no product requirement or gate.
 
@@ -34,7 +34,7 @@ acceptances). S057 subsequently passed its allocated gates (56 numbered local
 acceptances). S047 aggregation plus S058–S211 remain unfinished.
 See [independent review](reports/CODEX-b442b80.md).
 
-**Next order:** S072–S076, mandatory independent complete-universe
+**Next order:** S073–S076, mandatory independent complete-universe
 and reference-evaluator acceptance before S077, then S077–S211 subject to their
 existing dependencies and gates. RF84 is accepted for its allocated P04-R4C
 contribution. Retain DEV-033 representation/provenance decisions: exact checked
@@ -782,6 +782,20 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S072 allocation:** Preserve the existing canonical precedence, with
+one structured decision retaining independent applicability, context,
+coverage, outcome, freshness, trust and supporting-axis reasons. Retain
+provisional and final status and the exact waiver interpretation. Checked
+facet carriers retain decisions while exposing their existing status
+projection. The precise evaluator binds typed selection reports to the
+obligation, retains their detailed causes and count shortfalls, and interprets
+each required verification input against the actual trust floor and exact
+evaluation context. Frozen runtime and release references require verification
+even when their deliveries are missing. Reference comparisons must come from
+the captured instant, which also fixes the waiver date. A foreign report
+remains Unknown before applicability can affect the result.
+Protected preparation and complete participant consumption remain S073.
 
 **DEV-035 S071 allocation:** Evaluate precise waivers against the actual
 derived policy and coordinate, independent matching contexts for the facet

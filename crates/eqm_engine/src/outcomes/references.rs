@@ -198,17 +198,48 @@ impl std::error::Error for ReferenceSelectionError {
 /// carry no independently verified fact or acceptance credit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReferenceSelectionReport<'a> {
+    evaluated_at: UtcInstant,
     /// Frozen selection, constraints, rejected inputs and immutable history.
-    pub history: CampaignRetryReport<'a>,
+    history: CampaignRetryReport<'a>,
     /// All contributing comparison results, grouped by exact subject and case.
-    pub comparisons: BTreeMap<CampaignRetryCase, BTreeSet<ReferenceComparison>>,
+    comparisons: BTreeMap<CampaignRetryCase, BTreeSet<ReferenceComparison>>,
     /// Distinct fully matched claim units, bounded to one for a release.
-    pub matched_units: usize,
+    matched_units: usize,
     /// Conjunctive claim outcome under the actual frozen minimum.
-    pub outcome: EvidenceOutcome,
+    outcome: EvidenceOutcome,
 }
 
-impl ReferenceSelectionReport<'_> {
+impl<'a> ReferenceSelectionReport<'a> {
+    /// Exact instant at which supporting-object eligibility was evaluated.
+    #[must_use]
+    pub const fn evaluated_at(&self) -> UtcInstant {
+        self.evaluated_at
+    }
+
+    /// Frozen selection, constraints, rejected inputs and immutable history.
+    #[must_use]
+    pub const fn history(&self) -> &CampaignRetryReport<'a> {
+        &self.history
+    }
+
+    /// All contributing comparisons by exact subject and case.
+    #[must_use]
+    pub const fn comparisons(&self) -> &BTreeMap<CampaignRetryCase, BTreeSet<ReferenceComparison>> {
+        &self.comparisons
+    }
+
+    /// Distinct fully matched claim units.
+    #[must_use]
+    pub const fn matched_units(&self) -> usize {
+        self.matched_units
+    }
+
+    /// Conjunctive interpretation of the claims.
+    #[must_use]
+    pub const fn outcome(&self) -> EvidenceOutcome {
+        self.outcome
+    }
+
     /// Matched assertions always require independent fact, reference and trust checks.
     #[must_use]
     pub fn acceptance(&self) -> EvidenceOutcome {
@@ -451,6 +482,7 @@ pub fn assess_reference_selections<'a>(
         (matched_units as u64) < history.constraints().effective_minimum().get(),
     );
     Ok(ReferenceSelectionReport {
+        evaluated_at,
         history,
         comparisons,
         matched_units,

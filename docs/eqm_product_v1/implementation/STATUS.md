@@ -124,10 +124,16 @@ executions, with zero failures or ignored tests. Independent local review
 passed. Only a uniquely approved waiver for the exact contributing blocker
 can change the pure facet result. See the [waiver report](reports/S071.md).
 
-There are 70 numbered local acceptances. S047 denominator safety and exact-scope
+S072 structured canonical facet decisions passed 292 engine/domain, five
+doctests, and 978 standard test executions without failures or ignored tests.
+Independent local review passed. Status projections preserve the original
+precedence while decisions retain contributing causes and precise waiver
+effects. See the [facet decision report](reports/S072.md).
+
+There are 71 numbered local acceptances. S047 denominator safety and exact-scope
 contributions are retained; identity is accepted; residual aggregation remains S073.
-Remaining numbered work is S047 plus S072–S211 (141 unaccepted steps). Next is
-S072, followed by S073–S076 and mandatory independent complete-universe/reference
+Remaining numbered work is S047 plus S073–S211 (140 unaccepted steps). Next is
+S073, followed by S074–S076 and mandatory independent complete-universe/reference
 evaluator acceptance before S077; continue subsequent eligible work under the
 original gates.
 

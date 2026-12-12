@@ -99,6 +99,12 @@ impl FromStr for UtcInstantV2 {
 pub struct UtcInstant(DateTime<Utc>);
 
 impl UtcInstant {
+    /// Returns the calendar date at this exact UTC instant.
+    #[must_use]
+    pub fn calendar_date(self) -> CalendarDate {
+        CalendarDate(self.0.date_naive())
+    }
+
     /// Returns whole Unix seconds when representable.
     #[must_use]
     pub const fn unix_seconds(self) -> i64 {

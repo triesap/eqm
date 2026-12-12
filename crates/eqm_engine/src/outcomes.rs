@@ -805,6 +805,7 @@ impl<'a> CampaignCaseRetryHistory<'a> {
 /// Immutable internally collected retry history and complete structural count audit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CampaignRetryReport<'a> {
+    expectations: Vec<crate::CompleteCoverageExpectation>,
     constraints: LogicalCountConstraintReport<'a>,
     histories: std::collections::BTreeMap<CampaignRetryCase, CampaignCaseRetryHistory<'a>>,
     source_cases: std::collections::BTreeMap<
@@ -818,6 +819,10 @@ pub struct CampaignRetryReport<'a> {
     reasons: std::collections::BTreeSet<CampaignRetryReason>,
 }
 impl<'a> CampaignRetryReport<'a> {
+    pub(crate) fn expectations(&self) -> &[crate::CompleteCoverageExpectation] {
+        &self.expectations
+    }
+
     /// Full structural counts, missing AND members, conflicts and independent prerequisites.
     #[must_use]
     pub const fn constraints(&self) -> &LogicalCountConstraintReport<'a> {
@@ -1055,7 +1060,10 @@ pub fn assess_campaign_retry_history<'a>(
         states.push(CampaignRetryState::Unknown);
     }
     let state = retry_summary(states);
+    let mut expectations = expected.to_vec();
+    expectations.sort_by(|a, b| a.selection.source().cmp(b.selection.source()));
     Ok(CampaignRetryReport {
+        expectations,
         constraints,
         histories,
         source_cases,

@@ -280,6 +280,8 @@ pub struct WaiverRequest<'a> {
 /// This pure result cannot issue or authenticate an approval.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FacetWaiverReport {
+    /// Whether the facet facts and expected context admitted the same exact context.
+    pub context_valid: bool,
     /// Provisional status calculated without using the supplied waiver field.
     pub provisional: FacetStatus,
     /// Final status after considering precise approvals.
@@ -301,8 +303,18 @@ pub fn evaluate_facet_waivers(
     request: &WaiverRequest<'_>,
     candidates: &[WaiverCandidate<'_>],
 ) -> FacetWaiverReport {
+    evaluate_facet_waivers_in_context(facts, request, candidates, true)
+}
+
+pub(crate) fn evaluate_facet_waivers_in_context(
+    facts: WaiverFacetFacts<'_>,
+    request: &WaiverRequest<'_>,
+    candidates: &[WaiverCandidate<'_>],
+    selection_context_valid: bool,
+) -> FacetWaiverReport {
     let context = request.context;
-    let exact_context = facts.context == context
+    let exact_context = selection_context_valid
+        && facts.context == context
         && request.universe.contains(&context.coordinate)
         && exact_coverage_scope(
             &context.coordinate,
@@ -381,6 +393,7 @@ pub fn evaluate_facet_waivers(
         None
     };
     FacetWaiverReport {
+        context_valid: exact_context,
         provisional,
         status: if contributing.is_some() {
             FacetStatus::Waived
