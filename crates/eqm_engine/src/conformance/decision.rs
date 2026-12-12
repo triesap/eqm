@@ -4,20 +4,22 @@ use super::{
     FacetEvaluationInput, FacetStatus, SupportingCheck, TrustEvaluation, provisional_facet_status,
 };
 use crate::{
-    CampaignRetryCase, CampaignRetryReason, CampaignRetryReport, CompleteCoverageExpectation,
-    CompleteCoverageMismatch, CoverageStatus, EvidenceOutcome, ExecutableSelectionReason,
-    ExecutableSelectionReport, FacetWaiverReport, FreshnessStatus, ManualReviewReason,
-    ManualReviewReport, ReferenceComparison, ReferenceSelectionReport, ScopeSubject, TruthValue,
-    VerificationAssessment, VerificationBinding, VerificationFacts, VerificationObject,
-    VerificationStatus, WaiverCandidate, WaiverEvaluation, WaiverFacetFacts, WaiverRequest,
+    CampaignRetryCase, CampaignRetryReason, CampaignRetryReport, CampaignSelectionReport,
+    CompleteCoverageExpectation, CompleteCoverageMismatch, CoverageExpectation, CoverageStatus,
+    EvidenceOutcome, ExecutableSelectionReason, ExecutableSelectionReport, FacetWaiverReport,
+    FreshnessStatus, ManualReviewReason, ManualReviewReport, ReferenceComparison,
+    ReferenceSelectionReport, ScopeSubject, TruthValue, VerificationAssessment,
+    VerificationBinding, VerificationFacts, VerificationObject, VerificationStatus,
+    WaiverCandidate, WaiverContext, WaiverEvaluation, WaiverFacetFacts, WaiverRequest,
     assess_independent_verification, validate_logical_count_context,
     waivers::evaluate_facet_waivers_in_context,
 };
 use eqm_domain::{
-    EvidencePayload, ExpectedSelectionSource, PositiveCount, Sha256Digest,
-    TrustConfigurationDigest, UtcInstant, WaiverId,
+    EvidenceLineage, EvidencePayload, EvidenceSubject, ExpectedSelectionSource, PositiveCount,
+    SemanticEvidenceDigest, Sha256Digest, TrustConfigurationDigest, UtcInstant, WaiverId,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// One contributing facet reason, retained even below summary precedence.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,9 +80,69 @@ pub struct FacetDecision {
     reasons: Vec<FacetReason>,
     verification: Vec<VerificationAssessment>,
     waiver: Option<FacetWaiverReport>,
+    selection: Option<Box<FacetSelection>>,
+}
+
+/// Exact frozen selections interpreted by a context-bound typed facet decision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FacetSelection {
+    context: WaiverContext,
+    expectations: BTreeMap<ExpectedSelectionSource, CoverageExpectation>,
+    observed: BTreeMap<ExpectedSelectionSource, BTreeSet<SemanticEvidenceDigest>>,
+    attempts: BTreeMap<(EvidenceSubject, EvidenceLineage), BTreeSet<SemanticEvidenceDigest>>,
+    campaign_selected: bool,
+}
+
+impl FacetSelection {
+    /// Prepared obligation identity and exact primary and grouped subjects.
+    #[must_use]
+    pub const fn context(&self) -> &WaiverContext {
+        &self.context
+    }
+
+    /// Frozen sources and their independently expected structural components.
+    #[must_use]
+    pub const fn expectations(&self) -> &BTreeMap<ExpectedSelectionSource, CoverageExpectation> {
+        &self.expectations
+    }
+
+    /// Frozen sources with at least one eligible assertion. The decision's
+    /// separate status still accounts for coverage, counts, outcome and trust.
+    #[must_use]
+    pub const fn observed(
+        &self,
+    ) -> &BTreeMap<ExpectedSelectionSource, BTreeSet<SemanticEvidenceDigest>> {
+        &self.observed
+    }
+
+    /// The exact interpreted history belonged to the independently selected campaign.
+    #[must_use]
+    pub const fn campaign_selected(&self) -> bool {
+        self.campaign_selected
+    }
+
+    /// Semantic assertions per exact immutable attempt, including conflicts.
+    #[must_use]
+    pub const fn attempts(
+        &self,
+    ) -> &BTreeMap<(EvidenceSubject, EvidenceLineage), BTreeSet<SemanticEvidenceDigest>> {
+        &self.attempts
+    }
 }
 
 impl FacetDecision {
+    pub(super) fn match_selected_campaign(
+        &mut self,
+        evidence: Option<FacetEvidence<'_, '_>>,
+        campaign: Option<&CampaignSelectionReport<'_>>,
+    ) {
+        if let Some(selection) = self.selection.as_mut() {
+            selection.campaign_selected = evidence.is_some_and(|evidence| {
+                campaign.and_then(CampaignSelectionReport::history) == Some(evidence.history())
+            });
+        }
+    }
+
     /// Final summary state.
     #[must_use]
     pub const fn status(&self) -> FacetStatus {
@@ -105,6 +167,12 @@ impl FacetDecision {
     #[must_use]
     pub const fn waiver(&self) -> Option<&FacetWaiverReport> {
         self.waiver.as_ref()
+    }
+
+    /// Exact typed selection provenance, when both contexts were validated.
+    #[must_use]
+    pub fn selection(&self) -> Option<&FacetSelection> {
+        self.selection.as_deref()
     }
 }
 
@@ -157,6 +225,7 @@ pub fn evaluate_facet_decision(input: &FacetEvaluationInput) -> FacetDecision {
         reasons: facet_reasons(input),
         verification: Vec::new(),
         waiver: None,
+        selection: None,
     }
 }
 
@@ -274,6 +343,7 @@ pub fn frozen_reference_verification(
     expectations
         .iter()
         .flat_map(|expected| {
+            let grouped_subjects = expected.subjects.clone().map(Arc::new);
             [
                 expected
                     .structural
@@ -290,6 +360,7 @@ pub fn frozen_reference_verification(
                 object,
                 obligation: expected.identity,
                 subject: expected.structural.subject.clone(),
+                grouped_subjects: grouped_subjects.clone(),
                 trust_configuration: configuration,
                 evaluated_at,
             })
@@ -307,10 +378,16 @@ pub fn required_evidence_verification(
 ) -> BTreeSet<VerificationBinding> {
     let mut required =
         frozen_reference_verification(history.expectations(), configuration, evaluated_at);
+    let grouped_subjects = history
+        .expectations()
+        .first()
+        .and_then(|expected| expected.subjects.clone())
+        .map(Arc::new);
     let binding = |object, subject: &eqm_domain::EvidenceSubject| VerificationBinding {
         object,
         obligation: history.constraints().observations().identity(),
         subject: subject.clone(),
+        grouped_subjects: grouped_subjects.clone(),
         trust_configuration: configuration,
         evaluated_at,
     };
@@ -350,6 +427,7 @@ fn verify_required_inputs(
             verification.evaluated_at,
         ));
     }
+    let grouped_subjects = request.context.subjects.clone().map(Arc::new);
     required
         .iter()
         .map(|binding| {
@@ -357,6 +435,7 @@ fn verify_required_inputs(
             expected.obligation = request.context.identity;
             expected.trust_configuration = verification.configuration;
             expected.evaluated_at = verification.evaluated_at;
+            expected.grouped_subjects.clone_from(&grouped_subjects);
             assess_independent_verification(
                 &expected,
                 verification.inputs.get(binding).copied().flatten(),
@@ -513,11 +592,58 @@ pub fn evaluate_precise_facet_decision(
     input.context_valid &= waiver.context_valid;
     let mut reasons = facet_reasons(&input);
     reasons.extend(detailed);
+    let selection = evidence.filter(|_| input.context_valid).map(|evidence| {
+        let history = evidence.history();
+        Box::new(FacetSelection {
+            context: request.context.clone(),
+            expectations: history
+                .expectations()
+                .iter()
+                .map(|expected| {
+                    (
+                        expected.selection.source().clone(),
+                        expected.structural.clone(),
+                    )
+                })
+                .collect(),
+            observed: history
+                .constraints()
+                .observations()
+                .matching()
+                .iter()
+                .filter(|(_, report)| !report.eligible().is_empty())
+                .map(|(source, report)| {
+                    (
+                        source.clone(),
+                        report
+                            .eligible()
+                            .iter()
+                            .map(|(digest, _)| *digest)
+                            .collect(),
+                    )
+                })
+                .collect(),
+            attempts: history
+                .histories()
+                .iter()
+                .flat_map(|(case, history)| {
+                    history.attempts().iter().map(move |(lineage, assertions)| {
+                        (
+                            (case.subject.clone(), lineage.clone()),
+                            assertions.keys().copied().collect(),
+                        )
+                    })
+                })
+                .collect(),
+            campaign_selected: false,
+        })
+    });
     FacetDecision {
         status: waiver.status,
         provisional: waiver.provisional,
         reasons,
         verification: assessments,
         waiver: Some(waiver),
+        selection,
     }
 }

@@ -135,8 +135,14 @@ S073 complete participant aggregation passed 405 engine/application/CLI and
 source and local evidence review passed for S073 and the remaining S047
 aggregation. See the [participant conformance report](reports/S073.md).
 
-There are 73 numbered local acceptances. S074–S211 remain (138 unaccepted steps).
-S074 is next. Mandatory independent complete-universe/reference-evaluator
+S074 contract-relative comparison passed 459 engine/application/domain and
+982 standard test executions without failures or ignored tests. Independent
+source and local evidence review passed. Exact cohort verification and shared
+history reconciliation prevent evidence reuse and split-history comparison.
+See the [comparison conclusion report](reports/S074.md).
+
+There are 74 numbered local acceptances. S075–S211 remain (137 unaccepted steps).
+S075 is next. Mandatory independent complete-universe/reference-evaluator
 acceptance still follows S076 before S077.
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or

@@ -25,6 +25,9 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "support/checked_conclusion.rs"]
+mod checked_conclusion;
+
 fn copy_tree(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(destination)?;
     for entry in fs::read_dir(source)? {
@@ -380,6 +383,20 @@ fn candidate(
     target_config: &str,
     provider_config: &str,
 ) -> Result<CheckedSubjectManifestV2, Box<dyn Error>> {
+    candidate_with_configurations(
+        scenario,
+        cohort,
+        |_| target_config.to_owned(),
+        provider_config,
+    )
+}
+
+fn candidate_with_configurations(
+    scenario: &eqm_domain::Scenario,
+    cohort: &eqm_domain::Cohort,
+    target_config: impl Fn(&TargetId) -> String,
+    provider_config: &str,
+) -> Result<CheckedSubjectManifestV2, Box<dyn Error>> {
     let subjects: BTreeMap<&str, &ScenarioSubject> = scenario
         .participants()
         .iter()
@@ -402,8 +419,8 @@ fn candidate(
             ScenarioSubject::Provider(_) => {
                 entry["provider_configuration_digest"] = json!(provider_config);
             }
-            ScenarioSubject::Target(_) => {
-                entry["target_configuration_digest"] = json!(target_config);
+            ScenarioSubject::Target(target) => {
+                entry["target_configuration_digest"] = json!(target_config(target));
             }
         }
         entries.push(entry);

@@ -2,8 +2,9 @@
 
 mod decision;
 pub use decision::{
-    FacetDecision, FacetEvidence, FacetReason, FacetVerification, evaluate_facet_decision,
-    evaluate_precise_facet_decision, frozen_reference_verification, required_evidence_verification,
+    FacetDecision, FacetEvidence, FacetReason, FacetSelection, FacetVerification,
+    evaluate_facet_decision, evaluate_precise_facet_decision, frozen_reference_verification,
+    required_evidence_verification,
 };
 mod participants;
 pub use participants::{

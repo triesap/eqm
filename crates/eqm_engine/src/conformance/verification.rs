@@ -5,6 +5,7 @@ use eqm_domain::{
     TrustConfigurationDigest, TrustLevel, UtcInstant,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Typed identity of a mandatory input.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -30,6 +31,8 @@ pub struct VerificationBinding {
     pub obligation: ObligationDigest,
     /// Exact verified repository, subject and configuration.
     pub subject: EvidenceSubject,
+    /// Exact grouped participant and build assignments covered by this result.
+    pub grouped_subjects: Option<Arc<crate::CoverageSubjectManifest>>,
     /// Protected trust-policy identity.
     pub trust_configuration: TrustConfigurationDigest,
     /// Evaluation instant covered by these results.
@@ -97,6 +100,8 @@ pub struct VerificationFacts {
     pub checks: BTreeMap<VerificationDimension, VerificationCheck>,
     /// Effective level concluded by the independent verifier.
     pub effective_trust: Option<TrustLevel>,
+    /// Independently verified source content for the primary assertion's subject.
+    pub source_content: Option<Sha256Digest>,
 }
 
 /// Verification prerequisite assessment, separate from protected acceptance.
@@ -140,6 +145,7 @@ pub enum VerificationReason {
 ///         minimum_trust: eqm_domain::TrustLevel::SignedCi,
 ///         status: eqm_engine::VerificationStatus::MeetsMinimum,
 ///         reasons: Default::default(),
+///         source_content: None,
 ///     }
 /// }
 /// ```
@@ -149,6 +155,7 @@ pub struct VerificationAssessment {
     minimum_trust: TrustLevel,
     status: VerificationStatus,
     reasons: BTreeSet<VerificationReason>,
+    source_content: Option<Sha256Digest>,
 }
 
 impl VerificationAssessment {
@@ -174,6 +181,12 @@ impl VerificationAssessment {
     #[must_use]
     pub const fn reasons(&self) -> &BTreeSet<VerificationReason> {
         &self.reasons
+    }
+
+    /// Verified primary content when the exact verification met its trust floor.
+    #[must_use]
+    pub const fn source_content(&self) -> Option<Sha256Digest> {
+        self.source_content
     }
 }
 
@@ -231,10 +244,16 @@ pub fn assess_independent_verification(
             }
         }
     };
+    let source_content = if status == VerificationStatus::MeetsMinimum {
+        facts.and_then(|facts| facts.source_content)
+    } else {
+        None
+    };
     VerificationAssessment {
         binding: expected.clone(),
         minimum_trust,
         status,
         reasons,
+        source_content,
     }
 }

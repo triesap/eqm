@@ -1801,6 +1801,7 @@ fn participant_aggregation_preserves_group_denominators_and_complete_blocking_de
                     controls: None,
                     waivers: &[],
                     evidence: None,
+                    campaign: None,
                     verification: FacetVerification {
                         configuration,
                         evaluated_at,
@@ -2687,6 +2688,7 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
         object: VerificationObject::Evidence(fixture.identity),
         obligation: fixture.expected.identity,
         subject: fixture.result.subject().clone(),
+        grouped_subjects: fixture.expected.subjects.clone().map(std::sync::Arc::new),
         trust_configuration: configuration,
         evaluated_at,
     };
@@ -2697,6 +2699,7 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
             .map(|dimension| (dimension, VerificationCheck::Passed))
             .collect(),
         effective_trust: Some(TrustLevel::SignedCi),
+        source_content: None,
     };
     let independently_assessed = BTreeMap::from([(binding, Some(&independently_checked))]);
     assert_eq!(

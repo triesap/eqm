@@ -256,6 +256,7 @@ pub fn evaluate_admitted_participant_conformance<'a>(
                     controls: None,
                     waivers: &[],
                     evidence: prepared.outcome.as_ref().map(OutcomeReport::evidence),
+                    campaign: Some(&prepared.campaign),
                     verification: FacetVerification {
                         configuration: trust_configuration,
                         evaluated_at,

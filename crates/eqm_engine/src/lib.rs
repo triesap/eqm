@@ -53,7 +53,7 @@ pub use complete_coverage::{
 };
 pub use conformance::{
     CompleteParticipantConformance, CompletePolicyResolution, ConformanceError, EvaluatedFacets,
-    FacetDecision, FacetEvaluationInput, FacetEvidence, FacetReason, FacetStatus,
+    FacetDecision, FacetEvaluationInput, FacetEvidence, FacetReason, FacetSelection, FacetStatus,
     FacetVerification, ParticipantAssessment, PreciseParticipantFacet, SupportingCheck,
     TargetConformance, TrustEvaluation, VerificationAssessment, VerificationBinding,
     VerificationCheck, VerificationDimension, VerificationFacts, VerificationObject,

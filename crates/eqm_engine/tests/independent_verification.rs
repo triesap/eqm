@@ -32,6 +32,7 @@ fn fixture() -> Result<VerificationFacts, Box<dyn Error>> {
             )),
             obligation: ObligationDigest::hash_content(b"obligation"),
             subject: subject("a")?,
+            grouped_subjects: None,
             trust_configuration: TrustConfigurationDigest::hash_content(b"trust configuration"),
             evaluated_at: "2026-01-02T03:00:00Z".parse()?,
         },
@@ -40,6 +41,7 @@ fn fixture() -> Result<VerificationFacts, Box<dyn Error>> {
             .map(|dimension| (dimension, VerificationCheck::Passed))
             .collect(),
         effective_trust: Some(TrustLevel::SignedCi),
+        source_content: None,
     })
 }
 

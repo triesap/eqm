@@ -22,10 +22,17 @@
 //! only; exact subject identity and any evaluator/trust conclusion remain
 //! separate.
 
+mod conclusion;
+
+pub use conclusion::{
+    CheckedComparisonConclusion, ComparisonRuleAuthority, conclude_checked_comparison,
+};
+
 use crate::cohort::{CohortError, ResolvedCohort, resolve_cohort};
 use eqm_domain::{
-    ComparisonContextDigest, ComparisonContextInputV2, PolicySelectionInputV2, Scenario,
-    Sha256Digest, SubjectManifest, SubjectManifestDigest,
+    ComparisonContextDigest, ComparisonContextInputV2, PolicySelectionDigest,
+    PolicySelectionInputV2, Revision, Scenario, SelectorText, SemanticGraphV2Digest, Sha256Digest,
+    SubjectManifest, SubjectManifestDigest, TargetId,
 };
 use eqm_engine::{
     ComparisonEligibility, ComparisonParticipant, FinalizedWorkspaceGraph,
@@ -33,6 +40,7 @@ use eqm_engine::{
 };
 use eqm_manifest::{
     CanonicalizationError, canonicalize_comparison_context_v2, canonicalize_contract_v2,
+    canonicalize_graph_v2, canonicalize_policy_selection_v2,
 };
 use eqm_protocol::schema_graph_v2::CheckedComparisonContextV2;
 use eqm_protocol::v2::{
@@ -70,6 +78,13 @@ pub enum ComparisonContextError {
     CohortRevalidation,
     /// The checked candidate subject manifest failed independent matching.
     SubjectMatch(SubjectMatchError),
+    /// The complete assessment and prepared identity map do not share this
+    /// independently checked graph, policy selection and universe.
+    AssessmentContext,
+    /// The selected scenario omits a target required by the protected policy.
+    RequiredTargets,
+    /// The declared relation differs from the checked rule or scenario scope.
+    RelationalDeclaration,
 }
 
 impl Display for ComparisonContextError {
@@ -142,6 +157,12 @@ pub struct CheckedComparisonOutcome {
     subject_manifest_digest: SubjectManifestDigest,
     context: ComparisonContextDigest,
     eligibility: ComparisonEligibility,
+    scenario: Scenario,
+    cohort: (SelectorText, Revision),
+    graph: SemanticGraphV2Digest,
+    policy: PolicySelectionDigest,
+    required_targets: BTreeSet<TargetId>,
+    rule: Sha256Digest,
 }
 
 impl CheckedComparisonOutcome {
@@ -167,6 +188,12 @@ impl CheckedComparisonOutcome {
     #[must_use]
     pub const fn eligibility(&self) -> ComparisonEligibility {
         self.eligibility
+    }
+
+    /// Exact authored cohort ID and revision.
+    #[must_use]
+    pub const fn cohort(&self) -> &(SelectorText, Revision) {
+        &self.cohort
     }
 }
 
@@ -251,5 +278,11 @@ pub fn evaluate_checked_comparison(
         subject_manifest_digest: candidate.digest(),
         context: expected,
         eligibility,
+        scenario: scenario.clone(),
+        cohort: retained_key,
+        graph: canonicalize_graph_v2(graph.graph())?.digest(),
+        policy: canonicalize_policy_selection_v2(selection)?.digest(),
+        required_targets: selection.policy().required_targets().clone(),
+        rule: rule_digest,
     })
 }

@@ -6,8 +6,8 @@ use super::{
     participates, required_facet_input, unresolved_blocks,
 };
 use crate::{
-    ObligationKey, RequiredUniverse, UnresolvedCoordinate, WaiverCandidate, WaiverContext,
-    WaiverControls, WaiverFacetFacts, WaiverRequest,
+    CampaignSelectionReport, ObligationKey, RequiredUniverse, UnresolvedCoordinate,
+    WaiverCandidate, WaiverContext, WaiverControls, WaiverFacetFacts, WaiverRequest,
 };
 use eqm_domain::{TargetId, TrustConfigurationDigest, UtcInstant, WaiverId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +55,7 @@ impl ParticipantAssessment {
 pub struct CompleteParticipantConformance {
     resolution: CompletePolicyResolution,
     targets: BTreeMap<TargetId, ParticipantAssessment>,
+    evaluation_context: Option<(UtcInstant, TrustConfigurationDigest)>,
 }
 
 impl CompleteParticipantConformance {
@@ -72,6 +73,12 @@ impl CompleteParticipantConformance {
     #[must_use]
     pub fn target(&self, target: &TargetId) -> Option<&ParticipantAssessment> {
         self.targets.get(target)
+    }
+
+    /// Shared clock and trust configuration captured by precise evaluation.
+    #[must_use]
+    pub const fn evaluation_context(&self) -> Option<(UtcInstant, TrustConfigurationDigest)> {
+        self.evaluation_context
     }
 }
 
@@ -147,6 +154,7 @@ pub fn aggregate_participant_conformance(
     CompleteParticipantConformance {
         resolution,
         targets,
+        evaluation_context: None,
     }
 }
 
@@ -163,6 +171,8 @@ pub struct PreciseParticipantFacet<'a, 'input> {
     pub waivers: &'a [WaiverCandidate<'a>],
     /// Exact typed evidence interpretation when available.
     pub evidence: Option<FacetEvidence<'a, 'input>>,
+    /// Independently selected campaign and the audit of its interpreted history.
+    pub campaign: Option<&'a CampaignSelectionReport<'input>>,
     /// Explicit clock, trust configuration and independent verification results.
     pub verification: FacetVerification<'a>,
 }
@@ -189,7 +199,7 @@ pub fn evaluate_precise_participants(
                 return Err(ConformanceError::ForeignEvaluationContext);
             }
             let facts = required_facet_input(input.facts.input.clone());
-            let decision: FacetDecision = evaluate_precise_facet_decision(
+            let mut decision: FacetDecision = evaluate_precise_facet_decision(
                 WaiverFacetFacts {
                     input: &facts,
                     ..input.facts
@@ -204,6 +214,7 @@ pub fn evaluate_precise_participants(
                 input.evidence,
                 input.verification,
             );
+            decision.match_selected_campaign(input.evidence, input.campaign);
             Ok((key, decision))
         })
         .collect::<Result<_, _>>()?;
@@ -211,7 +222,10 @@ pub fn evaluate_precise_participants(
         context: universe.context.clone(),
         decisions,
     };
-    Ok(aggregate_participant_conformance(
-        CompletePolicyResolution::new(universe.clone(), evaluated)?,
-    ))
+    let mut result = aggregate_participant_conformance(CompletePolicyResolution::new(
+        universe.clone(),
+        evaluated,
+    )?);
+    result.evaluation_context = Some((evaluated_at, trust_configuration));
+    Ok(result)
 }

@@ -16,7 +16,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 /// One exact occurrence subject assignment.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SubjectAssignment {
     occurrence: OccurrenceId,
     repository: RepositoryIdentity,
@@ -115,7 +115,7 @@ impl SubjectAssignment {
 }
 
 /// One validated multi-participant subject manifest.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SubjectManifest {
     id: SelectorText,
     revision: Revision,

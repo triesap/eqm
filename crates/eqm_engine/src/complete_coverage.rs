@@ -18,7 +18,7 @@ use std::fmt::{self, Display, Formatter};
 pub const MAX_COMPLETE_COVERAGE_WORK: usize = 1_000_000;
 
 /// Complete explicit participant-to-subject association. This is input data.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct CoverageSubjectManifest {
     /// All exact occurrence/role/tag assignments, without target-name collapse.
     pub participants: BTreeSet<ScenarioParticipant>,

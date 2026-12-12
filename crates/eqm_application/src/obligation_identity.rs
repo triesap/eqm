@@ -5,11 +5,12 @@ use eqm_domain::{
     ObligationOriginV2, ObligationScopeInputV2, ObligationStrengthInputV2, PolicySelectionDigest,
     PolicySelectionInputError, PolicySelectionInputV2, ProviderConfigurationDigest, ProviderId,
     ProviderScopeInputV2, ScenarioSubject, ScopeParticipationV2, SelectedDimensionStateV2,
-    SelectedProfileInputV2, TargetConfigurationDigest, TargetId,
+    SelectedProfileInputV2, SemanticGraphV2Digest, TargetConfigurationDigest, TargetId,
 };
 use eqm_engine::{
-    AuthorityOrigin, CompleteCoverageExpectation, EvaluationMode, FinalizedWorkspaceGraph,
-    ObligationKey, ProviderScope, RequiredUniverse, ScopeSubject, TruthValue,
+    AuthorityOrigin, CompleteCoverageExpectation, CoverageExpectation, CoverageSubjectManifest,
+    EvaluationMode, FinalizedWorkspaceGraph, ObligationKey, ProviderScope, RequiredUniverse,
+    ScopeSubject, TruthValue,
 };
 use eqm_manifest::{
     CanonicalObligationV2, CanonicalizationError, canonicalize_contract_v2, canonicalize_graph_v2,
@@ -27,6 +28,7 @@ use std::fmt::{self, Display, Formatter};
 pub struct PreparedObligationIdentities {
     universe: RequiredUniverse,
     identities: BTreeMap<ObligationKey, CanonicalObligationV2>,
+    graph: SemanticGraphV2Digest,
     contract: ContractDigest,
     policy: PolicySelectionDigest,
     target_configurations: BTreeMap<TargetId, TargetConfigurationDigest>,
@@ -37,7 +39,14 @@ impl PreparedObligationIdentities {
         &self,
         expected: &CompleteCoverageExpectation,
     ) -> bool {
-        let value = &expected.structural;
+        self.matches_coverage_subjects(&expected.structural, expected.subjects.as_ref())
+    }
+
+    pub(crate) fn matches_coverage_subjects(
+        &self,
+        value: &CoverageExpectation,
+        subjects: Option<&CoverageSubjectManifest>,
+    ) -> bool {
         if value.contract_digest != self.contract.as_digest()
             || value.policy_digest != self.policy.as_digest()
             || self
@@ -48,7 +57,7 @@ impl PreparedObligationIdentities {
         {
             return false;
         }
-        expected.subjects.as_ref().is_none_or(|manifest| {
+        subjects.is_none_or(|manifest| {
             let assignments: BTreeMap<_, _> = manifest
                 .subjects
                 .assignments()
@@ -74,6 +83,14 @@ impl PreparedObligationIdentities {
                 )
             })
         })
+    }
+
+    pub(crate) fn matches_comparison_scope(
+        &self,
+        graph: SemanticGraphV2Digest,
+        policy: PolicySelectionDigest,
+    ) -> bool {
+        self.graph == graph && self.policy == policy
     }
 
     /// Exact universe used for every reference, before presentation filtering.
@@ -322,6 +339,7 @@ pub fn prepare_obligation_identities(
     Ok(PreparedObligationIdentities {
         universe: universe.clone(),
         identities,
+        graph: semantic_graph_digest,
         contract: contract_digest,
         policy,
         target_configurations: known,

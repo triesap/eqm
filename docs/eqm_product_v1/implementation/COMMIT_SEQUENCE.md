@@ -9,11 +9,11 @@ implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
 **Current continuation — 2026-12-12:** the live
-[progress ledger](progress.json) and [status](STATUS.md) record 73 numbered local
-acceptances through S073, including S047's residual participant aggregation.
-S066 recovery and the S067–S073 evaluator contributions passed their original
+[progress ledger](progress.json) and [status](STATUS.md) record 74 numbered local
+acceptances through S074, including S047's residual participant aggregation.
+S066 recovery and the S067–S074 evaluator contributions passed their original
 and allocated gates under Rust 1.99.0 and final independent local acceptance.
-S074–S211 remain (138 unfinished steps). Earlier
+S075–S211 remain (137 unfinished steps). Earlier
 acceptance counts in the paragraphs below are historical checkpoints, not the
 current frontier. This reconciliation changes no product requirement or gate.
 
@@ -782,6 +782,24 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S074 allocation:** Derive contract-relative equivalence at the
+checked application comparison boundary. Bind the complete participant
+aggregate to the same graph, selected policy/profile values, prepared
+obligation identities and approved scenario/cohort. Keep the exact checked
+subject manifest separate from the shared comparison context. Require an
+independent, explicit declaration of the scenario's relational evidence
+sources under the same comparison-rule digest. Only a typed decision over
+those frozen sources and independently verified role-bearing subjects can
+support the relation. Bind grouped verification to the full subject manifest
+and target-only verification to exact source content. Assess repeated target
+builds per occurrence without combining counts or hiding conflicting attempts
+across assessments. Preserve complete participant assessments, unavailable decisions,
+actual blockers, contributing waivers and extra targets. Distinct approved
+builds can compare without requiring source or artifact equality between
+participants. No new comparison language, wire format or verification
+authority. The original owning and standard gates and independent review
+remain required.
 
 **DEV-035 S073 allocation:** Aggregate the selected policy's whole target
 cohort from its checked resolution, retaining distinct participating target,
