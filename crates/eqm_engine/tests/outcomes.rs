@@ -122,6 +122,14 @@ fn zero_skip_filter_quarantine_and_cross_result_conflict_are_visible() -> Result
         &[AttemptOutcome::Failed],
         EvidenceCounts::new(1, 0, 1, 0, 0, 0)?,
     )?;
+    let uncorroborated_failure = EvidencePayload::StaticInventory {
+        inventory_digest: Sha256Digest::from_bytes([1; 32]),
+        counts: EvidenceCounts::new(1, 0, 1, 0, 0, 0)?,
+    };
+    assert_eq!(
+        aggregate_evidence_outcomes(&[&passed, &uncorroborated_failure], minimum),
+        EvidenceOutcome::Unknown
+    );
     assert_eq!(
         aggregate_evidence_outcomes(&[&passed, &failed], minimum),
         EvidenceOutcome::Unstable

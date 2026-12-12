@@ -61,6 +61,14 @@ fn coverage_fixture(
     graph: &FinalizedWorkspaceGraph,
     key: eqm_engine::ObligationKey,
 ) -> Result<CoverageFixture, Box<dyn Error>> {
+    coverage_fixture_for(graph, key, eqm_domain::EvidenceKind::Test)
+}
+
+fn coverage_fixture_for(
+    graph: &FinalizedWorkspaceGraph,
+    key: eqm_engine::ObligationKey,
+    kind: eqm_domain::EvidenceKind,
+) -> Result<CoverageFixture, Box<dyn Error>> {
     use eqm_domain::*;
     let target = TargetId::new("android")?;
     let binding = graph
@@ -73,7 +81,7 @@ fn coverage_fixture(
         .evidence()
         .values()
         .find(|spec| {
-            spec.kind() == EvidenceKind::Test
+            spec.kind() == kind
                 && spec.requirements().contains(&key.requirement)
                 && spec.facets().contains(&key.facet)
         })
@@ -199,8 +207,13 @@ fn coverage_fixture(
             plan: lineage.plan().clone(),
             campaign: lineage.campaign().clone(),
         },
-        EvidenceKind::Test,
-        SelectionCountUnit::LogicalTestCase,
+        kind,
+        match kind {
+            EvidenceKind::Test => SelectionCountUnit::LogicalTestCase,
+            EvidenceKind::StaticInventory => SelectionCountUnit::InventoryFact,
+            EvidenceKind::RuntimeSnapshot => SelectionCountUnit::RuntimeFact,
+            _ => return Err("unsupported fixture evidence kind".into()),
+        },
         vec![lineage.logical_case().clone()],
         vec![],
         false,
@@ -233,15 +246,17 @@ fn coverage_fixture(
         subject,
         target,
         unit: key.unit.clone(),
-        kind: EvidenceKind::Test,
+        kind,
         contract_digest: eqm_manifest::canonicalize_contract_v2(graph.graph())?
             .digest()
             .as_digest(),
         binding_digest: selection.source().binding_digest.as_digest(),
         policy_digest: Sha256Digest::hash_content(b"synthetic selected policy"),
         runner_digest: None,
-        adapter_digest: None,
-        runtime_facts_digest: None,
+        adapter_digest: (kind == EvidenceKind::StaticInventory)
+            .then(|| Sha256Digest::hash_content(b"fixture adapter")),
+        runtime_facts_digest: (kind == EvidenceKind::RuntimeSnapshot)
+            .then(|| Sha256Digest::hash_content(b"fixture runtime")),
         profiles,
         release_record_digest: key.release_context,
     };
@@ -253,7 +268,24 @@ fn coverage_fixture(
         subjects: Some(subjects),
     };
     let identity = SemanticEvidenceDigest::hash_content(b"synthetic pure passed assertion");
-    let result = coverage_assertion(&expected, identity, AttemptOutcome::Passed)?;
+    let result = if kind == EvidenceKind::StaticInventory {
+        reference_inventory_assertion(
+            &expected,
+            identity,
+            EvidenceCounts::new(12, 12, 0, 0, 0, 0)?,
+        )?
+    } else if let Some(runtime_facts_digest) = expected.structural.runtime_facts_digest {
+        coverage_assertion_with_payload(
+            &expected,
+            identity,
+            EvidencePayload::RuntimeSnapshot {
+                runtime_facts_digest,
+                counts: EvidenceCounts::new(1, 1, 0, 0, 0, 0)?,
+            },
+        )?
+    } else {
+        coverage_assertion(&expected, identity, AttemptOutcome::Passed)?
+    };
     Ok(CoverageFixture {
         expected,
         result,
@@ -287,7 +319,6 @@ fn coverage_assertion_with_counts(
     counts: eqm_domain::EvidenceCounts,
 ) -> Result<eqm_domain::EvidenceResult, Box<dyn Error>> {
     use eqm_domain::*;
-    let base = &expected.structural;
     let start: UtcInstant = "2026-01-02T03:00:00Z".parse()?;
     let finish: UtcInstant = "2026-01-02T03:00:01Z".parse()?;
     let execution = ExecutionPayload::new(
@@ -302,6 +333,31 @@ fn coverage_assertion_with_counts(
         start,
         finish,
     )?;
+    coverage_assertion_with_payload(expected, identity, EvidencePayload::Test(execution))
+}
+
+fn reference_inventory_assertion(
+    expected: &eqm_engine::CompleteCoverageExpectation,
+    identity: eqm_domain::SemanticEvidenceDigest,
+    counts: eqm_domain::EvidenceCounts,
+) -> Result<eqm_domain::EvidenceResult, Box<dyn Error>> {
+    coverage_assertion_with_payload(
+        expected,
+        identity,
+        eqm_domain::EvidencePayload::StaticInventory {
+            inventory_digest: eqm_domain::Sha256Digest::hash_content(b"fixture inventory"),
+            counts,
+        },
+    )
+}
+
+fn coverage_assertion_with_payload(
+    expected: &eqm_engine::CompleteCoverageExpectation,
+    identity: eqm_domain::SemanticEvidenceDigest,
+    payload: eqm_domain::EvidencePayload,
+) -> Result<eqm_domain::EvidenceResult, Box<dyn Error>> {
+    use eqm_domain::*;
+    let base = &expected.structural;
     Ok(EvidenceResult::new(
         identity.as_digest(),
         base.subject.clone(),
@@ -321,8 +377,8 @@ fn coverage_assertion_with_counts(
         base.profiles.values().cloned().collect(),
         "producer://local/fixture/grouped".parse()?,
         TrustLevel::UntrustedLocal,
-        finish,
-        EvidencePayload::Test(execution),
+        "2026-01-02T03:00:01Z".parse()?,
+        payload,
         vec![],
         identity.as_digest(),
         Extensions::default(),
@@ -339,6 +395,13 @@ fn checked_coverage_fixture(
 fn checked_count_coverage_fixture(
     provider: bool,
 ) -> Result<(tempfile::TempDir, CoverageFixture, RequiredUniverse), Box<dyn Error>> {
+    checked_count_coverage_fixture_for(provider, eqm_domain::EvidenceKind::Test)
+}
+
+fn checked_count_coverage_fixture_for(
+    provider: bool,
+    kind: eqm_domain::EvidenceKind,
+) -> Result<(tempfile::TempDir, CoverageFixture, RequiredUniverse), Box<dyn Error>> {
     let (root, loaded) = support::loaded_example_with(|root| {
         // The example intentionally has no OTP binding. Declare an explicit
         // synthetic mapping before ingestion; never reuse the identifier mapping
@@ -353,6 +416,22 @@ fn checked_count_coverage_fixture(
                 "account.create.signup.identifier",
                 "account.create.signup.otp",
             );
+        let binding = if kind != eqm_domain::EvidenceKind::Test {
+            let kind = if kind == eqm_domain::EvidenceKind::StaticInventory {
+                "static_inventory"
+            } else {
+                "runtime_snapshot"
+            };
+            binding
+                .replace("kind = \"test\"\nrequirements", &format!("kind = \"{kind}\"\nrequirements"))
+                .replace("runner = \"runner.android\"\n", "")
+                .replace(
+                    "kind = \"test\"\nframework = \"junit\"\ntest_id = \"signupIdentifierDefaultsToEmail\"",
+                    "kind = \"inventory\"\nrecord_type = \"component\"\nkey = \"login\"",
+                )
+        } else {
+            binding
+        };
         fs::write(root.join("eqm/bindings/android.fixture_otp.toml"), binding)?;
         if provider {
             provider_workspace(root, true, false)?;
@@ -387,7 +466,269 @@ fn checked_count_coverage_fixture(
         })
         .ok_or("checked grouped behavior missing")?
         .clone();
-    Ok((root, coverage_fixture(&graph, key)?, required))
+    Ok((root, coverage_fixture_for(&graph, key, kind)?, required))
+}
+
+#[test]
+fn reference_selection_uses_frozen_inventory_selector_counts_and_attempts()
+-> Result<(), Box<dyn Error>> {
+    use eqm_domain::*;
+    use eqm_engine::{
+        ReferenceExpectation, ReferenceObjects, ReferenceSelectionError,
+        assess_reference_selections, bind_expected_selections,
+    };
+    let (_root, fixture, required) =
+        checked_count_coverage_fixture_for(false, EvidenceKind::StaticInventory)?;
+    let universe = bind_expected_selections(
+        required,
+        BTreeMap::from([(
+            fixture.expected.coordinate.clone(),
+            vec![fixture.expected.selection.clone()],
+        )]),
+    )?;
+    let expected = std::slice::from_ref(&fixture.expected);
+    let at = "2026-01-02T03:00:01Z".parse()?;
+    let entry = (SelectorText::new("component")?, SelectorText::new("login")?);
+    let comparisons = BTreeMap::from([(
+        fixture.lineage.logical_case().clone(),
+        ReferenceExpectation::Inventory {
+            entry: entry.clone(),
+            present: true,
+            attribute: None,
+        },
+    )]);
+    let inventory_digest = Sha256Digest::hash_content(b"fixture inventory");
+    let inventory = Inventory::new(
+        AdapterId::new("adapter.fixture")?,
+        fixture
+            .expected
+            .structural
+            .adapter_digest
+            .ok_or("fixture adapter")?,
+        fixture.result.subject().clone(),
+        fixture.result.target().clone(),
+        at,
+        InventoryCompleteness::Complete,
+        vec![InventoryEntry::new(
+            entry.0,
+            entry.1,
+            vec![],
+            "src/login.rs".parse()?,
+        )?],
+        vec![],
+        inventory_digest,
+    )?;
+    let objects = ReferenceObjects {
+        inventories: BTreeMap::from([(inventory_digest, &inventory)]),
+        ..ReferenceObjects::default()
+    };
+    let delivery = fixture.candidate();
+    let report = assess_reference_selections(
+        &universe,
+        expected,
+        &[delivery; 10],
+        &comparisons,
+        &objects,
+        at,
+    )?;
+    assert_eq!(report.matched_units, 1);
+    assert_eq!(report.outcome, EvidenceOutcome::Satisfied);
+    assert_eq!(report.acceptance(), EvidenceOutcome::Unknown);
+    let missing = assess_reference_selections(
+        &universe,
+        expected,
+        &[delivery],
+        &comparisons,
+        &ReferenceObjects::default(),
+        at,
+    )?;
+    assert_eq!(missing.outcome, EvidenceOutcome::Missing);
+    assert_eq!(missing.matched_units, 0);
+    let wrong_selector = BTreeMap::from([(
+        fixture.lineage.logical_case().clone(),
+        ReferenceExpectation::Inventory {
+            entry: (SelectorText::new("component")?, SelectorText::new("other")?),
+            present: true,
+            attribute: None,
+        },
+    )]);
+    assert_eq!(
+        assess_reference_selections(
+            &universe,
+            expected,
+            &[delivery],
+            &wrong_selector,
+            &objects,
+            at
+        ),
+        Err(ReferenceSelectionError::Selector),
+    );
+    let failing_identity = SemanticEvidenceDigest::hash_content(b"failed inventory assertion");
+    let failure = reference_inventory_assertion(
+        &fixture.expected,
+        failing_identity,
+        EvidenceCounts::new(1, 0, 1, 0, 0, 0)?,
+    )?;
+    let failing_delivery = eqm_engine::CompleteEvidenceCandidate {
+        delivery: eqm_engine::EvidenceNormalizationCandidate {
+            result: &failure,
+            semantic_identity: failing_identity,
+            raw_identity: RawObjectDigest::hash_content(b"failed inventory bytes"),
+            ..delivery.delivery
+        },
+        ..delivery
+    };
+    let failed = assess_reference_selections(
+        &universe,
+        expected,
+        &[failing_delivery],
+        &comparisons,
+        &objects,
+        at,
+    )?;
+    assert_eq!(failed.outcome, EvidenceOutcome::Failed);
+    let conflict = assess_reference_selections(
+        &universe,
+        expected,
+        &[delivery, failing_delivery],
+        &comparisons,
+        &objects,
+        at,
+    )?;
+    assert_eq!(conflict.outcome, EvidenceOutcome::Unknown);
+    assert_eq!(conflict.matched_units, 0);
+    let retry = EvidenceLineage::from_parts(EvidenceLineageParts {
+        plan: Some(fixture.lineage.plan().clone()),
+        campaign: Some(fixture.lineage.campaign().clone()),
+        run: Some(RunId::new("fixture.reference_retry")?),
+        logical_case: Some(fixture.lineage.logical_case().clone()),
+        attempt: Some(AttemptId::new("fixture.reference_retry")?),
+    })?;
+    let retry_delivery = eqm_engine::CompleteEvidenceCandidate {
+        delivery: eqm_engine::EvidenceNormalizationCandidate {
+            lineage: &retry,
+            ..failing_delivery.delivery
+        },
+        ..failing_delivery
+    };
+    assert_eq!(
+        assess_reference_selections(
+            &universe,
+            expected,
+            &[delivery, retry_delivery],
+            &comparisons,
+            &objects,
+            at
+        )?
+        .outcome,
+        EvidenceOutcome::Unstable,
+    );
+    let missing_object = coverage_assertion_with_payload(
+        &fixture.expected,
+        failing_identity,
+        EvidencePayload::StaticInventory {
+            inventory_digest: Sha256Digest::hash_content(b"unavailable inventory"),
+            counts: EvidenceCounts::new(1, 0, 1, 0, 0, 0)?,
+        },
+    )?;
+    let unavailable_retry = eqm_engine::CompleteEvidenceCandidate {
+        delivery: eqm_engine::EvidenceNormalizationCandidate {
+            result: &missing_object,
+            ..retry_delivery.delivery
+        },
+        ..retry_delivery
+    };
+    let unavailable = assess_reference_selections(
+        &universe,
+        expected,
+        &[delivery, unavailable_retry],
+        &comparisons,
+        &objects,
+        at,
+    )?;
+    assert_eq!(unavailable.outcome, EvidenceOutcome::Missing);
+    assert_eq!(unavailable.matched_units, 0);
+    Ok(())
+}
+
+#[test]
+fn reference_selection_matches_runtime_selector_and_observation_interval()
+-> Result<(), Box<dyn Error>> {
+    use eqm_domain::*;
+    use eqm_engine::{
+        ReferenceComparison, ReferenceExpectation, ReferenceObjects, assess_reference_selections,
+        bind_expected_selections,
+    };
+    let (_root, fixture, required) =
+        checked_count_coverage_fixture_for(false, EvidenceKind::RuntimeSnapshot)?;
+    let universe = bind_expected_selections(
+        required,
+        BTreeMap::from([(
+            fixture.expected.coordinate.clone(),
+            vec![fixture.expected.selection.clone()],
+        )]),
+    )?;
+    let fact = (
+        SurfaceId::new("account.create.signup.otp")?,
+        DimensionId::new("region")?,
+        SelectorText::new("login")?,
+    );
+    let provider = ProviderId::new("provider.fixture")?;
+    let comparisons = BTreeMap::from([(
+        fixture.lineage.logical_case().clone(),
+        ReferenceExpectation::Runtime {
+            record_type: SelectorText::new("component")?,
+            provider: provider.clone(),
+            fact: fact.clone(),
+            value: FactValue::Boolean(true),
+        },
+    )]);
+    let evaluated_at = "2026-01-02T04:00:00Z".parse()?;
+    let digest = fixture
+        .expected
+        .structural
+        .runtime_facts_digest
+        .ok_or("fixture runtime digest")?;
+    for (observed_at, expected) in [
+        (fixture.result.observed_at(), ReferenceComparison::Match),
+        (evaluated_at, ReferenceComparison::IneligibleTime),
+    ] {
+        let snapshot = RuntimeFactsSnapshot::new(
+            provider.clone(),
+            fixture.result.subject().clone(),
+            fixture.result.target().clone(),
+            fixture.result.profile_values().values().cloned().collect(),
+            observed_at,
+            "2026-01-02T05:00:00Z".parse()?,
+            vec![RuntimeFact::new(
+                fact.0.clone(),
+                fact.1.clone(),
+                fact.2.clone(),
+                FactValue::Boolean(true),
+            )],
+            "producer://runtime/fixture/snapshot".parse()?,
+            TrustLevel::SignedCi,
+            digest,
+        )?;
+        let objects = ReferenceObjects {
+            runtime: BTreeMap::from([(digest, &snapshot)]),
+            ..ReferenceObjects::default()
+        };
+        let report = assess_reference_selections(
+            &universe,
+            std::slice::from_ref(&fixture.expected),
+            &[fixture.candidate()],
+            &comparisons,
+            &objects,
+            evaluated_at,
+        )?;
+        assert_eq!(
+            report.comparisons.values().next(),
+            Some(&BTreeSet::from([expected]))
+        );
+        assert_eq!(report.acceptance(), EvidenceOutcome::Unknown);
+    }
+    Ok(())
 }
 
 #[test]

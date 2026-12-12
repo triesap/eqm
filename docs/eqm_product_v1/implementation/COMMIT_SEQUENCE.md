@@ -9,11 +9,11 @@ implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
 **Current continuation — 2026-12-12:** the live
-[progress ledger](progress.json) and [status](STATUS.md) record 65 numbered local
-acceptances through S066, with S047 residual aggregation at S073. Recovered S066
-passed its original/allocated gates under Rust 1.99.0 and final independent
-acceptance. Resume S067 after the green S066 commit; S047 residual and S067–S211
-remain (146 unfinished steps). Earlier
+[progress ledger](progress.json) and [status](STATUS.md) record 66 numbered local
+acceptances through S067, with S047 residual aggregation at S073. Recovered S066
+and the S067 reference comparisons passed their original and allocated gates
+under Rust 1.99.0 and final independent local acceptance. S047 residual and
+S068–S211 remain (145 unfinished steps). Earlier
 acceptance counts in the paragraphs below are historical checkpoints, not the
 current frontier. This reconciliation changes no product requirement or gate.
 
@@ -34,7 +34,7 @@ acceptances). S057 subsequently passed its allocated gates (56 numbered local
 acceptances). S047 aggregation plus S058–S211 remain unfinished.
 See [independent review](reports/CODEX-b442b80.md).
 
-**Next order:** S067–S076, mandatory independent complete-universe
+**Next order:** S068–S076, mandatory independent complete-universe
 and reference-evaluator acceptance before S077, then S077–S211 subject to their
 existing dependencies and gates. RF84 is accepted for its allocated P04-R4C
 contribution. Retain DEV-033 representation/provenance decisions: exact checked
@@ -782,6 +782,31 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S067 allocation:** Use the frozen logical case and full subject retry
+history. Supply explicit per-case inventory entry predicates, typed runtime
+fact coordinates and values, or exact release subject tuples. These inputs
+are comparisons, with no authority derived from case names or record contents.
+Resolve supplied objects by exact payload digest and check compatible envelope
+references, subject, target, inventory adapter and completeness, runtime provider,
+profiles and observation interval, or exact release tuple and artifact. An
+inventory predicate compares an exact `(kind, key)` with expected presence or
+absence and an explicit attribute coordinate for a valued selector. The runtime
+mapping binds the authored inventory selector's record type and key to an
+explicit provider and typed fact coordinate. Valued selectors compare their
+literal text with the typed expectation's exact scalar spelling. Runtime facts
+compare typed values, with missing facts unresolved. Check that the supporting
+observation applies at the assertion's observation time and evaluation time.
+Missing, incompatible or uncorroborated inputs remain non-authorizing.
+Evaluate count arithmetic and supporting-object eligibility independently.
+Only an eligible matched object can associate a passing or failing raw count
+with that fact for retry purposes. Count distinct matched fact coordinates
+(aliases, providers and retries add no units) and cap a release reference
+at one unit. Retain required-case conjunction and immutable conflict/retry
+precedence. Claim comparisons can report matches and failures, but independent
+reference, fact and trust verification remains required. Preserve the S070
+verification and S072/S073 protected consumption boundaries without changing
+public wire formats or adding lookup effects.
 
 **DEV-035 S066 implementation allocation:** interpret Test, StructuralCheck and
 Snapshot payloads through internally collected S064 histories under complete frozen

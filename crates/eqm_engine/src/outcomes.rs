@@ -1,5 +1,11 @@
 //! Evidence attempt and count aggregation across exact covered results.
 
+mod references;
+pub use references::{
+    ReferenceComparison, ReferenceExpectation, ReferenceObjects, ReferenceSelectionError,
+    ReferenceSelectionReport, assess_reference_selections,
+};
+
 use eqm_domain::{
     AttemptAggregate, AttemptOutcome, EvidenceCounts, EvidencePayload, PositiveCount,
 };
@@ -60,7 +66,12 @@ fn aggregate_payload(payload: &EvidencePayload, minimum: PositiveCount) -> Evide
             AttemptAggregate::Unknown => EvidenceOutcome::Unknown,
         },
         EvidencePayload::StaticInventory { counts, .. }
-        | EvidencePayload::RuntimeSnapshot { counts, .. } => aggregate_counts(*counts, minimum),
+        | EvidencePayload::RuntimeSnapshot { counts, .. } => {
+            match aggregate_counts(*counts, minimum) {
+                EvidenceOutcome::Satisfied | EvidenceOutcome::Failed => EvidenceOutcome::Unknown,
+                outcome => outcome,
+            }
+        }
         EvidencePayload::ManualReview { outcome, .. } => match outcome {
             AttemptOutcome::Passed => EvidenceOutcome::Satisfied,
             AttemptOutcome::Failed => EvidenceOutcome::Failed,
@@ -71,12 +82,23 @@ fn aggregate_payload(payload: &EvidencePayload, minimum: PositiveCount) -> Evide
                 EvidenceOutcome::Missing
             }
         },
-        EvidencePayload::ReleaseRecord { .. } => EvidenceOutcome::Satisfied,
+        EvidencePayload::ReleaseRecord { .. } => EvidenceOutcome::Unknown,
     }
 }
 
 fn aggregate_counts(counts: EvidenceCounts, minimum: PositiveCount) -> EvidenceOutcome {
-    if counts.failed > 0 {
+    if EvidenceCounts::new(
+        counts.selected,
+        counts.passed,
+        counts.failed,
+        counts.skipped,
+        counts.filtered,
+        counts.quarantined,
+    )
+    .is_err()
+    {
+        EvidenceOutcome::Unknown
+    } else if counts.failed > 0 {
         EvidenceOutcome::Failed
     } else if counts.selected == 0
         || counts.passed < minimum.get()

@@ -99,9 +99,11 @@ pub use outcomes::{
     LogicalCountConstraintError, LogicalCountConstraintReport, LogicalCountConstraintStatus,
     LogicalObservationError, LogicalObservationPrerequisite, LogicalObservationReport,
     LogicalObservationUnit, ManualReviewError, ManualReviewReason, ManualReviewReport,
-    ManualReviewSlot, aggregate_evidence_outcomes, assess_campaign_retry_history,
-    assess_executable_selections, assess_logical_count_constraints, assess_manual_reviews,
-    collect_logical_observations, validate_logical_count_context,
+    ManualReviewSlot, ReferenceComparison, ReferenceExpectation, ReferenceObjects,
+    ReferenceSelectionError, ReferenceSelectionReport, aggregate_evidence_outcomes,
+    assess_campaign_retry_history, assess_executable_selections, assess_logical_count_constraints,
+    assess_manual_reviews, assess_reference_selections, collect_logical_observations,
+    validate_logical_count_context,
 };
 pub use release::{
     ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus, ReleaseSubject,

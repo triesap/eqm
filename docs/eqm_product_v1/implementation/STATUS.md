@@ -96,10 +96,16 @@ distinct from independent trust/fact acceptance. The historical receipts and the
 repaired package-link validation failure remain recorded in the
 [executable-selection report](reports/S066.md).
 
-There are 65 numbered local acceptances. S047 denominator safety and exact-scope
+S067 typed inventory, runtime and release-reference comparisons passed 145
+engine and 965 standard test executions, with zero failures or ignored tests.
+Final independent local review passed. Exact object eligibility, observed values,
+conjunctive selection, and distinct fact counts remain separate from independent
+verification. See the [reference evaluation report](reports/S067.md).
+
+There are 66 numbered local acceptances. S047 denominator safety and exact-scope
 contributions are retained; identity is accepted; residual aggregation remains S073.
-Remaining numbered work is S047 plus S067–S211 (146 unaccepted steps). Next is
-S067, followed by S068–S076 and mandatory independent complete-universe/reference
+Remaining numbered work is S047 plus S068–S211 (145 unaccepted steps). Next is
+S068, followed by S069–S076 and mandatory independent complete-universe/reference
 evaluator acceptance before S077; continue subsequent eligible work under the
 original gates.
 
