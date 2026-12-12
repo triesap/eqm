@@ -1,18 +1,20 @@
 //! Single-universe complete pre-evidence identity preparation for all adapters.
 use crate::PreparedExpectedSelections;
 use eqm_domain::{
-    ExpectedSelectionIdentityV2, ObligationIdentityInputV2, ObligationModeV2, ObligationOriginV2,
-    ObligationScopeInputV2, ObligationStrengthInputV2, PolicySelectionInputError,
-    PolicySelectionInputV2, ProviderScopeInputV2, ScopeParticipationV2, SelectedDimensionStateV2,
+    ContractDigest, ExpectedSelectionIdentityV2, ObligationIdentityInputV2, ObligationModeV2,
+    ObligationOriginV2, ObligationScopeInputV2, ObligationStrengthInputV2, PolicySelectionDigest,
+    PolicySelectionInputError, PolicySelectionInputV2, ProviderConfigurationDigest, ProviderId,
+    ProviderScopeInputV2, ScenarioSubject, ScopeParticipationV2, SelectedDimensionStateV2,
     SelectedProfileInputV2, TargetConfigurationDigest, TargetId,
 };
 use eqm_engine::{
-    AuthorityOrigin, EvaluationMode, FinalizedWorkspaceGraph, ObligationKey, ProviderScope,
-    RequiredUniverse, ScopeSubject, TruthValue,
+    AuthorityOrigin, CompleteCoverageExpectation, EvaluationMode, FinalizedWorkspaceGraph,
+    ObligationKey, ProviderScope, RequiredUniverse, ScopeSubject, TruthValue,
 };
 use eqm_manifest::{
     CanonicalObligationV2, CanonicalizationError, canonicalize_contract_v2, canonicalize_graph_v2,
-    canonicalize_obligation_v2, canonicalize_participation_v2, canonicalize_scope_bindings_v2,
+    canonicalize_obligation_v2, canonicalize_participation_v2, canonicalize_policy_selection_v2,
+    canonicalize_provider_configuration_v2, canonicalize_scope_bindings_v2,
     canonicalize_target_configuration_v2,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,8 +27,55 @@ use std::fmt::{self, Display, Formatter};
 pub struct PreparedObligationIdentities {
     universe: RequiredUniverse,
     identities: BTreeMap<ObligationKey, CanonicalObligationV2>,
+    contract: ContractDigest,
+    policy: PolicySelectionDigest,
+    target_configurations: BTreeMap<TargetId, TargetConfigurationDigest>,
+    provider_configurations: BTreeMap<ProviderId, ProviderConfigurationDigest>,
 }
 impl PreparedObligationIdentities {
+    pub(crate) fn matches_coverage_components(
+        &self,
+        expected: &CompleteCoverageExpectation,
+    ) -> bool {
+        let value = &expected.structural;
+        if value.contract_digest != self.contract.as_digest()
+            || value.policy_digest != self.policy.as_digest()
+            || self
+                .target_configurations
+                .get(&value.target)
+                .map(|digest| digest.as_digest())
+                != Some(value.subject.target_configuration_digest())
+        {
+            return false;
+        }
+        expected.subjects.as_ref().is_none_or(|manifest| {
+            let assignments: BTreeMap<_, _> = manifest
+                .subjects
+                .assignments()
+                .iter()
+                .map(|assignment| (assignment.occurrence(), assignment))
+                .collect();
+            manifest.participants.iter().all(|participant| {
+                assignments.get(participant.occurrence()).is_some_and(
+                    |assignment| match participant.subject() {
+                        ScenarioSubject::Target(target) => self
+                            .target_configurations
+                            .get(target)
+                            .copied()
+                            .zip(assignment.target_configuration())
+                            .is_some_and(|(expected, observed)| expected == observed),
+                        ScenarioSubject::Provider(provider) => self
+                            .provider_configurations
+                            .get(provider)
+                            .copied()
+                            .zip(assignment.provider_configuration())
+                            .is_some_and(|(expected, observed)| expected == observed),
+                    },
+                )
+            })
+        })
+    }
+
     /// Exact universe used for every reference, before presentation filtering.
     #[must_use]
     pub const fn universe(&self) -> &RequiredUniverse {
@@ -186,6 +235,9 @@ pub fn prepare_obligation_identities(
     }
     let selection = PolicySelectionInputV2::new(universe.policy(), profiles)
         .map_err(ObligationIdentityError::Selection)?;
+    let policy = canonicalize_policy_selection_v2(&selection)
+        .map_err(ObligationIdentityError::Projection)?
+        .digest();
     let semantic_graph_digest = canonicalize_graph_v2(graph)
         .map_err(ObligationIdentityError::Projection)?
         .digest();
@@ -208,6 +260,17 @@ pub fn prepare_obligation_identities(
             Ok((
                 target.id().clone(),
                 canonicalize_target_configuration_v2(target)?.digest(),
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>, CanonicalizationError>>()
+        .map_err(ObligationIdentityError::Projection)?;
+    let provider_configurations = graph
+        .providers()
+        .values()
+        .map(|provider| {
+            Ok((
+                provider.id().clone(),
+                canonicalize_provider_configuration_v2(provider)?.digest(),
             ))
         })
         .collect::<Result<BTreeMap<_, _>, CanonicalizationError>>()
@@ -259,5 +322,9 @@ pub fn prepare_obligation_identities(
     Ok(PreparedObligationIdentities {
         universe: universe.clone(),
         identities,
+        contract: contract_digest,
+        policy,
+        target_configurations: known,
+        provider_configurations,
     })
 }

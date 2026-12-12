@@ -4,6 +4,12 @@
 //! fetches network content. Evaluation is pure over already-read evidence and
 //! an explicitly supplied evaluation instant.
 
+mod participants;
+pub use participants::{
+    AdmittedFacetRequest, AdmittedParticipantConformance, AdmittedParticipantError,
+    AdmittedReferenceInputs, evaluate_admitted_participant_conformance,
+};
+
 use eqm_domain::{EvidenceResult, EvidenceSpecId, SelectorText, UtcInstant};
 use eqm_engine::{
     CandidateNormalizationError, CompleteCoverageError, CompleteCoverageExpectation,
@@ -12,11 +18,30 @@ use eqm_engine::{
     evaluate_complete_evidence_coverage, normalize_evidence_candidates,
 };
 use eqm_protocol::AdmittedEvidenceV2;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 /// The maximum number of evidence records one read may return.
 pub const MAX_EVIDENCE_READ: usize = 10_000;
+
+/// Aggregate already prepared facet inputs against the actual selected policy cohort.
+/// The graph authority used for a protected invocation must have been loaded
+/// at the protected preparation boundary. This operation performs no verification.
+pub fn evaluate_prepared_participant_conformance(
+    prepared: &crate::PreparedObligations<'_>,
+    inputs: BTreeMap<ObligationKey, eqm_engine::FacetEvaluationInput>,
+) -> Result<eqm_engine::CompleteParticipantConformance, eqm_engine::ConformanceError> {
+    let universe = prepared.universe();
+    if universe.mode() != eqm_engine::EvaluationMode::Development
+        && !prepared.protected_authority_verified
+    {
+        return Err(eqm_engine::ConformanceError::ForeignEvaluationContext);
+    }
+    let evaluated = eqm_engine::evaluate_required_facets(universe, inputs)?;
+    let resolution = eqm_engine::CompletePolicyResolution::new(universe.clone(), evaluated)?;
+    Ok(eqm_engine::aggregate_participant_conformance(resolution))
+}
 
 /// One actual checked admission and explicit mapping/provenance references.
 /// Structural admission and normalization confer no authentication or trust.

@@ -9,11 +9,11 @@ implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
 **Current continuation — 2026-12-12:** the live
-[progress ledger](progress.json) and [status](STATUS.md) record 71 numbered local
-acceptances through S072, with S047 residual aggregation at S073. S066 recovery
-and the S067–S072 evaluator contributions passed their original and allocated
-gates under Rust 1.99.0 and final independent local acceptance.
-S047 residual and S073–S211 remain (140 unfinished steps). Earlier
+[progress ledger](progress.json) and [status](STATUS.md) record 73 numbered local
+acceptances through S073, including S047's residual participant aggregation.
+S066 recovery and the S067–S073 evaluator contributions passed their original
+and allocated gates under Rust 1.99.0 and final independent local acceptance.
+S074–S211 remain (138 unfinished steps). Earlier
 acceptance counts in the paragraphs below are historical checkpoints, not the
 current frontier. This reconciliation changes no product requirement or gate.
 
@@ -782,6 +782,24 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S073 allocation:** Aggregate the selected policy's whole target
+cohort from its checked resolution, retaining distinct participating target,
+checked-provider and exact scenario coordinates. Account for unresolved
+applicability or participation and omissions separately from complete
+blocking decisions. Extra targets cannot receive an empty cohort result.
+Application evaluation and release consumers use the centrally aggregated
+snapshot. For actual admitted inputs, bind each coordinate to the opaque
+prepared identity and graph-derived contract, policy and target/provider
+configuration components. Retain explicit campaign audit and evaluate the
+typed selection into the same participant snapshot. A caller cannot declare
+a derived required facet inapplicable. Missing prepared decisions and
+unavailable independent verification stay visible, including frozen
+references whose comparison inputs are absent. S166 owns the release
+command's transition from the existing strict v1 reader to the complete
+typed snapshot. S073 preserves v1 behavior and its non-target safety gate
+while routing cohort aggregation through the shared application operation.
+This closes S047's participant aggregation contribution.
 
 **DEV-035 S072 allocation:** Preserve the existing canonical precedence, with
 one structured decision retaining independent applicability, context,

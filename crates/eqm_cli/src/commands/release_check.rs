@@ -9,11 +9,10 @@ use eqm_domain::{
     Sha256Digest, SourceCommit, TargetId, TrustLevel, UtcInstant,
 };
 use eqm_engine::{
-    CompletePolicyResolution, CoverageStatus, EvidenceOutcome, FacetEvaluationInput, FacetStatus,
-    FreshnessStatus, ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus,
-    ReleaseSubject, ScopeSubject, SupportingCheck, TargetConformance, TrustEvaluation, TruthValue,
-    WaiverEvaluation, evaluate_complete_target_conformance, evaluate_release_gate,
-    evaluate_required_facets,
+    CoverageStatus, EvidenceOutcome, FacetEvaluationInput, FacetStatus, FreshnessStatus,
+    ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus, ReleaseSubject,
+    ScopeSubject, SupportingCheck, TargetConformance, TrustEvaluation, TruthValue,
+    WaiverEvaluation, evaluate_release_gate,
 };
 use eqm_protocol::{
     CommandIdentity, EvaluationModeDto, EvidencePayloadDto, EvidenceResultDto,
@@ -84,7 +83,8 @@ fn execute_with_authority(
         }
         Err(error) => return Err(error.into()),
     };
-    let (selection, _applicability, obligations, universe) = prepared.into_parts();
+    let selection = prepared.selection();
+    let obligations = prepared.derivation();
     // The protected denominator is fixed before any evidence is read or filtered.
     let evidence = read_evidence_set(&session)?;
     let runtime_facts = read_runtime_facts(&session)?;
@@ -96,7 +96,7 @@ fn execute_with_authority(
                 && value.release_record_digest.as_deref() == Some(&record_dto.record_digest)
         })
         .collect::<Vec<_>>();
-    let profile_values = super::attest::selected_profile_values(&selection)?;
+    let profile_values = super::attest::selected_profile_values(selection)?;
     let profile_digest = Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(
         &serde_json::to_value(&profile_values)?,
     )?);
@@ -125,7 +125,7 @@ fn execute_with_authority(
         evaluated_at: now,
     };
     let inputs = obligation_inputs(
-        &obligations,
+        obligations,
         record.target(),
         &matching,
         now,
@@ -137,10 +137,18 @@ fn execute_with_authority(
             profile_values: &profile_values,
         },
     );
-    let evaluated = evaluate_required_facets(&universe, inputs)?;
-    let resolution = CompletePolicyResolution::new(universe, evaluated)?;
-    let conformance = evaluate_complete_target_conformance(record.target(), &resolution)?;
-    let release_facets = resolution.facets().values().copied().collect::<Vec<_>>();
+    let participants =
+        eqm_application::evaluate_prepared_participant_conformance(&prepared, inputs)?;
+    let conformance = participants
+        .target(record.target())
+        .ok_or(eqm_engine::ConformanceError::UnexpectedTarget)?
+        .status();
+    let release_facets = participants
+        .resolution()
+        .facets()
+        .values()
+        .copied()
+        .collect::<Vec<_>>();
     let evidence_trust = matching
         .iter()
         .map(|value| effective_evidence_trust(value, authority))

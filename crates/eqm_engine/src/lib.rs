@@ -52,13 +52,16 @@ pub use complete_coverage::{
     MAX_COMPLETE_COVERAGE_WORK, evaluate_complete_evidence_coverage,
 };
 pub use conformance::{
-    CompletePolicyResolution, ConformanceError, EvaluatedFacets, FacetDecision,
-    FacetEvaluationInput, FacetEvidence, FacetReason, FacetStatus, FacetVerification,
-    SupportingCheck, TargetConformance, TrustEvaluation, VerificationAssessment,
-    VerificationBinding, VerificationCheck, VerificationDimension, VerificationFacts,
-    VerificationObject, VerificationReason, VerificationStatus, assess_independent_verification,
-    evaluate_complete_target_conformance, evaluate_facet_decision, evaluate_facet_status,
-    evaluate_precise_facet_decision, evaluate_required_facets, evaluate_target_conformance,
+    CompleteParticipantConformance, CompletePolicyResolution, ConformanceError, EvaluatedFacets,
+    FacetDecision, FacetEvaluationInput, FacetEvidence, FacetReason, FacetStatus,
+    FacetVerification, ParticipantAssessment, PreciseParticipantFacet, SupportingCheck,
+    TargetConformance, TrustEvaluation, VerificationAssessment, VerificationBinding,
+    VerificationCheck, VerificationDimension, VerificationFacts, VerificationObject,
+    VerificationReason, VerificationStatus, aggregate_participant_conformance,
+    assess_independent_verification, evaluate_complete_target_conformance, evaluate_facet_decision,
+    evaluate_facet_status, evaluate_precise_facet_decision, evaluate_precise_participants,
+    evaluate_required_facets, evaluate_target_conformance, frozen_reference_verification,
+    required_evidence_verification,
 };
 pub use coverage::{
     CoverageExpectation, CoverageMismatch, CoverageReport, CoverageStatus, EvidenceCandidate,

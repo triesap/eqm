@@ -130,12 +130,14 @@ Independent local review passed. Status projections preserve the original
 precedence while decisions retain contributing causes and precise waiver
 effects. See the [facet decision report](reports/S072.md).
 
-There are 71 numbered local acceptances. S047 denominator safety and exact-scope
-contributions are retained; identity is accepted; residual aggregation remains S073.
-Remaining numbered work is S047 plus S073–S211 (140 unaccepted steps). Next is
-S073, followed by S074–S076 and mandatory independent complete-universe/reference
-evaluator acceptance before S077; continue subsequent eligible work under the
-original gates.
+S073 complete participant aggregation passed 405 engine/application/CLI and
+980 standard test executions without failures or ignored tests. Independent
+source and local evidence review passed for S073 and the remaining S047
+aggregation. See the [participant conformance report](reports/S073.md).
+
+There are 73 numbered local acceptances. S074–S211 remain (138 unaccepted steps).
+S074 is next. Mandatory independent complete-universe/reference-evaluator
+acceptance still follows S076 before S077.
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

@@ -714,6 +714,12 @@ pub fn validate_logical_count_context(
             || value.identity != first.identity
             || !sources.insert(value.selection.source())
             || frozen_index.get(value.selection.source()).copied() != Some(&value.selection)
+            || universe
+                .context
+                .graph
+                .bindings()
+                .get(&value.selection.source().binding)
+                .is_none_or(|binding| binding.target() != &value.structural.target)
         {
             return Err(LogicalCountConstraintError::FrozenSelection);
         }

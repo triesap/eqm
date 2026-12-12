@@ -1652,6 +1652,21 @@ fn universe(
 
 // Synthetic facet facts establish only scope completeness, never real evidence
 // trust, product integration or operational release acceptance.
+fn passing_facet_input() -> FacetEvaluationInput {
+    FacetEvaluationInput {
+        applicability: TruthValue::True,
+        context_valid: true,
+        coverage: CoverageStatus::Covered,
+        outcome: EvidenceOutcome::Satisfied,
+        freshness: FreshnessStatus::Fresh,
+        trust: TrustEvaluation::Sufficient,
+        structure: SupportingCheck::NotRequired,
+        exposure: SupportingCheck::NotRequired,
+        release: SupportingCheck::NotRequired,
+        waiver: WaiverEvaluation::NotApplied(BTreeMap::new()),
+    }
+}
+
 fn evaluated(universe: &RequiredUniverse) -> Result<eqm_engine::EvaluatedFacets, ConformanceError> {
     evaluate_required_facets(
         universe,
@@ -1659,25 +1674,192 @@ fn evaluated(universe: &RequiredUniverse) -> Result<eqm_engine::EvaluatedFacets,
             .coordinates()
             .iter()
             .cloned()
-            .map(|key| {
-                (
-                    key,
-                    FacetEvaluationInput {
-                        applicability: TruthValue::True,
-                        context_valid: true,
-                        coverage: CoverageStatus::Covered,
-                        outcome: EvidenceOutcome::Satisfied,
-                        freshness: FreshnessStatus::Fresh,
-                        trust: TrustEvaluation::Sufficient,
-                        structure: SupportingCheck::NotRequired,
-                        exposure: SupportingCheck::NotRequired,
-                        release: SupportingCheck::NotRequired,
-                        waiver: WaiverEvaluation::NotApplied(BTreeMap::new()),
-                    },
-                )
-            })
+            .map(|key| (key, passing_facet_input()))
             .collect(),
     )
+}
+
+#[test]
+fn grouped_selection_rejects_a_genuine_participant_on_another_targets_binding()
+-> Result<(), Box<dyn Error>> {
+    use eqm_domain::{AttemptOutcome, EvidenceSubject, SemanticEvidenceDigest};
+    use eqm_engine::{
+        LogicalCountConstraintError, assess_logical_count_constraints, bind_expected_selections,
+        evaluate_complete_evidence_coverage,
+    };
+    let (_root, mut fixture, universe) = checked_count_coverage_fixture(false)?;
+    let key = &fixture.expected.coordinate;
+    let universe = bind_expected_selections(
+        universe,
+        BTreeMap::from([(key.clone(), vec![fixture.expected.selection.clone()])]),
+    )?;
+    let group = fixture.expected.subjects.as_ref().ok_or("group manifest")?;
+    let target = TargetId::new("ios")?;
+    let participant = group
+        .participants
+        .iter()
+        .find(|participant| participant.subject() == &ScenarioSubject::Target(target.clone()))
+        .ok_or("other genuine participant")?;
+    let assignment = group
+        .subjects
+        .assignments()
+        .iter()
+        .find(|item| item.occurrence() == participant.occurrence())
+        .ok_or("exact subject assignment")?;
+    let original = &fixture.expected.structural.subject;
+    fixture.expected.structural.target = target;
+    fixture.expected.structural.subject = EvidenceSubject::new(
+        assignment.repository().clone(),
+        original.repository_id_digest(),
+        original.scope().clone(),
+        assignment.source_commit().clone(),
+        assignment.build_id().cloned(),
+        assignment.artifact_digest(),
+        assignment
+            .target_configuration()
+            .ok_or("exact target configuration")?
+            .as_digest(),
+    );
+    fixture.identity =
+        SemanticEvidenceDigest::hash_content(b"other participant on original binding");
+    fixture.result =
+        coverage_assertion(&fixture.expected, fixture.identity, AttemptOutcome::Passed)?;
+    let delivery = fixture.candidate();
+    assert_eq!(
+        evaluate_complete_evidence_coverage(&fixture.expected, &[delivery])?.status(),
+        CoverageStatus::Covered
+    );
+    assert_eq!(
+        assess_logical_count_constraints(
+            &universe,
+            std::slice::from_ref(&fixture.expected),
+            &[delivery]
+        ),
+        Err(LogicalCountConstraintError::FrozenSelection),
+    );
+    Ok(())
+}
+
+#[test]
+fn participant_aggregation_preserves_group_denominators_and_complete_blocking_decisions()
+-> Result<(), Box<dyn Error>> {
+    use eqm_engine::{
+        FacetStatus, FacetVerification, PreciseParticipantFacet, WaiverContext, WaiverFacetFacts,
+        aggregate_participant_conformance, evaluate_precise_participants,
+    };
+    for provider in [false, true] {
+        let (_root, fixture, universe) = checked_count_coverage_fixture(provider)?;
+        let group = &fixture.expected.coordinate;
+        let required = universe
+            .coordinates()
+            .iter()
+            .cloned()
+            .map(|key| (key, passing_facet_input()))
+            .collect::<BTreeMap<_, _>>();
+        let mut omitted = required.clone();
+        omitted.remove(group);
+        let omission = aggregate_participant_conformance(CompletePolicyResolution::new(
+            universe.clone(),
+            evaluate_required_facets(&universe, omitted)?,
+        )?);
+        assert_eq!(
+            omission.targets().keys().cloned().collect::<BTreeSet<_>>(),
+            *universe.policy().required_targets()
+        );
+        let foreign = TargetId::new("foreign")?;
+        assert!(omission.target(&foreign).is_none());
+        assert_eq!(
+            evaluate_complete_target_conformance(&foreign, omission.resolution()),
+            Err(ConformanceError::UnexpectedTarget),
+        );
+        let context = WaiverContext {
+            coordinate: group.clone(),
+            identity: fixture.expected.identity,
+            subject: fixture.expected.structural.subject.clone(),
+            target: fixture.expected.structural.target.clone(),
+            subjects: fixture.expected.subjects.clone(),
+        };
+        let false_input = FacetEvaluationInput {
+            applicability: TruthValue::False,
+            ..passing_facet_input()
+        };
+        let evaluated_at = "2026-01-02T03:00:00Z".parse()?;
+        let configuration = eqm_domain::TrustConfigurationDigest::hash_content(b"fixture trust");
+        let unverified = BTreeMap::new();
+        let asserted_false = evaluate_precise_participants(
+            &universe,
+            evaluated_at,
+            configuration,
+            BTreeMap::from([(
+                group.clone(),
+                PreciseParticipantFacet {
+                    facts: WaiverFacetFacts {
+                        context: &context,
+                        input: &false_input,
+                    },
+                    expected: &context,
+                    controls: None,
+                    waivers: &[],
+                    evidence: None,
+                    verification: FacetVerification {
+                        configuration,
+                        evaluated_at,
+                        inputs: &unverified,
+                    },
+                },
+            )]),
+        )?;
+        assert_eq!(
+            asserted_false.resolution().facets()[group],
+            FacetStatus::Unknown
+        );
+        let mut asserted_false = required.clone();
+        asserted_false.insert(group.clone(), false_input);
+        let result = CompletePolicyResolution::new(
+            universe.clone(),
+            evaluate_required_facets(&universe, asserted_false)?,
+        )?;
+        assert_eq!(result.facets()[group], FacetStatus::Unknown);
+
+        for outcome in [EvidenceOutcome::Failed, EvidenceOutcome::Unknown] {
+            let mut supplied = required.clone();
+            supplied.get_mut(group).ok_or("group input")?.outcome = outcome;
+            let full = aggregate_participant_conformance(CompletePolicyResolution::new(
+                universe.clone(),
+                evaluate_required_facets(&universe, supplied)?,
+            )?);
+            assert_eq!(
+                full.resolution().facets()[group],
+                if outcome == EvidenceOutcome::Failed {
+                    FacetStatus::Failed
+                } else {
+                    FacetStatus::Unknown
+                }
+            );
+            for (target, participant) in full.targets() {
+                let affected = group.subject.participates(target);
+                assert_eq!(participant.required().contains(group), affected);
+                assert!(participant.missing().is_empty());
+                assert_eq!(
+                    participant.status(),
+                    if affected {
+                        TargetConformance::Nonconformant
+                    } else {
+                        TargetConformance::Conformant
+                    }
+                );
+                assert_eq!(
+                    omission
+                        .target(target)
+                        .ok_or("target")?
+                        .missing()
+                        .contains(group),
+                    affected
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn scene(universe: &RequiredUniverse) -> Result<&eqm_engine::ScenarioScope, Box<dyn Error>> {

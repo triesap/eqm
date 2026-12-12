@@ -4,10 +4,10 @@ use super::{
     FacetEvaluationInput, FacetStatus, SupportingCheck, TrustEvaluation, provisional_facet_status,
 };
 use crate::{
-    CampaignRetryCase, CampaignRetryReason, CampaignRetryReport, CompleteCoverageMismatch,
-    CoverageStatus, EvidenceOutcome, ExecutableSelectionReason, ExecutableSelectionReport,
-    FacetWaiverReport, FreshnessStatus, ManualReviewReason, ManualReviewReport,
-    ReferenceComparison, ReferenceSelectionReport, ScopeSubject, TruthValue,
+    CampaignRetryCase, CampaignRetryReason, CampaignRetryReport, CompleteCoverageExpectation,
+    CompleteCoverageMismatch, CoverageStatus, EvidenceOutcome, ExecutableSelectionReason,
+    ExecutableSelectionReport, FacetWaiverReport, FreshnessStatus, ManualReviewReason,
+    ManualReviewReport, ReferenceComparison, ReferenceSelectionReport, ScopeSubject, TruthValue,
     VerificationAssessment, VerificationBinding, VerificationFacts, VerificationObject,
     VerificationStatus, WaiverCandidate, WaiverEvaluation, WaiverFacetFacts, WaiverRequest,
     assess_independent_verification, validate_logical_count_context,
@@ -263,29 +263,57 @@ fn matched_records<'a>(
     })
 }
 
-fn verify_required_inputs(
+/// Independent verification bindings named by the frozen supporting references.
+/// These remain mandatory even when no matching assertion or outcome report exists.
+#[must_use]
+pub fn frozen_reference_verification(
+    expectations: &[CompleteCoverageExpectation],
+    configuration: TrustConfigurationDigest,
+    evaluated_at: UtcInstant,
+) -> BTreeSet<VerificationBinding> {
+    expectations
+        .iter()
+        .flat_map(|expected| {
+            [
+                expected
+                    .structural
+                    .runtime_facts_digest
+                    .map(VerificationObject::Runtime),
+                expected
+                    .structural
+                    .release_record_digest
+                    .map(VerificationObject::Release),
+            ]
+            .into_iter()
+            .flatten()
+            .map(move |object| VerificationBinding {
+                object,
+                obligation: expected.identity,
+                subject: expected.structural.subject.clone(),
+                trust_configuration: configuration,
+                evaluated_at,
+            })
+        })
+        .collect()
+}
+
+/// Verification required by matched assertions and their frozen or actual
+/// supporting references. This is independent of payload comparison availability.
+#[must_use]
+pub fn required_evidence_verification(
     history: &CampaignRetryReport<'_>,
-    request: &WaiverRequest<'_>,
-    verification: FacetVerification<'_>,
-    minimum: eqm_domain::TrustLevel,
-) -> Vec<VerificationAssessment> {
-    let mut required: BTreeSet<_> = verification.inputs.keys().cloned().collect();
+    configuration: TrustConfigurationDigest,
+    evaluated_at: UtcInstant,
+) -> BTreeSet<VerificationBinding> {
+    let mut required =
+        frozen_reference_verification(history.expectations(), configuration, evaluated_at);
     let binding = |object, subject: &eqm_domain::EvidenceSubject| VerificationBinding {
         object,
-        obligation: request.context.identity,
+        obligation: history.constraints().observations().identity(),
         subject: subject.clone(),
-        trust_configuration: verification.configuration,
-        evaluated_at: verification.evaluated_at,
+        trust_configuration: configuration,
+        evaluated_at,
     };
-    for expected in history.expectations() {
-        let subject = &expected.structural.subject;
-        if let Some(digest) = expected.structural.runtime_facts_digest {
-            required.insert(binding(VerificationObject::Runtime(digest), subject));
-        }
-        if let Some(digest) = expected.structural.release_record_digest {
-            required.insert(binding(VerificationObject::Release(digest), subject));
-        }
-    }
     for (id, result) in matched_records(history) {
         let subject = result.subject();
         required.insert(binding(VerificationObject::Evidence(id), subject));
@@ -304,6 +332,23 @@ fn verify_required_inputs(
                 subject,
             ));
         }
+    }
+    required
+}
+
+fn verify_required_inputs(
+    history: Option<&CampaignRetryReport<'_>>,
+    request: &WaiverRequest<'_>,
+    verification: FacetVerification<'_>,
+    minimum: eqm_domain::TrustLevel,
+) -> Vec<VerificationAssessment> {
+    let mut required: BTreeSet<_> = verification.inputs.keys().cloned().collect();
+    if let Some(history) = history {
+        required.extend(required_evidence_verification(
+            history,
+            verification.configuration,
+            verification.evaluated_at,
+        ));
     }
     required
         .iter()
@@ -432,7 +477,7 @@ pub fn evaluate_precise_facet_decision(
                 input.structure = SupportingCheck::Unknown;
             }
             assessments = verify_required_inputs(
-                history,
+                Some(history),
                 request,
                 verification,
                 obligation.strength.minimum_trust,
@@ -441,6 +486,20 @@ pub fn evaluate_precise_facet_decision(
         }
     } else {
         detailed.push(FacetReason::MissingSelectionEvaluation);
+        if input.context_valid
+            && exact_selection
+            && let Some(obligation) = request
+                .universe
+                .obligations()
+                .get(&request.context.coordinate)
+        {
+            assessments = verify_required_inputs(
+                None,
+                request,
+                verification,
+                obligation.strength.minimum_trust,
+            );
+        }
     }
     let waiver = evaluate_facet_waivers_in_context(
         WaiverFacetFacts {

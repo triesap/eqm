@@ -3,7 +3,12 @@
 mod decision;
 pub use decision::{
     FacetDecision, FacetEvidence, FacetReason, FacetVerification, evaluate_facet_decision,
-    evaluate_precise_facet_decision,
+    evaluate_precise_facet_decision, frozen_reference_verification, required_evidence_verification,
+};
+mod participants;
+pub use participants::{
+    CompleteParticipantConformance, ParticipantAssessment, PreciseParticipantFacet,
+    aggregate_participant_conformance, evaluate_precise_participants,
 };
 
 mod verification;
@@ -254,9 +259,17 @@ pub(crate) fn evaluate_prepared_facets(
         context: universe.context.clone(),
         decisions: inputs
             .into_iter()
-            .map(|(key, input)| (key, evaluate_facet_decision(&input)))
+            .map(|(key, input)| (key, evaluate_facet_decision(&required_facet_input(input))))
             .collect(),
     })
+}
+
+fn required_facet_input(mut input: FacetEvaluationInput) -> FacetEvaluationInput {
+    if input.applicability == TruthValue::False {
+        input.applicability = TruthValue::Unknown;
+        input.context_valid = false;
+    }
+    input
 }
 
 /// Checked policy resolution whose completeness is validated against the
@@ -322,30 +335,19 @@ pub fn evaluate_complete_target_conformance(
     target: &TargetId,
     resolution: &CompletePolicyResolution,
 ) -> Result<TargetConformance, ConformanceError> {
-    if resolution
-        .universe
-        .coordinates()
-        .iter()
-        .filter(|key| participates(&key.subject, target))
-        .any(|key| !resolution.facets.contains_key(key))
+    if !resolution
+        .universe()
+        .policy()
+        .required_targets()
+        .contains(target)
     {
+        return Err(ConformanceError::UnexpectedTarget);
+    }
+    let result = participants::assess_participant(target, resolution);
+    if !result.missing().is_empty() {
         return Err(ConformanceError::IncompletePolicyResolution);
     }
-    if resolution
-        .universe
-        .unresolved()
-        .iter()
-        .any(|unresolved| unresolved_blocks(unresolved, target))
-    {
-        return Ok(TargetConformance::Nonconformant);
-    }
-    let statuses: Vec<_> = resolution
-        .facets
-        .iter()
-        .filter(|(key, _)| participates(&key.subject, target))
-        .map(|(_, status)| *status)
-        .collect();
-    Ok(classify_statuses(&statuses))
+    Ok(result.status())
 }
 
 fn unresolved_blocks(unresolved: &UnresolvedCoordinate, target: &TargetId) -> bool {
@@ -372,6 +374,8 @@ pub enum ConformanceError {
     UnexpectedCoordinate,
     /// Evaluated facts belong to a different semantic graph or selection context.
     ForeignEvaluationContext,
+    /// The target is outside the selected required policy cohort.
+    UnexpectedTarget,
 }
 
 impl Display for ConformanceError {

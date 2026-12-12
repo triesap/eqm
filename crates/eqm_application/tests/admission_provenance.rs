@@ -3557,6 +3557,66 @@ fn actual_all_kind_count_constraints_preserve_one_unit_and_independent_prerequis
             assert_eq!(report.capacity(), 1, "{kind}");
             assert_eq!(report.status(), conclusion, "{kind}");
             assert_eq!(report.observations().prerequisites(), &needs);
+            if minimum == 1
+                && matches!(
+                    kind,
+                    EvidenceKind::StaticInventory
+                        | EvidenceKind::RuntimeSnapshot
+                        | EvidenceKind::ReleaseRecord
+                )
+            {
+                let campaign = eqm_engine::CampaignPolicy {
+                    coordinate: key.clone(),
+                    identity,
+                    origin: prepared.universe().authority_origin(),
+                    plan: selection.source().plan.clone(),
+                    eligible: BTreeSet::from([selection.source().campaign.clone()]),
+                    supersessions: BTreeSet::new(),
+                };
+                let deliveries = [delivery];
+                let snapshot = eqm_application::evaluate_admitted_participant_conformance(
+                    &prepared,
+                    BTreeMap::from([(
+                        key.clone(),
+                        eqm_application::AdmittedFacetRequest {
+                            expected: &expected,
+                            deliveries: &deliveries,
+                            campaign: Some(&campaign),
+                            references: None,
+                        },
+                    )]),
+                    "2026-01-02T05:00:00Z".parse()?,
+                    eqm_domain::TrustConfigurationDigest::hash_content(
+                        b"fixture trust configuration",
+                    ),
+                )?;
+                let verification =
+                    snapshot.conformance().resolution().decisions()[&key].verification();
+                let required = match admitted.result().payload() {
+                    eqm_domain::EvidencePayload::StaticInventory {
+                        inventory_digest, ..
+                    } => eqm_engine::VerificationObject::Inventory(*inventory_digest),
+                    eqm_domain::EvidencePayload::RuntimeSnapshot {
+                        runtime_facts_digest,
+                        ..
+                    } => eqm_engine::VerificationObject::Runtime(*runtime_facts_digest),
+                    eqm_domain::EvidencePayload::ReleaseRecord {
+                        release_record_digest,
+                    } => eqm_engine::VerificationObject::Release(*release_record_digest),
+                    _ => return Err("unexpected fixture payload".into()),
+                };
+                for object in [
+                    required,
+                    eqm_engine::VerificationObject::Evidence(admitted.semantic_identity()),
+                ] {
+                    assert!(verification.iter().any(|assessment| {
+                        assessment.binding().object == object
+                            && assessment
+                                .reasons()
+                                .contains(&eqm_engine::VerificationReason::MissingFacts)
+                    }));
+                }
+            }
             if kind != EvidenceKind::ManualReview {
                 assert!(matches!(
                     eqm_application::assess_admitted_manual_reviews(
@@ -5220,10 +5280,15 @@ fn actual_executable_selections_preserve_all_required_cases_and_count_reasons()
 #[test]
 fn actual_executable_sources_require_complete_cases_without_copy_credit()
 -> Result<(), Box<dyn Error>> {
-    use eqm_application::{CompleteEvidenceDelivery, assess_admitted_executable_selections};
-    use eqm_domain::{ExpectedSelectionManifest, SelectionCountUnit};
+    use eqm_application::{
+        AdmittedFacetRequest, AdmittedParticipantError, CompleteEvidenceDelivery,
+        assess_admitted_executable_selections, evaluate_admitted_participant_conformance,
+    };
+    use eqm_domain::{ExpectedSelectionManifest, SelectionCountUnit, TrustConfigurationDigest};
     use eqm_engine::{
-        CompleteCoverageExpectation, EvidenceOutcome as State, ExecutableSelectionReason as Reason,
+        CampaignPolicy, CampaignSelectionState, CompleteCoverageExpectation,
+        EvidenceOutcome as State, ExecutableSelectionReason as Reason, FacetStatus,
+        TargetConformance,
     };
     for minimum in [1, 2] {
         let repository = kind_fixture(EvidenceKind::Test)?;
@@ -5375,6 +5440,131 @@ test_id = "secondExactSelector"
             &expected,
             &[first_delivery, second_delivery],
         )?;
+        if minimum == 1 {
+            let selected_campaign = CampaignPolicy {
+                coordinate: key.clone(),
+                identity,
+                origin: prepared.universe().authority_origin(),
+                plan: first_selection.source().plan.clone(),
+                eligible: BTreeSet::from([first_selection.source().campaign.clone()]),
+                supersessions: BTreeSet::new(),
+            };
+            let deliveries = [first_delivery, second_delivery];
+            let evaluated_at = "2026-01-02T05:00:00Z".parse()?;
+            let evaluate = |expected, campaign| {
+                evaluate_admitted_participant_conformance(
+                    &prepared,
+                    BTreeMap::from([(
+                        key.clone(),
+                        AdmittedFacetRequest {
+                            expected,
+                            deliveries: &deliveries,
+                            campaign,
+                            references: None,
+                        },
+                    )]),
+                    evaluated_at,
+                    TrustConfigurationDigest::hash_content(b"fixture trust configuration"),
+                )
+            };
+            let result = evaluate(expected.as_slice(), Some(&selected_campaign))?;
+            let selected = &result.campaigns()[&key];
+            assert!(matches!(
+                selected.state(),
+                CampaignSelectionState::Selected(_)
+            ));
+            assert_eq!(selected.audit().matching().len(), 2);
+            let cohort = result.conformance();
+            assert_eq!(
+                cohort.targets().keys().cloned().collect::<BTreeSet<_>>(),
+                *prepared.universe().policy().required_targets(),
+            );
+            let target = cohort
+                .target(&expected[0].structural.target)
+                .ok_or("participant")?;
+            assert_eq!(target.status(), TargetConformance::Nonconformant);
+            assert!(target.required().contains(&key));
+            assert_eq!(
+                target.missing(),
+                &target
+                    .required()
+                    .iter()
+                    .filter(|coordinate| *coordinate != &key)
+                    .cloned()
+                    .collect()
+            );
+            let decision = &cohort.resolution().decisions()[&key];
+            assert_eq!(decision.status(), FacetStatus::Unknown);
+            assert_eq!(decision.verification().len(), 2);
+            let unselected = evaluate(expected.as_slice(), None)?;
+            assert_eq!(
+                unselected.campaigns()[&key].state(),
+                &CampaignSelectionState::MissingAuthority
+            );
+            assert_eq!(unselected.campaigns()[&key].audit(), selected.audit());
+            let mut foreign = expected.clone();
+            foreign[0].identity = eqm_domain::ObligationDigest::hash_content(b"foreign obligation");
+            assert!(matches!(
+                evaluate(foreign.as_slice(), Some(&selected_campaign)),
+                Err(AdmittedParticipantError::Context(_))
+            ));
+            for axis in ["contract", "policy", "configuration"] {
+                let mut foreign_provenance = original.clone();
+                match axis {
+                    "contract" => {
+                        foreign_provenance.contract_digest =
+                            ContractDigest::hash_content(b"foreign contract")
+                    }
+                    "policy" => {
+                        foreign_provenance.policy_digest =
+                            PolicySelectionDigest::hash_content(b"foreign policy")
+                    }
+                    _ => {
+                        foreign_provenance.target_configuration_digest =
+                            TargetConfigurationDigest::hash_content(b"foreign configuration")
+                    }
+                }
+                let (foreign_wire, foreign_context) =
+                    record_for_kind(&foreign_provenance, EvidenceKind::Test)?;
+                let foreign_bytes = seal(foreign_wire)?;
+                let foreign_evidence = admit_evidence_bytes(
+                    foreign_bytes.raw_bytes(),
+                    &lineage()?,
+                    &execution()?,
+                    &foreign_context,
+                )?;
+                let foreign_delivery = CompleteEvidenceDelivery {
+                    delivery: AdmittedEvidenceDelivery {
+                        admitted: &foreign_evidence,
+                        ..first_delivery.delivery
+                    },
+                    ..first_delivery
+                };
+                let mut wrong_components = expected.clone();
+                wrong_components[0].structural = coverage_context(&foreign_context, &first_spec);
+                assert_eq!(wrong_components[0].identity, identity);
+                assert!(
+                    matches!(
+                        evaluate_admitted_participant_conformance(
+                            &prepared,
+                            BTreeMap::from([(
+                                key.clone(),
+                                AdmittedFacetRequest {
+                                    expected: &wrong_components,
+                                    deliveries: &[foreign_delivery, second_delivery],
+                                    campaign: Some(&selected_campaign),
+                                    references: None,
+                                }
+                            )]),
+                            evaluated_at,
+                            TrustConfigurationDigest::hash_content(b"fixture trust configuration"),
+                        ),
+                        Err(AdmittedParticipantError::Context(_)),
+                    ),
+                    "{axis}"
+                );
+            }
+        }
         assert_eq!(
             complete.passing_cases(),
             &BTreeSet::from([lineage()?.logical_case().clone()])
