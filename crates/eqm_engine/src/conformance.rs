@@ -1,5 +1,12 @@
 //! Normative facet-status precedence and target conformance.
 
+mod verification;
+pub use verification::{
+    VerificationAssessment, VerificationBinding, VerificationCheck, VerificationDimension,
+    VerificationFacts, VerificationObject, VerificationReason, VerificationStatus,
+    assess_independent_verification,
+};
+
 use crate::{
     CoverageStatus, EvidenceOutcome, FreshnessStatus, ObligationKey, ScopeSubject, TruthValue,
     UnresolvedCoordinate, UnresolvedReason, WaiverEvaluation,

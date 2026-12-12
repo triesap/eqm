@@ -9,11 +9,11 @@ implementation-agent role restrictions are superseded. Original 64 R/AC, 21 RA,
 Q01–Q15, S001–S211, ordering and acceptance gates remain unchanged.
 
 **Current continuation — 2026-12-12:** the live
-[progress ledger](progress.json) and [status](STATUS.md) record 68 numbered local
-acceptances through S069, with S047 residual aggregation at S073. S066 recovery,
-S067 reference comparisons, S068 campaign selection and S069 freshness passed
-their original and allocated gates under Rust 1.99.0 and final independent
-local acceptance. S047 residual and S070–S211 remain (143 unfinished steps). Earlier
+[progress ledger](progress.json) and [status](STATUS.md) record 69 numbered local
+acceptances through S070, with S047 residual aggregation at S073. S066 recovery
+and the S067–S070 evaluator contributions passed their original and allocated
+gates under Rust 1.99.0 and final independent local acceptance.
+S047 residual and S071–S211 remain (142 unfinished steps). Earlier
 acceptance counts in the paragraphs below are historical checkpoints, not the
 current frontier. This reconciliation changes no product requirement or gate.
 
@@ -34,7 +34,7 @@ acceptances). S057 subsequently passed its allocated gates (56 numbered local
 acceptances). S047 aggregation plus S058–S211 remain unfinished.
 See [independent review](reports/CODEX-b442b80.md).
 
-**Next order:** S070–S076, mandatory independent complete-universe
+**Next order:** S071–S076, mandatory independent complete-universe
 and reference-evaluator acceptance before S077, then S077–S211 subject to their
 existing dependencies and gates. RF84 is accepted for its allocated P04-R4C
 contribution. Retain DEV-033 representation/provenance decisions: exact checked
@@ -782,6 +782,20 @@ original S057 standard/engine owning gates remain mandatory; domain owning tests
 join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
+
+**DEV-035 S070 allocation:** Represent one mandatory input with a typed object
+identity, pre-result obligation identity, exact subject, trust configuration,
+and verification instant. A checked-dimension input names the independent
+signature, identity, issuer, signer authority, producer, subject, execution
+context, temporal eligibility, revocation, and verification material results.
+Assess against the separately expected binding and minimum trust. Missing
+inputs or dimensions remain Unknown, known rejected checks stay visible, and
+complete verification below the minimum remains distinct from both. Retain
+all missing and rejected dimensions. The result has checked construction
+and no serialized success field, protected status conversion, or producer
+claim input. S070 owns pure interpretation; S073, S120 and S133 retain their
+protected evaluation, actual receipt verification and complete preparation
+boundaries.
 
 **DEV-035 S069 allocation:** Use a shared pure elapsed-time classifier for
 exact evidence and independently prepared inventory. Require explicit age and

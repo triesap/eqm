@@ -53,8 +53,11 @@ pub use complete_coverage::{
 };
 pub use conformance::{
     CompletePolicyResolution, ConformanceError, EvaluatedFacets, FacetEvaluationInput, FacetStatus,
-    SupportingCheck, TargetConformance, TrustEvaluation, evaluate_complete_target_conformance,
-    evaluate_facet_status, evaluate_required_facets, evaluate_target_conformance,
+    SupportingCheck, TargetConformance, TrustEvaluation, VerificationAssessment,
+    VerificationBinding, VerificationCheck, VerificationDimension, VerificationFacts,
+    VerificationObject, VerificationReason, VerificationStatus, assess_independent_verification,
+    evaluate_complete_target_conformance, evaluate_facet_status, evaluate_required_facets,
+    evaluate_target_conformance,
 };
 pub use coverage::{
     CoverageExpectation, CoverageMismatch, CoverageReport, CoverageStatus, EvidenceCandidate,

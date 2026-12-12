@@ -113,10 +113,16 @@ executions, with zero failures or ignored tests. Final independent local review
 passed. Captured time and explicit age/skew limits now determine freshness at
 nanosecond precision. See the [freshness report](reports/S069.md).
 
-There are 68 numbered local acceptances. S047 denominator safety and exact-scope
+S070 independent verification facts passed 287 engine/domain test executions,
+five doctests, and 973 standard test executions, with zero failures or ignored
+tests. Final independent local review passed. Missing dimensions, known
+rejections and a low verified level remain distinct. See the
+[verification facts report](reports/S070.md).
+
+There are 69 numbered local acceptances. S047 denominator safety and exact-scope
 contributions are retained; identity is accepted; residual aggregation remains S073.
-Remaining numbered work is S047 plus S070–S211 (143 unaccepted steps). Next is
-S070, followed by S071–S076 and mandatory independent complete-universe/reference
+Remaining numbered work is S047 plus S071–S211 (142 unaccepted steps). Next is
+S071, followed by S072–S076 and mandatory independent complete-universe/reference
 evaluator acceptance before S077; continue subsequent eligible work under the
 original gates.
 
