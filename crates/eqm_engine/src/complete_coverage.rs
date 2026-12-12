@@ -226,7 +226,14 @@ pub(crate) fn exact_coverage_scope(
             targets == scope.selected_targets()
                 && subjects.participants == *scope.participants()
                 && subjects_valid(subjects)
-                && primary_subject_matches(subject, target, subjects)
+                && (primary_subject_matches(subject, target, subjects)
+                    || (scope.participants().iter().all(|participant| {
+                        matches!(participant.subject(), ScenarioSubject::Provider(_))
+                    }) && scope.provider_dependencies().values().any(|provider| {
+                        provider.dependers().contains(target)
+                            && provider.participation().get(target)
+                                == Some(&crate::TruthValue::True)
+                    })))
         }
         (
             ScopeSubject::CheckedProvider(scope),

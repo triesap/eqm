@@ -370,11 +370,10 @@ fn matches_scope(
                     })
                 })
         }
-        ScopeSubject::Scenario(_) if same_scenario(checked, key) => {
-            context.subjects.as_ref().is_some_and(|subjects| {
-                subjects.subjects.assignments() == checked.matched.assignments()
-            })
-        }
+        ScopeSubject::Scenario(_) if same_scenario(checked, key) => context
+            .subjects
+            .as_ref()
+            .is_some_and(|subjects| subjects.subjects == checked.matched),
         ScopeSubject::Scenario(_) => context
             .subjects
             .as_ref()

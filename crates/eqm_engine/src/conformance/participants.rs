@@ -199,6 +199,10 @@ pub fn evaluate_precise_participants(
                 return Err(ConformanceError::ForeignEvaluationContext);
             }
             let facts = required_facet_input(input.facts.input.clone());
+            let evidence = input.evidence.filter(|evidence| {
+                input.campaign.and_then(CampaignSelectionReport::history)
+                    == Some(evidence.history())
+            });
             let mut decision: FacetDecision = evaluate_precise_facet_decision(
                 WaiverFacetFacts {
                     input: &facts,
@@ -211,10 +215,10 @@ pub fn evaluate_precise_participants(
                     controls: input.controls,
                 },
                 input.waivers,
-                input.evidence,
+                evidence,
                 input.verification,
             );
-            decision.match_selected_campaign(input.evidence, input.campaign);
+            decision.mark_selected_campaign();
             Ok((key, decision))
         })
         .collect::<Result<_, _>>()?;

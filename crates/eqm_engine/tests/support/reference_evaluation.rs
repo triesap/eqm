@@ -136,6 +136,10 @@ pub(super) fn evaluate<'a, 'input: 'a>(
             facts.applicability = TruthValue::Unknown;
             facts.context_valid = false;
         }
+        let selected = prepared.evidence.filter(|evidence| {
+            prepared.campaign.and_then(CampaignSelectionReport::history)
+                == Some(evidence_history(*evidence))
+        });
         let decision = evaluate_precise_facet_decision(
             WaiverFacetFacts {
                 context: prepared.facts.context,
@@ -148,14 +152,11 @@ pub(super) fn evaluate<'a, 'input: 'a>(
                 controls: prepared.controls,
             },
             prepared.waivers,
-            prepared.evidence,
+            selected,
             prepared.verification,
         );
         if let Some(campaign) = prepared.campaign {
-            let interpreted = decision.selection().is_some()
-                && prepared
-                    .evidence
-                    .is_some_and(|evidence| campaign.history() == Some(evidence_history(evidence)));
+            let interpreted = decision.selection().is_some();
             campaigns.insert(
                 coordinate.clone(),
                 ReferenceCampaign::capture(campaign, interpreted),
@@ -341,10 +342,9 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
     };
     use eqm_engine::{
         CampaignPolicy, CoverageStatus, EvidenceNormalizationCandidate, FacetEvaluationInput,
-        FacetVerification, FreshnessLimits, FreshnessStatus, ObservationAge, VerificationCheck,
-        VerificationDimension, VerificationFacts, assess_authorized_campaign,
-        assess_executable_selections, bind_expected_selections, classify_observation_age,
-        evaluate_precise_participants, required_evidence_verification,
+        FacetVerification, FreshnessStatus, VerificationCheck, VerificationDimension,
+        VerificationFacts, assess_authorized_campaign, assess_executable_selections,
+        bind_expected_selections, evaluate_precise_participants, required_evidence_verification,
     };
 
     let (_root, fixture, universe) = complete_reference_scenario()?;
@@ -435,10 +435,7 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
     let clock: UtcInstant = "2026-01-02T03:00:02Z".parse()?;
     let later: UtcInstant = "2026-08-15T00:00:00Z".parse()?;
     let configuration = TrustConfigurationDigest::hash_content(b"golden trust configuration");
-    let limits = FreshnessLimits {
-        maximum_age: universe.obligations()[key].strength.maximum_age,
-        future_skew: DurationMillis::new(1)?,
-    };
+    let future_skew = Some(DurationMillis::new(1)?);
 
     for (label, mut deliveries, at, authorized, golden) in [
         (
@@ -519,16 +516,10 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
                 .iter()
                 .map(|facts| (facts.binding.clone(), Some(facts)))
                 .collect();
-            let freshness = match classify_observation_age(fixture.result.observed_at(), at, limits)
-            {
-                ObservationAge::WithinLimits => FreshnessStatus::Fresh,
-                ObservationAge::TooOld => FreshnessStatus::Stale,
-                ObservationAge::TooFarInFuture | ObservationAge::UnsupportedInstant => {
-                    FreshnessStatus::Unknown
-                }
-            };
             let facets = FacetEvaluationInput {
-                freshness,
+                // The expired row carries the earlier positive freshness
+                // input. The facet must rebind age to this evaluation clock.
+                freshness: FreshnessStatus::Fresh,
                 coverage: history.map_or(CoverageStatus::Unknown, |history| {
                     history.constraints().observations().status()
                 }),
@@ -547,6 +538,7 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
                 verification: FacetVerification {
                     evaluated_at: at,
                     configuration,
+                    future_skew,
                     inputs: &verification,
                 },
             };

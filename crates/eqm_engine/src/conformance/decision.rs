@@ -4,19 +4,20 @@ use super::{
     FacetEvaluationInput, FacetStatus, SupportingCheck, TrustEvaluation, provisional_facet_status,
 };
 use crate::{
-    CampaignRetryCase, CampaignRetryReason, CampaignRetryReport, CampaignSelectionReport,
-    CompleteCoverageExpectation, CompleteCoverageMismatch, CoverageExpectation, CoverageStatus,
-    EvidenceOutcome, ExecutableSelectionReason, ExecutableSelectionReport, FacetWaiverReport,
-    FreshnessStatus, ManualReviewReason, ManualReviewReport, ReferenceComparison,
+    CampaignRetryCase, CampaignRetryReason, CampaignRetryReport, CompleteCoverageExpectation,
+    CompleteCoverageMismatch, CoverageExpectation, CoverageStatus, EvidenceOutcome,
+    ExecutableSelectionReason, ExecutableSelectionReport, FacetWaiverReport, FreshnessLimits,
+    FreshnessStatus, ManualReviewReason, ManualReviewReport, ObservationAge, ReferenceComparison,
     ReferenceSelectionReport, ScopeSubject, TruthValue, VerificationAssessment,
     VerificationBinding, VerificationFacts, VerificationObject, VerificationStatus,
     WaiverCandidate, WaiverContext, WaiverEvaluation, WaiverFacetFacts, WaiverRequest,
-    assess_independent_verification, validate_logical_count_context,
+    assess_independent_verification, classify_observation_age, validate_logical_count_context,
     waivers::evaluate_facet_waivers_in_context,
 };
 use eqm_domain::{
-    EvidenceLineage, EvidencePayload, EvidenceSubject, ExpectedSelectionSource, PositiveCount,
-    SemanticEvidenceDigest, Sha256Digest, TrustConfigurationDigest, UtcInstant, WaiverId,
+    DurationMillis, EvidenceLineage, EvidencePayload, EvidenceSubject, ExpectedSelectionSource,
+    PositiveCount, SemanticEvidenceDigest, Sha256Digest, TrustConfigurationDigest, UtcInstant,
+    WaiverId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -131,15 +132,9 @@ impl FacetSelection {
 }
 
 impl FacetDecision {
-    pub(super) fn match_selected_campaign(
-        &mut self,
-        evidence: Option<FacetEvidence<'_, '_>>,
-        campaign: Option<&CampaignSelectionReport<'_>>,
-    ) {
+    pub(super) fn mark_selected_campaign(&mut self) {
         if let Some(selection) = self.selection.as_mut() {
-            selection.campaign_selected = evidence.is_some_and(|evidence| {
-                campaign.and_then(CampaignSelectionReport::history) == Some(evidence.history())
-            });
+            selection.campaign_selected = true;
         }
     }
 
@@ -241,7 +236,7 @@ pub enum FacetEvidence<'report, 'input> {
 }
 
 impl<'input> FacetEvidence<'_, 'input> {
-    fn history(&self) -> &CampaignRetryReport<'input> {
+    pub(super) fn history(&self) -> &CampaignRetryReport<'input> {
         match self {
             Self::Executable(report) => report.history(),
             Self::ManualReview(report) => report.history(),
@@ -311,6 +306,8 @@ pub struct FacetVerification<'a> {
     pub configuration: TrustConfigurationDigest,
     /// Captured evaluation instant for every mandatory object.
     pub evaluated_at: UtcInstant,
+    /// Explicit maximum future skew. Absence leaves freshness unresolved.
+    pub future_skew: Option<DurationMillis>,
     /// Exact supplied and additionally required inputs. An absent value is
     /// explicitly unresolved. Matched assertions and their supporting objects
     /// are required regardless of membership in this map.
@@ -330,6 +327,40 @@ fn matched_records<'a>(
             .values()
             .flat_map(|attempt| attempt.iter().map(|(id, result)| (*id, *result)))
     })
+}
+
+fn bind_freshness(
+    input: FreshnessStatus,
+    history: &CampaignRetryReport<'_>,
+    verification: FacetVerification<'_>,
+    maximum_age: DurationMillis,
+) -> FreshnessStatus {
+    let Some(future_skew) = verification.future_skew else {
+        return FreshnessStatus::Unknown;
+    };
+    if input == FreshnessStatus::Unknown {
+        return input;
+    }
+    let limits = FreshnessLimits {
+        maximum_age,
+        future_skew,
+    };
+    if classify_observation_age(verification.evaluated_at, verification.evaluated_at, limits)
+        == ObservationAge::UnsupportedInstant
+    {
+        return FreshnessStatus::Unknown;
+    }
+    let mut status = input;
+    for (_, result) in matched_records(history) {
+        match classify_observation_age(result.observed_at(), verification.evaluated_at, limits) {
+            ObservationAge::WithinLimits => {}
+            ObservationAge::TooOld => status = FreshnessStatus::Stale,
+            ObservationAge::TooFarInFuture | ObservationAge::UnsupportedInstant => {
+                return FreshnessStatus::Unknown;
+            }
+        }
+    }
+    status
 }
 
 /// Independent verification bindings named by the frozen supporting references.
@@ -550,6 +581,12 @@ pub fn evaluate_precise_facet_decision(
                 _ => CoverageStatus::Covered,
             };
             input.outcome = evidence.outcome();
+            input.freshness = bind_freshness(
+                input.freshness,
+                history,
+                verification,
+                obligation.strength.maximum_age,
+            );
             if matches!(evidence, FacetEvidence::Executable(report) if report.reasons().contains(&ExecutableSelectionReason::StructuralFactsRequired))
                 && input.structure == SupportingCheck::NotRequired
             {

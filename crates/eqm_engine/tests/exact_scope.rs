@@ -214,9 +214,12 @@ fn coverage_fixture_for(
         kind,
         match kind {
             EvidenceKind::Test => SelectionCountUnit::LogicalTestCase,
+            EvidenceKind::Snapshot => SelectionCountUnit::Snapshot,
+            EvidenceKind::StructuralCheck => SelectionCountUnit::StructuralFact,
+            EvidenceKind::ManualReview => SelectionCountUnit::ReviewSlot,
             EvidenceKind::StaticInventory => SelectionCountUnit::InventoryFact,
             EvidenceKind::RuntimeSnapshot => SelectionCountUnit::RuntimeFact,
-            _ => return Err("unsupported fixture evidence kind".into()),
+            EvidenceKind::ReleaseRecord => SelectionCountUnit::VerifiedRecord,
         },
         vec![lineage.logical_case().clone()],
         vec![],
@@ -288,7 +291,28 @@ fn coverage_fixture_for(
             },
         )?
     } else {
-        coverage_assertion(&expected, identity, AttemptOutcome::Passed)?
+        match kind {
+            EvidenceKind::ManualReview => coverage_assertion_with_payload(
+                &expected,
+                identity,
+                EvidencePayload::manual_review(
+                    AttemptOutcome::Passed,
+                    "owner://team/fixture".parse()?,
+                    None,
+                )?,
+            )?,
+            EvidenceKind::ReleaseRecord => coverage_assertion_with_payload(
+                &expected,
+                identity,
+                EvidencePayload::ReleaseRecord {
+                    release_record_digest: expected
+                        .structural
+                        .release_record_digest
+                        .ok_or("fixture release digest")?,
+                },
+            )?,
+            _ => coverage_assertion(&expected, identity, AttemptOutcome::Passed)?,
+        }
     };
     Ok(CoverageFixture {
         expected,
@@ -337,7 +361,13 @@ fn coverage_assertion_with_counts(
         start,
         finish,
     )?;
-    coverage_assertion_with_payload(expected, identity, EvidencePayload::Test(execution))
+    let payload = match expected.structural.kind {
+        EvidenceKind::Test => EvidencePayload::Test(execution),
+        EvidenceKind::Snapshot => EvidencePayload::Snapshot(execution),
+        EvidenceKind::StructuralCheck => EvidencePayload::StructuralCheck(execution),
+        _ => return Err("fixture must use an executable evidence kind".into()),
+    };
+    coverage_assertion_with_payload(expected, identity, payload)
 }
 
 fn reference_inventory_assertion(
@@ -437,22 +467,39 @@ fn checked_count_coverage_fixture_with(
                 "account.create.signup.identifier",
                 "account.create.signup.otp",
             );
-        let binding = if kind != eqm_domain::EvidenceKind::Test {
-            let kind = if kind == eqm_domain::EvidenceKind::StaticInventory {
-                "static_inventory"
-            } else {
-                "runtime_snapshot"
-            };
-            binding
-                .replace("kind = \"test\"\nrequirements", &format!("kind = \"{kind}\"\nrequirements"))
-                .replace("runner = \"runner.android\"\n", "")
-                .replace(
-                    "kind = \"test\"\nframework = \"junit\"\ntest_id = \"signupIdentifierDefaultsToEmail\"",
-                    "kind = \"inventory\"\nrecord_type = \"component\"\nkey = \"login\"",
-                )
+        use eqm_domain::EvidenceKind;
+        let prefix = binding
+            .split_once("[[evidence]]")
+            .ok_or("fixture evidence section")?
+            .0;
+        let runner = if matches!(
+            kind,
+            EvidenceKind::Test | EvidenceKind::Snapshot | EvidenceKind::StructuralCheck
+        ) {
+            "runner = \"runner.android\"\n"
         } else {
-            binding
+            ""
         };
+        let selector = match kind {
+            EvidenceKind::Test => {
+                "[evidence.selector]\nkind = \"test\"\nframework = \"junit\"\ntest_id = \"signupIdentifierDefaultsToEmail\"\n"
+            }
+            EvidenceKind::Snapshot => {
+                "[evidence.selector]\nkind = \"snapshot\"\nsnapshot_id = \"signup.otp\"\n"
+            }
+            EvidenceKind::StructuralCheck
+            | EvidenceKind::StaticInventory
+            | EvidenceKind::RuntimeSnapshot => {
+                "[evidence.selector]\nkind = \"inventory\"\nrecord_type = \"component\"\nkey = \"login\"\n"
+            }
+            EvidenceKind::ManualReview => "",
+            EvidenceKind::ReleaseRecord => {
+                "[evidence.selector]\nkind = \"release\"\nchannel = \"development\"\n"
+            }
+        };
+        let binding = format!(
+            "{prefix}[[evidence]]\nid = \"identifier_behavior\"\nkind = \"{kind}\"\nrequirements = [\"{REQUIREMENT}\"]\nfacets = [\"behavior\"]\n{runner}\n{selector}"
+        );
         fs::write(root.join("eqm/bindings/android.fixture_otp.toml"), binding)?;
         if provider {
             provider_workspace(root, true, false)?;
@@ -473,7 +520,9 @@ fn checked_count_coverage_fixture_with(
     } else {
         bindings(REQUIREMENT, SCENARIO, 1)?
     };
-    let required = universe(&graph, &map, Some("us"))?;
+    let release_context = (kind == eqm_domain::EvidenceKind::ReleaseRecord)
+        .then(|| eqm_domain::Sha256Digest::hash_content(b"fixture release record"));
+    let required = universe_in_context(&graph, &map, Some("us"), 1, release_context)?;
     let key = required
         .coordinates()
         .iter()
@@ -963,6 +1012,7 @@ fn reference_selection_matches_runtime_selector_and_observation_interval()
         let clock = FacetVerification {
             configuration: TrustConfigurationDigest::hash_content(b"runtime configuration"),
             evaluated_at,
+            future_skew: Some(DurationMillis::new(1)?),
             inputs: &inputs,
         };
         let decision = |verification| {
@@ -1670,6 +1720,16 @@ fn universe_at_policy_revision(
     region: Option<&str>,
     policy_revision: u64,
 ) -> Result<RequiredUniverse, Box<dyn Error>> {
+    universe_in_context(graph, map, region, policy_revision, None)
+}
+
+fn universe_in_context(
+    graph: &FinalizedWorkspaceGraph,
+    map: &RequirementScenarioBindings,
+    region: Option<&str>,
+    policy_revision: u64,
+    release_context: Option<eqm_domain::Sha256Digest>,
+) -> Result<RequiredUniverse, Box<dyn Error>> {
     let request = PolicyProfileRequest::new(
         AuthorityOrigin::TrustedInvocation,
         PolicyRef::new(
@@ -1704,7 +1764,11 @@ fn universe_at_policy_revision(
         )]),
     )?;
     Ok(derive_required_universe_with_scope_bindings(
-        graph, &selection, &context, None, map,
+        graph,
+        &selection,
+        &context,
+        release_context,
+        map,
     )?)
 }
 
@@ -1857,6 +1921,7 @@ fn participant_aggregation_preserves_group_denominators_and_complete_blocking_de
             verification: FacetVerification {
                 configuration,
                 evaluated_at,
+                future_skew: Some(eqm_domain::DurationMillis::new(1)?),
                 inputs: &unverified,
             },
         };
@@ -2707,6 +2772,7 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
         input: &input,
     };
     let evaluated_at = "2026-08-15T00:00:00Z".parse()?;
+    let future_skew = Some(DurationMillis::new(1)?);
     let configuration =
         TrustConfigurationDigest::hash_content(b"fixture protected trust configuration");
     let assess = |inputs, evidence, candidates| {
@@ -2718,6 +2784,7 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
             FacetVerification {
                 configuration,
                 evaluated_at,
+                future_skew,
                 inputs,
             },
         )
@@ -2889,6 +2956,7 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
         verification: FacetVerification {
             configuration,
             evaluated_at,
+            future_skew,
             inputs: &independently_assessed,
         },
     };
@@ -2915,6 +2983,68 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
         assert_eq!(assessment.waivers, BTreeSet::from([waiver.id().clone()]));
         assert_eq!(assessment.required, BTreeSet::from([key.clone()]));
         assert!(assessment.missing.is_empty());
+    }
+
+    let unauthorized = eqm_engine::evaluate_precise_participants(
+        &universe,
+        evaluated_at,
+        configuration,
+        BTreeMap::from([(
+            key.clone(),
+            eqm_engine::PreciseParticipantFacet {
+                campaign: None,
+                ..precise
+            },
+        )]),
+    )?;
+    let unauthorized = &unauthorized.resolution().decisions()[key];
+    assert_eq!(unauthorized.status(), FacetStatus::Unknown);
+    assert!(
+        unauthorized
+            .waiver()
+            .is_none_or(|report| report.contributing.is_none())
+    );
+
+    let empty_campaign =
+        eqm_engine::assess_authorized_campaign(&universe, expected, Some(&policy), &[])?;
+    let empty_selection = assess_executable_selections(&universe, expected, &[])?;
+    let prior_fresh = FacetEvaluationInput {
+        freshness: FreshnessStatus::Fresh,
+        ..input.clone()
+    };
+    for (at, golden) in [
+        (evaluated_at, FacetStatus::Waived),
+        ("2026-08-15T23:59:60Z".parse()?, FacetStatus::Unknown),
+    ] {
+        let empty = eqm_engine::PreciseParticipantFacet {
+            campaign: Some(&empty_campaign),
+            evidence: Some(FacetEvidence::Executable(&empty_selection)),
+            facts: WaiverFacetFacts {
+                context: &context,
+                input: &prior_fresh,
+            },
+            verification: FacetVerification {
+                evaluated_at: at,
+                inputs: &missing_facts,
+                ..precise.verification
+            },
+            ..precise
+        };
+        let result = eqm_engine::evaluate_precise_participants(
+            &universe,
+            at,
+            configuration,
+            BTreeMap::from([(key.clone(), empty)]),
+        )?;
+        let decision = &result.resolution().decisions()[key];
+        assert_eq!(decision.status(), golden);
+        let contributing = decision
+            .waiver()
+            .and_then(|report| report.contributing.as_ref());
+        assert_eq!(
+            contributing,
+            (golden == FacetStatus::Waived).then_some(waiver.id())
+        );
     }
 
     let mut expected_runtime = fixture.expected.clone();
@@ -2960,6 +3090,7 @@ fn precise_facet_decision_retains_conflicts_check_gaps_and_a_contributing_waiver
         FacetVerification {
             configuration,
             evaluated_at,
+            future_skew,
             inputs: &missing_facts,
         },
     );

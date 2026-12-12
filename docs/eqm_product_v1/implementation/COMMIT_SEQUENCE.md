@@ -784,6 +784,19 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S076 gate repair:** The independent review of `3335918` holds
+S077. Admit exact provider-only scenario evidence through an assigned,
+participating execution target without adding a target occurrence to the
+authored scenario. Require the exact independently selected campaign before
+calculating complete conformance or applying waivers. Derive evidence age
+from the captured clock, composed age ceiling and explicit skew, so an
+earlier freshness result cannot authorize expired evidence. Bind the
+compared scenario to the complete checked subject manifest identity.
+Extend reference parity to StructuralCheck, Snapshot, ManualReview and
+ReleaseRecord. Requalify the affected owning packages and standard gate,
+then obtain a new independent complete-universe/reference-evaluator
+disposition before S077. The allocated S076 tests remain accepted.
+
 **DEV-035 S076 allocation:** Exercise the test-only reference and production
 path together against literal adversarial fixture outcomes. Include frozen
 AND selections, duplicate transport, rejected foreign grouped evidence,

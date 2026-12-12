@@ -260,6 +260,7 @@ pub fn evaluate_admitted_participant_conformance<'a>(
                     verification: FacetVerification {
                         configuration: trust_configuration,
                         evaluated_at,
+                        future_skew: None,
                         inputs: &prepared.required_verification,
                     },
                 },

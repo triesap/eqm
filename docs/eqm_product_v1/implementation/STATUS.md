@@ -154,7 +154,8 @@ source and local evidence review passed. See the
 
 There are 76 numbered local acceptances. S077–S211 remain (135 unaccepted steps).
 S077 is held pending independent complete-universe/reference-evaluator
-acceptance against the committed S076 checkpoint.
+acceptance. The [S076 gate repair](reports/S076-GATE-REPAIR.md) passed 336
+owning and 993 standard test executions and independent local review.
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

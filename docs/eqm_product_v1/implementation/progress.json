@@ -4,12 +4,14 @@
  "preflight": "baseline_review_recorded_revalidate_before_S001",
  "next_step": "S077",
  "implementation": "in_progress",
- "local_verification": "S076_allocated_accepted_Rust1.99_owning332_standard982workspace_plus7endtoend;76_numbered_accepted;complete_evaluator_gate_pending_before_S077;whole_MVP_incomplete",
+ "local_verification": "S076_gate_repair_allocated_accepted_Rust1.99_owning336_standard986workspace_plus7endtoend;76_numbered_accepted;complete_evaluator_gate_pending_before_S077;whole_MVP_incomplete",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
  "complete_universe_reference_gate": {
-  "status": "pending_independent_acceptance",
+  "status": "pending_independent_reacceptance",
+  "reviewed_commit": "333591897eb76e6358e759e288020a1018494258",
+  "repair_report": "implementation/reports/S076-GATE-REPAIR.md",
   "required_after": "S076",
   "blocks": "S077"
  },
@@ -2064,7 +2066,7 @@
   {
    "id": "S076",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "333591897eb76e6358e759e288020a1018494258",
    "report": "implementation/reports/S076.md",
    "verification": [
     "Rust 1.99.0 formatting, locked workspace all-targets check and strict Clippy exited zero",

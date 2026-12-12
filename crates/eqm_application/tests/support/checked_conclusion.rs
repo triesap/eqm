@@ -468,6 +468,7 @@ fn comparison_requires_the_same_cohort_and_observed_relational_rule() -> Result<
     let verification = FacetVerification {
         configuration: trust_configuration,
         evaluated_at,
+        future_skew: Some(eqm_domain::DurationMillis::new(1)?),
         inputs: &checks,
     };
     let input = FacetEvaluationInput {
@@ -763,8 +764,34 @@ fn comparison_requires_the_same_cohort_and_observed_relational_rule() -> Result<
         assert_eq!(conflicting.unestablished(), &BTreeSet::from([key.clone()]));
         assert_eq!(
             conflicting.relations().get(&key),
-            Some(&Some(FacetStatus::Unknown))
+            if aliased {
+                Some(&None)
+            } else {
+                Some(&Some(FacetStatus::Unknown))
+            }
         );
+        if aliased {
+            let uniform_alias = conclude_checked_comparison(
+                &cohort,
+                &prepared,
+                BTreeMap::from([
+                    (handset.occurrence().clone(), &split),
+                    (workstation.occurrence().clone(), &split),
+                ]),
+                &FixtureRule {
+                    context: cohort.context_digest(),
+                    digest: setup.rule,
+                    relations: &declarations,
+                },
+                &extras,
+            )?;
+            assert_eq!(uniform_alias.result().status, EquivalenceStatus::Unknown);
+            assert_eq!(uniform_alias.relations().get(&key), Some(&None));
+            assert_eq!(
+                uniform_alias.unestablished(),
+                &BTreeSet::from([key.clone()])
+            );
+        }
     }
 
     let raw = aggregate_participant_conformance(CompletePolicyResolution::new(
@@ -772,10 +799,29 @@ fn comparison_requires_the_same_cohort_and_observed_relational_rule() -> Result<
         evaluate_required_facets(universe, BTreeMap::from([(key.clone(), input.clone())]))?,
     )?);
     let unselected = assess_relation(universe, &scope, &input, &executable, None, verification)?;
+    let authority_missing = assess_authorized_campaign(universe, expected, None, &candidates)?;
+    let unauthorized = assess_relation(
+        universe,
+        &scope,
+        &input,
+        &executable,
+        Some(&authority_missing),
+        verification,
+    )?;
+    for report in [&unselected, &unauthorized] {
+        assert_eq!(report.resolution().facets()[&key], FacetStatus::Unknown);
+        assert!(
+            report
+                .targets()
+                .values()
+                .all(|target| target.status() == eqm_engine::TargetConformance::Nonconformant)
+        );
+    }
     for (checked, assessment) in [
         (&other_cohort, &accepted),
         (&cohort, &raw),
         (&cohort, &unselected),
+        (&cohort, &unauthorized),
     ] {
         let result = conclude(checked, assessment, &declarations)?;
         assert_eq!(result.result().status, EquivalenceStatus::Unknown);

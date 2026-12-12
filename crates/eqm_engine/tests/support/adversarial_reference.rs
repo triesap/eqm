@@ -42,6 +42,26 @@ fn assess<'input>(
     evaluated_at: UtcInstant,
     independent: impl Fn(&VerificationBinding) -> Option<VerificationBinding>,
 ) -> Result<ReferenceEvaluation, Box<dyn Error>> {
+    assess_with_facts(
+        universe,
+        expected,
+        campaign,
+        evidence,
+        evaluated_at,
+        independent,
+        passing_facet_input(),
+    )
+}
+
+fn assess_with_facts<'input>(
+    universe: &RequiredUniverse,
+    expected: &CompleteCoverageExpectation,
+    campaign: &CampaignSelectionReport<'input>,
+    evidence: Option<FacetEvidence<'_, 'input>>,
+    evaluated_at: UtcInstant,
+    independent: impl Fn(&VerificationBinding) -> Option<VerificationBinding>,
+    facts: FacetEvaluationInput,
+) -> Result<ReferenceEvaluation, Box<dyn Error>> {
     let configuration = TrustConfigurationDigest::hash_content(b"adversarial trust configuration");
     let checks = campaign
         .history()
@@ -77,7 +97,7 @@ fn assess<'input>(
             .map_or(CoverageStatus::Unknown, |history| {
                 history.constraints().observations().status()
             }),
-        ..passing_facet_input()
+        ..facts
     };
     let request = PreciseParticipantFacet {
         facts: WaiverFacetFacts {
@@ -92,6 +112,7 @@ fn assess<'input>(
         verification: FacetVerification {
             configuration,
             evaluated_at,
+            future_skew: Some(eqm_domain::DurationMillis::new(1)?),
             inputs: &inputs,
         },
     };
@@ -695,6 +716,75 @@ fn reference_retains_unknown_scope_for_every_dependent_target() -> Result<(), Bo
 }
 
 #[test]
+fn provider_only_scenario_admits_its_exact_authored_occurrence() -> Result<(), Box<dyn Error>> {
+    use eqm_domain::ScenarioSubject;
+    use eqm_engine::evaluate_complete_evidence_coverage;
+    let (_root, fixture, universe) = super::complete_reference_fixture_with(
+        EvidenceKind::Test,
+        |root| {
+            super::provider_workspace(root, true, false)?;
+            std::fs::write(
+                root.join("eqm/contracts/scenario.fixture_signup.toml"),
+                format!(
+                    "schema = \"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/manifest/scenario.schema.json\"\nid = \"{}\"\nrevision = 1\n[[participants]]\nid = \"mailer\"\nrole = \"provider\"\n[participants.subject]\nprovider = \"provider.required\"\n",
+                    super::SCENARIO,
+                ),
+            )?;
+            Ok(())
+        },
+    )?;
+    let key = &fixture.expected.coordinate;
+    assert_eq!(universe.coordinates(), &BTreeSet::from([key.clone()]));
+    let subjects = fixture
+        .expected
+        .subjects
+        .as_ref()
+        .ok_or("provider manifest")?;
+    assert_eq!(subjects.participants.len(), 1);
+    assert!(matches!(
+        subjects
+            .participants
+            .first()
+            .map(|participant| participant.subject()),
+        Some(ScenarioSubject::Provider(_))
+    ));
+    let expected = std::slice::from_ref(&fixture.expected);
+    let deliveries = [fixture.candidate()];
+    let universe = bind_expected_selections(
+        universe,
+        BTreeMap::from([(key.clone(), vec![fixture.expected.selection.clone()])]),
+    )?;
+    let policy = campaign_policy(&universe, &fixture);
+    let campaign = assess_authorized_campaign(&universe, expected, Some(&policy), &deliveries)?;
+    let executable = assess_executable_selections(&universe, expected, &deliveries)?;
+    let reference = assess(
+        &universe,
+        &fixture.expected,
+        &campaign,
+        Some(FacetEvidence::Executable(&executable)),
+        fixture.result.observed_at(),
+        |binding| Some(binding.clone()),
+    )?;
+    assert_eq!(reference.decisions[key].status(), FacetStatus::Satisfied);
+    assert_eq!(reference.targets.len(), 2);
+    for participant in reference.targets.values() {
+        assert_eq!(participant.required, BTreeSet::from([key.clone()]));
+        assert_eq!(participant.status, TargetConformance::Conformant);
+    }
+    let without_provider = CompleteEvidenceCandidate {
+        subjects: None,
+        ..deliveries[0]
+    };
+    let incomplete = evaluate_complete_evidence_coverage(&fixture.expected, &[without_provider])?;
+    assert_eq!(incomplete.status(), CoverageStatus::Missing);
+    assert!(
+        incomplete.rejected()[&fixture.identity.as_digest()]
+            .contains(&CompleteCoverageMismatch::SubjectManifest)
+    );
+    Ok(())
+}
+
+#[test]
 fn protected_policy_strengthening_cannot_promote_the_same_logical_coverage()
 -> Result<(), Box<dyn Error>> {
     use eqm_domain::{
@@ -916,4 +1006,238 @@ fn reference_keeps_pinned_fragment_obligations_under_inherited_critical_risk()
         }
     }
     Ok(())
+}
+
+#[test]
+fn snapshot_and_structure_decisions_match_the_complete_reference() -> Result<(), Box<dyn Error>> {
+    use eqm_domain::{ArtifactRole, RepoPath};
+    use eqm_engine::{
+        RepositoryEntry, RepositoryEntryKind, RepositoryView, SupportingCheck, evaluate_structure,
+    };
+    for kind in [EvidenceKind::Snapshot, EvidenceKind::StructuralCheck] {
+        let (root, fixture, universe) = complete_reference_fixture(kind)?;
+        let key = &fixture.expected.coordinate;
+        let loaded = eqm_manifest::load_workspace(root.path(), None)?;
+        let graph = super::finalize(&loaded)?;
+        let binding = graph
+            .graph()
+            .bindings()
+            .get(&fixture.expected.selection.source().binding)
+            .ok_or("fixture binding")?;
+        let target = graph
+            .graph()
+            .targets()
+            .get(binding.target())
+            .ok_or("fixture target")?;
+        let fixture_path =
+            RepoPath::new("apps/android/app/src/main/java/com/example/signup/SignupScreen.kt")?;
+        let mut view = RepositoryView::from([(
+            fixture_path.clone(),
+            RepositoryEntry {
+                kind: RepositoryEntryKind::File,
+                resolved: None,
+                roles: Some(BTreeSet::from([ArtifactRole::View])),
+            },
+        )]);
+        assert!(evaluate_structure(binding, target, &view, false).satisfied());
+        let policy = campaign_policy(&universe, &fixture);
+        let universe = bind_expected_selections(
+            universe,
+            BTreeMap::from([(key.clone(), vec![fixture.expected.selection.clone()])]),
+        )?;
+        let expected = std::slice::from_ref(&fixture.expected);
+        let failed_id = SemanticEvidenceDigest::hash_content(b"failed executable fixture");
+        let failed = coverage_assertion(&fixture.expected, failed_id, AttemptOutcome::Failed)?;
+        let valid_delivery = fixture.candidate();
+        let failed_delivery = deliver(
+            valid_delivery,
+            &failed,
+            &fixture.lineage,
+            failed_id,
+            b"failing executable transport",
+        );
+        for (delivery, golden) in [
+            (valid_delivery, FacetStatus::Satisfied),
+            (failed_delivery, FacetStatus::Failed),
+        ] {
+            let campaign =
+                assess_authorized_campaign(&universe, expected, Some(&policy), &[delivery])?;
+            let executable = assess_executable_selections(&universe, expected, &[delivery])?;
+            let mut input = passing_facet_input();
+            if kind == EvidenceKind::StructuralCheck {
+                input.structure = SupportingCheck::Passed;
+            }
+            let reference = assess_with_facts(
+                &universe,
+                &fixture.expected,
+                &campaign,
+                Some(FacetEvidence::Executable(&executable)),
+                fixture.result.observed_at(),
+                |binding| Some(binding.clone()),
+                input,
+            )?;
+            assert_eq!(reference.decisions[key].status(), golden, "{kind:?}");
+            assert_target_outcomes(&reference, golden);
+        }
+        if kind == EvidenceKind::StructuralCheck {
+            view.get_mut(&fixture_path)
+                .ok_or("structural observation")?
+                .roles = Some(BTreeSet::new());
+            let checked = evaluate_structure(binding, target, &view, false);
+            assert!(
+                checked
+                    .findings
+                    .iter()
+                    .any(|finding| finding.kind == eqm_engine::StructureFindingKind::RoleMismatch)
+            );
+            let campaign =
+                assess_authorized_campaign(&universe, expected, Some(&policy), &[valid_delivery])?;
+            let executable = assess_executable_selections(&universe, expected, &[valid_delivery])?;
+            let reference = assess_with_facts(
+                &universe,
+                &fixture.expected,
+                &campaign,
+                Some(FacetEvidence::Executable(&executable)),
+                fixture.result.observed_at(),
+                |binding| Some(binding.clone()),
+                FacetEvaluationInput {
+                    structure: SupportingCheck::Failed,
+                    ..passing_facet_input()
+                },
+            )?;
+            assert_eq!(reference.decisions[key].status(), FacetStatus::Failed);
+            assert_target_outcomes(&reference, FacetStatus::Failed);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn manual_review_decisions_match_the_complete_reference() -> Result<(), Box<dyn Error>> {
+    let (_root, fixture, universe) = complete_reference_fixture(EvidenceKind::ManualReview)?;
+    let key = &fixture.expected.coordinate;
+    let policy = campaign_policy(&universe, &fixture);
+    let universe = bind_expected_selections(
+        universe,
+        BTreeMap::from([(key.clone(), vec![fixture.expected.selection.clone()])]),
+    )?;
+    let expected = std::slice::from_ref(&fixture.expected);
+    let failed_id = SemanticEvidenceDigest::hash_content(b"failed manual fixture");
+    let failed = super::coverage_assertion_with_payload(
+        &fixture.expected,
+        failed_id,
+        eqm_domain::EvidencePayload::manual_review(
+            AttemptOutcome::Failed,
+            "owner://team/fixture".parse()?,
+            None,
+        )?,
+    )?;
+    let ready = fixture.candidate();
+    let failed = deliver(
+        ready,
+        &failed,
+        &fixture.lineage,
+        failed_id,
+        b"manual failure transport",
+    );
+    for (candidate, status) in [
+        (ready, FacetStatus::Satisfied),
+        (failed, FacetStatus::Failed),
+    ] {
+        let campaign =
+            assess_authorized_campaign(&universe, expected, Some(&policy), &[candidate])?;
+        let review = eqm_engine::assess_manual_reviews(&universe, expected, &[candidate])?;
+        let result = assess(
+            &universe,
+            &fixture.expected,
+            &campaign,
+            Some(FacetEvidence::ManualReview(&review)),
+            fixture.result.observed_at(),
+            |binding| Some(binding.clone()),
+        )?;
+        assert_eq!(result.decisions[key].status(), status);
+        assert_target_outcomes(&result, status);
+    }
+    Ok(())
+}
+
+#[test]
+fn release_record_decisions_match_the_complete_reference() -> Result<(), Box<dyn Error>> {
+    use eqm_domain::{AppVersion, BuildNumber, ReleaseChannel, ReleaseRecord};
+    use eqm_engine::{
+        ReferenceExpectation, ReferenceObjects, ReleaseSubject, VerificationObject,
+        assess_reference_selections,
+    };
+    let (_root, fixture, universe) = complete_reference_fixture(EvidenceKind::ReleaseRecord)?;
+    let key = &fixture.expected.coordinate;
+    let policy = campaign_policy(&universe, &fixture);
+    let universe = bind_expected_selections(
+        universe,
+        BTreeMap::from([(key.clone(), vec![fixture.expected.selection.clone()])]),
+    )?;
+    let expected = std::slice::from_ref(&fixture.expected);
+    let deliveries = [fixture.candidate()];
+    let campaign = assess_authorized_campaign(&universe, expected, Some(&policy), &deliveries)?;
+    let at = fixture.result.observed_at();
+    let digest = key.release_context.ok_or("fixture release digest")?;
+    let record = ReleaseRecord::new(
+        fixture.result.target().clone(),
+        AppVersion::new("1.0.0")?,
+        BuildNumber::new("42")?,
+        fixture.result.subject().source_commit().clone(),
+        fixture
+            .result
+            .subject()
+            .artifact_digest()
+            .ok_or("fixture artifact")?,
+        ReleaseChannel::Development,
+        at,
+        "producer://release/fixture/build-42".parse()?,
+        TrustLevel::SignedCi,
+        digest,
+    );
+    let comparison = BTreeMap::from([(
+        fixture.lineage.logical_case().clone(),
+        ReferenceExpectation::Release(ReleaseSubject::from(&record)),
+    )]);
+    let objects = ReferenceObjects {
+        releases: BTreeMap::from([(digest, &record)]),
+        ..ReferenceObjects::default()
+    };
+    let release =
+        assess_reference_selections(&universe, expected, &deliveries, &comparison, &objects, at)?;
+    for (verified, golden) in [
+        (true, FacetStatus::Satisfied),
+        (false, FacetStatus::Unknown),
+    ] {
+        let result = assess(
+            &universe,
+            &fixture.expected,
+            &campaign,
+            Some(FacetEvidence::Reference(&release)),
+            at,
+            |binding| {
+                (verified || binding.object != VerificationObject::Release(digest))
+                    .then(|| binding.clone())
+            },
+        )?;
+        assert_eq!(result.decisions[key].status(), golden);
+        assert_target_outcomes(&result, golden);
+    }
+    Ok(())
+}
+
+fn assert_target_outcomes(result: &ReferenceEvaluation, status: FacetStatus) {
+    assert_eq!(result.targets.len(), 2);
+    for target in result.targets.values() {
+        assert!(target.missing.is_empty());
+        assert_eq!(
+            target.status,
+            if status == FacetStatus::Satisfied {
+                TargetConformance::Conformant
+            } else {
+                TargetConformance::Nonconformant
+            }
+        );
+    }
 }
