@@ -167,7 +167,13 @@ S078 added bounded object and index reads and explicit storage failures.
 Owning and standard checks passed 168 and 995 executions, respectively.
 See the [S078 store boundaries report](reports/S078.md).
 
-There are 78 numbered local acceptances. S079–S211 remain (133 unaccepted steps).
+S079 initialized confined development and protected store directories and
+qualified its local macOS arm64 controls. Owning and standard checks passed 222
+and 1000 executions, respectively. Patched rustix clears its audit finding.
+The remaining workspace findings and actual Linux, worker and host
+qualification gates stay open. See the [S079 initialization report](reports/S079.md).
+
+There are 79 numbered local acceptances. S080–S211 remain (132 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

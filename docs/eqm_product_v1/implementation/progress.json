@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S079",
+ "next_step": "S080",
  "implementation": "in_progress",
- "local_verification": "S078_allocated_accepted_Rust1.99_owning168_standard988workspace_plus7endtoend;78_numbered_accepted;whole_MVP_incomplete",
+ "local_verification": "S079_allocated_accepted_Rust1.99_owning222_standard993workspace_plus7endtoend;79_numbered_accepted;whole_MVP_incomplete",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2103,7 +2103,7 @@
   {
    "id": "S078",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "e1dd4b6bffefa963d904d5e975446e13e4cad290",
    "report": "implementation/reports/S078.md",
    "verification": [
     "cargo fmt --all --check",
@@ -2121,11 +2121,26 @@
   },
   {
    "id": "S079",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S079.md",
+   "verification": [
+    "cargo fmt --all --check",
+    "cargo check --workspace --all-targets --locked",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo test --locked -p eqm_application --test storage_roots",
+    "focused moved-root regression on macOS arm64",
+    "cargo test --all-targets --locked -p eqm_application -p eqm_runner",
+    "cargo xtask check",
+    "exact Rustix lock, feature and advisory checks",
+    "independent local source/evidence review",
+    "package structure and git diff --check"
+   ],
+   "baseline_exceptions": [
+    "Workspace RustSec 2026-0649, 2026-0650, 2026-0659 and 2026-0543 remain from the S077 baseline audit. Rustix 1.1.6 clears 2026-0486."
+   ],
+   "implementation_status": "implemented",
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S080",
@@ -3516,7 +3531,7 @@
   "limits": "Approval settles recommended direction; it does not supply undisclosed product repositories, business policies, operational identities or access. Optional embedding remains inactive; publication/deployment and live enforcement remain separately authorized."
  },
  "next_cycle": "EQM-P06",
- "active_step": "S079",
+ "active_step": "S080",
  "cycles": [
   {
    "id": "EQM-P01",
@@ -3578,10 +3593,10 @@
    "first_step": "S077",
    "last_step": "S096",
    "status": "in_progress",
-   "completed_steps": 2,
+   "completed_steps": 3,
    "total_steps": 20,
-   "accepted_steps": 2,
-   "next_step": "S079"
+   "accepted_steps": 3,
+   "next_step": "S080"
   },
   {
    "id": "EQM-P07",
@@ -3870,7 +3885,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S079",
+ "next_checkpoint": "S080",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",

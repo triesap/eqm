@@ -784,6 +784,27 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S079 allocation:** Select development storage at the explicit
+repository's `.eqm/store` and protected storage at a separately configured
+absolute root. Protected initialization checks the candidate repository and
+the configured worker-writable roots before creating anything. The current
+Unix protection profile requires the host-configured worker UID to be
+non-root and distinct from the evaluator. Validate owner and write permissions
+through the protected directory chain and recheck the retained directory
+against the selected path before creating children. Reuse directory
+handles for all descendant opens and creation, validate every path component
+without following symlinks, and re-open after a concurrent create. The store
+root and staging, object and index children are owner-private. Keep the handles
+for subsequent store operations. Actual worker isolation and host durability
+retain their separate gates.
+
+On the supported Unix host targets, use safe handle-relative filesystem
+operations from exact rustix 1.1.6 with its filesystem and process features.
+This upgrades the existing transitive version past RUSTSEC-2026-0486 when
+adding the direct application edge. Preserve the runner's current result
+location. Exercise concurrent initialization, path and directory failures and
+candidate overlap using disposable fixtures of the local filesystem.
+
 **DEV-035 S078 allocation:** Define separate digest-addressed object and
 read-index capabilities in the application. A snapshot supplies one fixed index
 generation and bounded references for a complete evidence subject and execution

@@ -14,6 +14,9 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroUsize;
 
+mod roots;
+pub use roots::{StoreLocation, StoreRootError, StoreRoots, initialize_store_roots};
+
 /// A store lookup could not return complete available material.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageError {
