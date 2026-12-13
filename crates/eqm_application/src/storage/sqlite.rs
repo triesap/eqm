@@ -8,6 +8,20 @@ use std::fmt::{self, Display, Formatter};
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
+mod contention;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use contention::{
+    BUSY_CEILING, BusyBudget, BusyBudgetError, CheckpointMode, CheckpointOutcome,
+    LINKED_SQLITE_SOURCE_ID, LINKED_SQLITE_VERSION, RuntimeAdmissionError, RuntimeFacts,
+    admit_runtime, admit_runtime_identity,
+};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 mod publication;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
@@ -46,7 +60,8 @@ mod receipts;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use receipts::{
-    VerificationReceiptError, VerificationReceiptExpectation, VerificationReceiptOriginal,
+    MAX_MATERIAL_REFERENCES, VerificationReceiptError, VerificationReceiptExpectation,
+    VerificationReceiptOriginal,
 };
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),

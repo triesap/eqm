@@ -96,6 +96,17 @@ impl Error for QueryError {
     }
 }
 
+impl From<super::IndexSchemaError> for QueryError {
+    fn from(error: super::IndexSchemaError) -> Self {
+        match &error {
+            super::IndexSchemaError::Sqlite(sqlite) if super::contention::is_busy(sqlite) => {
+                Self::Index(IndexPublicationError::Busy)
+            }
+            _ => Self::Index(IndexPublicationError::Schema(error)),
+        }
+    }
+}
+
 impl From<IndexPublicationError> for QueryError {
     fn from(error: IndexPublicationError) -> Self {
         Self::Index(error)
@@ -312,12 +323,13 @@ pub fn query_evidence(
     index: &mut StoreEvidenceIndex<'_>,
     query: &CoordinateQuery<'_>,
 ) -> Result<Vec<LocatedReference>, QueryError> {
+    let _deadline = index.deadline.start(index.busy_budget().duration());
     check_current_database(index.store, &index.database, &index.index.connection)?;
     let transaction = index
         .index
         .connection
         .transaction_with_behavior(TransactionBehavior::Deferred)?;
-    verify_schema(&transaction).map_err(IndexPublicationError::Schema)?;
+    verify_schema(&transaction).map_err(QueryError::from)?;
     let located = query_with_connection(&transaction, query)?;
     transaction.commit()?;
     Ok(located)

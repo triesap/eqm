@@ -13,6 +13,7 @@ use super::publication::{check_current_database, record_raw_object, same_store};
 use super::{IndexPublicationError, StoreEvidenceIndex, verify_schema};
 use crate::storage::{
     InstallError, InstalledEvidenceObject,
+    objects::OriginalFingerprint,
     objects::{read_installed_original, read_installed_original_named},
 };
 use crate::trust::verification_binding_digest;
@@ -22,6 +23,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroUsize;
+
+/// One receipt may record at most this many supporting material references
+/// in one delivery, which bounds the writer transaction that revalidates them.
+pub const MAX_MATERIAL_REFERENCES: usize = 64;
 
 /// Independently supplied identity of one verification receipt.
 #[derive(Clone, Copy)]
@@ -66,6 +71,8 @@ pub enum VerificationReceiptError {
     InvalidBinding,
     /// The receipt belongs to a different recorded context.
     WrongContext,
+    /// More supporting material was supplied than one receipt may record.
+    TooMuchMaterial,
     /// The exact receipt or material reference was not committed.
     MissingReference,
     /// The original exceeds the requested read budget.
@@ -81,6 +88,9 @@ impl Display for VerificationReceiptError {
             Self::WrongContext => {
                 f.write_str("receipt differs from the expected verification context")
             }
+            Self::TooMuchMaterial => {
+                f.write_str("receipt delivery exceeds the material reference bound")
+            }
             Self::MissingReference => f.write_str("receipt reference is missing"),
             Self::LimitExceeded => f.write_str("receipt original exceeds the read budget"),
         }
@@ -93,6 +103,17 @@ impl Error for VerificationReceiptError {
             Self::Object(error) => Some(error),
             Self::Index(error) => Some(error),
             _ => None,
+        }
+    }
+}
+
+impl From<super::IndexSchemaError> for VerificationReceiptError {
+    fn from(error: super::IndexSchemaError) -> Self {
+        match &error {
+            super::IndexSchemaError::Sqlite(sqlite) if super::contention::is_busy(sqlite) => {
+                Self::Index(IndexPublicationError::Busy)
+            }
+            _ => Self::Index(IndexPublicationError::Schema(error)),
         }
     }
 }
@@ -181,16 +202,31 @@ fn bounded_length(length: i64, limit: NonZeroUsize) -> Result<usize, Verificatio
     Ok(length.get())
 }
 
-/// Revalidates one retained original: its installed bytes still hash to its
-/// recorded identity, and the entry still has its published name.
-fn check_original(object: &InstalledEvidenceObject<'_>) -> Result<(), VerificationReceiptError> {
+/// Binds the validated bytes to a fingerprint sampled before the read.
+fn check_original(
+    object: &InstalledEvidenceObject<'_>,
+) -> Result<OriginalFingerprint, VerificationReceiptError> {
+    let fingerprint = object
+        .fingerprint()
+        .map_err(VerificationReceiptError::Object)?;
     object
         .read_original()
         .map_err(VerificationReceiptError::Object)?;
-    object
-        .check_published_name()
-        .map_err(IndexPublicationError::Object)
-        .map_err(VerificationReceiptError::Index)
+    check_unchanged(object, fingerprint)?;
+    Ok(fingerprint)
+}
+
+/// Checks under the writer lock that an original is still the entry that was
+/// validated, without reading its bytes again.
+fn check_unchanged(
+    object: &InstalledEvidenceObject<'_>,
+    earlier: OriginalFingerprint,
+) -> Result<(), VerificationReceiptError> {
+    match object.is_unchanged(earlier) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(VerificationReceiptError::Object(InstallError::Collision)),
+        Err(error) => Err(VerificationReceiptError::Object(error)),
+    }
 }
 
 impl StoreEvidenceIndex<'_> {
@@ -207,6 +243,21 @@ impl StoreEvidenceIndex<'_> {
         expected: &VerificationReceiptExpectation<'_>,
         material: &[&InstalledEvidenceObject<'_>],
     ) -> Result<bool, VerificationReceiptError> {
+        self.commit_receipt_with(installed, expected, material, || Ok(()))
+    }
+
+    fn commit_receipt_with(
+        &mut self,
+        installed: &InstalledEvidenceObject<'_>,
+        expected: &VerificationReceiptExpectation<'_>,
+        material: &[&InstalledEvidenceObject<'_>],
+        before_final_check: impl FnOnce() -> Result<(), InstallError>,
+    ) -> Result<bool, VerificationReceiptError> {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        // Bound the number of reference writes and metadata checks per transaction.
+        if material.len() > MAX_MATERIAL_REFERENCES {
+            return Err(VerificationReceiptError::TooMuchMaterial);
+        }
         let store = self.store;
         if !same_store(store, installed.store())? {
             return Err(IndexPublicationError::ForeignStore.into());
@@ -219,9 +270,10 @@ impl StoreEvidenceIndex<'_> {
                 return Err(IndexPublicationError::ForeignOriginal.into());
             }
         }
-        check_original(installed)?;
+        let receipt_entry = check_original(installed)?;
+        let mut material_entries = Vec::with_capacity(material.len());
         for item in material {
-            check_original(item)?;
+            material_entries.push(check_original(item)?);
         }
         let key = ReceiptKey::new(expected, installed.digest())?;
         let length = installed.byte_len().get() as i64;
@@ -230,7 +282,7 @@ impl StoreEvidenceIndex<'_> {
             .index
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_schema(&transaction).map_err(IndexPublicationError::Schema)?;
+        verify_schema(&transaction).map_err(VerificationReceiptError::from)?;
         let mut created = false;
         match receipt_length(&transaction, &key)? {
             Some(existing) if existing == length => {}
@@ -273,12 +325,14 @@ impl StoreEvidenceIndex<'_> {
             )? > 0;
             recorded.push(material_digest);
         }
+        before_final_check().map_err(VerificationReceiptError::Object)?;
         check_current_database(store, &self.database, &transaction)?;
-        // The originals are read again after the mutation, so a reference is
-        // committed only while its exact bytes are still installed.
-        check_original(installed)?;
-        for item in material {
-            check_original(item)?;
+        // Under the writer lock the validated originals are only compared
+        // with their earlier observation, so the lock is held for constant
+        // work per original. A changed entry commits nothing.
+        check_unchanged(installed, receipt_entry)?;
+        for (item, earlier) in material.iter().zip(material_entries) {
+            check_unchanged(item, earlier)?;
         }
         transaction.commit()?;
         Ok(created)
@@ -292,6 +346,7 @@ impl StoreEvidenceIndex<'_> {
         expected: &VerificationReceiptExpectation<'_>,
         limit: NonZeroUsize,
     ) -> Result<VerificationReceiptOriginal, VerificationReceiptError> {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
         let key = ReceiptKey::new(expected, raw)?;
         let store = self.store;
         check_current_database(store, &self.database, &self.index.connection)?;
@@ -299,7 +354,7 @@ impl StoreEvidenceIndex<'_> {
             .index
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        verify_schema(&transaction).map_err(IndexPublicationError::Schema)?;
+        verify_schema(&transaction).map_err(VerificationReceiptError::from)?;
         let Some(length) = receipt_length(&transaction, &key)? else {
             return Err(match recorded_elsewhere(&transaction, &key)? {
                 true => VerificationReceiptError::WrongContext,
@@ -354,6 +409,7 @@ impl StoreEvidenceIndex<'_> {
         expected: &VerificationReceiptExpectation<'_>,
         limit: NonZeroUsize,
     ) -> Result<RawEvidenceObject, VerificationReceiptError> {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
         let key = ReceiptKey::new(expected, receipt)?;
         let store = self.store;
         check_current_database(store, &self.database, &self.index.connection)?;
@@ -361,7 +417,7 @@ impl StoreEvidenceIndex<'_> {
             .index
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        verify_schema(&transaction).map_err(IndexPublicationError::Schema)?;
+        verify_schema(&transaction).map_err(VerificationReceiptError::from)?;
         let length: Option<Option<i64>> = transaction
             .query_row(
                 "SELECT object.byte_length FROM main.verification_material AS reference
@@ -600,6 +656,48 @@ mod tests {
     }
 
     #[test]
+    fn receipt_and_material_changes_after_validation_roll_back() -> Result<(), Box<dyn Error>> {
+        for replace_material in [false, true] {
+            let fixture = tempfile::tempdir()?;
+            let directory = fixture.path().canonicalize()?;
+            let store = initialize_store_roots(StoreLocation::Development {
+                repository: &directory,
+            })?;
+            let mut writer = StoreEvidenceIndex::open(&store)?;
+            let expected = VerificationReceiptExpectation {
+                binding: &binding('a', b"trust")?,
+                verifier: Sha256Digest::hash_content(b"verifier one"),
+            };
+            let receipt = install(&store, FORGED)?;
+            let material = install(&store, b"certificate chain")?;
+            let changed = if replace_material {
+                &material
+            } else {
+                &receipt
+            };
+            let path = directory
+                .join(".eqm/store/objects")
+                .join(changed.digest().to_string());
+            let result = writer.commit_receipt_with(&receipt, &expected, &[&material], || {
+                fs::rename(&path, path.with_extension("displaced")).map_err(InstallError::Io)
+            });
+            assert!(matches!(
+                result,
+                Err(VerificationReceiptError::Object(InstallError::UnsafeEntry))
+            ));
+            let counts: (i64, i64, i64) = writer.index.connection.query_row(
+                "SELECT (SELECT count(*) FROM main.raw_objects),
+                        (SELECT count(*) FROM main.verification_receipts),
+                        (SELECT count(*) FROM main.verification_material)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(counts, (0, 0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn supporting_material_is_referenced_read_and_unavailable_when_missing()
     -> Result<(), Box<dyn Error>> {
         let fixture = tempfile::tempdir()?;
@@ -710,6 +808,30 @@ mod tests {
         let retained = writer.read_verification_receipt(receipt.digest(), &expected, LIMIT)?;
         assert_eq!(retained.receipt().bytes(), FORGED);
         assert!(retained.material().contains(&chain.digest().as_digest()));
+        // One delivery records at most the bounded number of material
+        // references, and an excessive delivery is refused before any write.
+        let mut excessive = Vec::new();
+        for number in 0..=MAX_MATERIAL_REFERENCES {
+            excessive.push(install(&store, format!("material {number}").as_bytes())?);
+        }
+        let excessive: Vec<&InstalledEvidenceObject<'_>> = excessive.iter().collect();
+        assert!(matches!(
+            writer.commit_verification_receipt(&receipt, &expected, excessive.as_slice()),
+            Err(VerificationReceiptError::TooMuchMaterial)
+        ));
+        assert_eq!(
+            writer
+                .read_verification_receipt(receipt.digest(), &expected, LIMIT)?
+                .material(),
+            retained.material()
+        );
+        let bounded: Vec<_> = excessive
+            .iter()
+            .take(MAX_MATERIAL_REFERENCES)
+            .copied()
+            .collect();
+        assert!(writer.commit_verification_receipt(&receipt, &expected, &bounded)?);
+        assert!(!writer.commit_verification_receipt(&receipt, &expected, &bounded)?);
         Ok(())
     }
 }

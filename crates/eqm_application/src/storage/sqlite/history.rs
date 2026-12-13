@@ -5,6 +5,7 @@
 //! what was delivered to this store and confer no policy, verification or
 //! release authority.
 
+use super::contention::data_version;
 use super::publication::check_current_database;
 use super::{IndexSchemaError, StoreEvidenceIndex, verify_schema};
 use crate::acquisition::{AcquisitionOutcome, AcquisitionReceipt};
@@ -82,13 +83,22 @@ impl Error for CampaignHistoryError {
 
 impl From<rusqlite::Error> for CampaignHistoryError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Sqlite(error)
+        if super::contention::is_busy(&error) {
+            Self::Index(super::IndexPublicationError::Busy)
+        } else {
+            Self::Sqlite(error)
+        }
     }
 }
 
 impl From<IndexSchemaError> for CampaignHistoryError {
     fn from(error: IndexSchemaError) -> Self {
-        Self::Schema(error)
+        match &error {
+            IndexSchemaError::Sqlite(sqlite) if super::contention::is_busy(sqlite) => {
+                Self::Index(super::IndexPublicationError::Busy)
+            }
+            _ => Self::Schema(error),
+        }
     }
 }
 
@@ -239,6 +249,15 @@ fn stored_text(bytes: &[u8]) -> HistoryResult<String> {
         .map_err(|_| CampaignHistoryError::CorruptRecord)
 }
 
+fn ensure_recorded_history(connection: &Connection, stamp: i64) -> HistoryResult<()> {
+    if data_version(connection)? == stamp {
+        return Ok(());
+    }
+    Err(CampaignHistoryError::Index(
+        super::IndexPublicationError::Busy,
+    ))
+}
+
 /// Validates the plan's recorded campaign, run and receipt rows.
 fn validate_recorded_runs(connection: &Connection, plan: &PlanId) -> HistoryResult<()> {
     campaign_history(connection, plan).map(|_| ())?;
@@ -357,7 +376,6 @@ fn record_run(
     campaign: &CampaignId,
     run: &RunId,
 ) -> HistoryResult<()> {
-    validate_recorded_history(connection, plan)?;
     require_plan(connection, plan, Some(plan_digest))?;
     connection.execute(
         "INSERT INTO main.campaign_runs (plan, campaign, run)
@@ -377,7 +395,6 @@ fn record_receipt(
     run: &RunId,
     receipt: &AcquisitionReceipt,
 ) -> HistoryResult<()> {
-    validate_recorded_history(connection, plan)?;
     let recorded: Option<Vec<u8>> = connection
         .query_row(
             "SELECT digest FROM main.acquisition_plans WHERE plan = ?1",
@@ -436,30 +453,13 @@ fn is_superseded(
     )?)
 }
 
-fn record_supersession(
+fn supersession_closes_cycle(
     connection: &Connection,
     plan: &PlanId,
     superseded: &CampaignId,
     replacement: &CampaignId,
-) -> HistoryResult<()> {
-    validate_recorded_history(connection, plan)?;
-    require_plan(connection, plan, None)?;
-    if superseded == replacement {
-        return Err(CampaignHistoryError::SupersessionCycle);
-    }
-    if selected_campaign(connection, plan)?.as_ref() == Some(superseded) {
-        return Err(CampaignHistoryError::SelectedCampaign);
-    }
-    for campaign in [superseded, replacement] {
-        if !has_run(connection, plan, campaign)? {
-            return Err(CampaignHistoryError::UnknownCampaign);
-        }
-    }
-    // The new edge closes a cycle exactly when its replacement already
-    // supersedes its superseded campaign through recorded relations. The
-    // walk keeps each campaign once, so its result does not depend on a
-    // depth bound and it ends even on a cyclic store.
-    let cyclic: bool = connection.query_row(
+) -> HistoryResult<bool> {
+    Ok(connection.query_row(
         "WITH RECURSIVE chain(campaign) AS (
              SELECT ?2
              UNION
@@ -471,10 +471,16 @@ fn record_supersession(
          SELECT EXISTS(SELECT 1 FROM chain WHERE campaign = ?3)",
         params![plan.as_str(), replacement.as_str(), superseded.as_str()],
         |row| row.get(0),
-    )?;
-    if cyclic {
-        return Err(CampaignHistoryError::SupersessionCycle);
-    }
+    )?)
+}
+
+fn record_supersession(
+    connection: &Connection,
+    plan: &PlanId,
+    superseded: &CampaignId,
+    replacement: &CampaignId,
+) -> HistoryResult<()> {
+    // The verified schema retains its reachability constraint at insertion.
     connection.execute(
         "INSERT INTO main.campaign_supersessions (plan, superseded, replacement)
          SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
@@ -491,7 +497,6 @@ fn select_campaign(
     plan: &PlanId,
     campaign: &CampaignId,
 ) -> HistoryResult<Option<CampaignId>> {
-    validate_recorded_history(connection, plan)?;
     require_plan(connection, plan, None)?;
     if !has_run(connection, plan, campaign)? {
         return Err(CampaignHistoryError::UnknownCampaign);
@@ -499,7 +504,7 @@ fn select_campaign(
     if is_superseded(connection, plan, campaign)? {
         return Err(CampaignHistoryError::Superseded);
     }
-    let previous = selected_campaign(connection, plan)?;
+    let previous = stored_selection(connection, plan)?;
     connection.execute(
         "INSERT INTO main.campaign_selections (plan, campaign) VALUES (?1, ?2)
          ON CONFLICT(plan) DO UPDATE SET campaign = excluded.campaign",
@@ -571,7 +576,9 @@ impl StoreEvidenceIndex<'_> {
         campaign: &CampaignId,
         run: &RunId,
     ) -> HistoryResult<()> {
-        self.guarded(true, |connection| {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        let stamp = self.validate_history_before_write(plan)?;
+        self.guarded(Some(stamp), |connection| {
             record_run(connection, plan, plan_digest, campaign, run)
         })
     }
@@ -587,7 +594,9 @@ impl StoreEvidenceIndex<'_> {
         run: &RunId,
         receipt: &AcquisitionReceipt,
     ) -> HistoryResult<()> {
-        self.guarded(true, |connection| {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        let stamp = self.validate_history_before_write(plan)?;
+        self.guarded(Some(stamp), |connection| {
             record_receipt(connection, plan, campaign, run, receipt)
         })
     }
@@ -601,7 +610,27 @@ impl StoreEvidenceIndex<'_> {
         superseded: &CampaignId,
         replacement: &CampaignId,
     ) -> HistoryResult<()> {
-        self.guarded(true, |connection| {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        let stamp = self.validate_history_before_write(plan)?;
+        self.guarded(None, |connection| {
+            require_plan(connection, plan, None)?;
+            if superseded == replacement {
+                return Err(CampaignHistoryError::SupersessionCycle);
+            }
+            if stored_selection(connection, plan)?.as_ref() == Some(superseded) {
+                return Err(CampaignHistoryError::SelectedCampaign);
+            }
+            for campaign in [superseded, replacement] {
+                if !has_run(connection, plan, campaign)? {
+                    return Err(CampaignHistoryError::UnknownCampaign);
+                }
+            }
+            if supersession_closes_cycle(connection, plan, superseded, replacement)? {
+                return Err(CampaignHistoryError::SupersessionCycle);
+            }
+            Ok(())
+        })?;
+        self.guarded(Some(stamp), |connection| {
             record_supersession(connection, plan, superseded, replacement)
         })
     }
@@ -616,14 +645,17 @@ impl StoreEvidenceIndex<'_> {
         plan: &PlanId,
         campaign: &CampaignId,
     ) -> HistoryResult<Option<CampaignId>> {
-        self.guarded(true, |connection| {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        let stamp = self.validate_history_before_write(plan)?;
+        self.guarded(Some(stamp), |connection| {
             select_campaign(connection, plan, campaign)
         })
     }
 
     /// Reads every recorded campaign of a plan with its runs and receipts.
     pub fn campaign_history(&mut self, plan: &PlanId) -> HistoryResult<Vec<RecordedCampaign>> {
-        self.guarded(false, |connection| {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        self.guarded(None, |connection| {
             validate_recorded_history(connection, plan)?;
             campaign_history(connection, plan)
         })
@@ -631,7 +663,25 @@ impl StoreEvidenceIndex<'_> {
 
     /// Reads the explicitly selected campaign of a plan, if recorded.
     pub fn selected_campaign(&mut self, plan: &PlanId) -> HistoryResult<Option<CampaignId>> {
-        self.guarded(false, |connection| selected_campaign(connection, plan))
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        self.guarded(None, |connection| selected_campaign(connection, plan))
+    }
+
+    /// Validates the plan's recorded history without the writer lock and
+    /// samples the index version before the read snapshot. A concurrent
+    /// commit after that sample invalidates the observation conservatively.
+    fn validate_history_before_write(&mut self, plan: &PlanId) -> HistoryResult<i64> {
+        check_current_database(self.store, &self.database, &self.index.connection)
+            .map_err(CampaignHistoryError::Index)?;
+        let stamp = data_version(&self.index.connection)?;
+        let transaction = self
+            .index
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        verify_schema(&transaction)?;
+        validate_recorded_history(&transaction, plan)?;
+        transaction.commit()?;
+        Ok(stamp)
     }
 
     /// Runs one history operation against the retained store and database.
@@ -642,22 +692,25 @@ impl StoreEvidenceIndex<'_> {
     /// transaction and take no write lock.
     fn guarded<T>(
         &mut self,
-        write: bool,
+        write_stamp: Option<i64>,
         operation: impl FnOnce(&Connection) -> HistoryResult<T>,
     ) -> HistoryResult<T> {
         let store = self.store;
         let database = &self.database;
         check_current_database(store, database, &self.index.connection)
             .map_err(CampaignHistoryError::Index)?;
-        let behavior = if write {
+        let behavior = if write_stamp.is_some() {
             TransactionBehavior::Immediate
         } else {
             TransactionBehavior::Deferred
         };
         let transaction = self.index.connection.transaction_with_behavior(behavior)?;
+        if let Some(stamp) = write_stamp {
+            ensure_recorded_history(&transaction, stamp)?;
+        }
         verify_schema(&transaction)?;
         let result = operation(&transaction)?;
-        if write {
+        if write_stamp.is_some() {
             check_current_database(store, database, &transaction)
                 .map_err(CampaignHistoryError::Index)?;
             transaction.commit()?;
@@ -718,6 +771,48 @@ mod tests {
             plan_digest,
             outcome,
         }
+    }
+
+    #[test]
+    fn a_long_supersession_path_rejects_a_cycle_and_preserves_every_edge()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = fixture()?;
+        let mut writer = StoreEvidenceIndex::open(&fixture.store)?;
+        let campaigns = (0..=256)
+            .map(|index| CampaignId::new(format!("campaign.member{index:03}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let first = campaigns.first().ok_or("first campaign")?;
+        let last = campaigns.last().ok_or("last campaign")?;
+        let transaction = writer.index.connection.transaction()?;
+        require_plan(&transaction, &fixture.plan, Some(fixture.digest))?;
+        for campaign in &campaigns {
+            transaction.execute(
+                "INSERT INTO main.campaign_runs VALUES (?1, ?2, ?3)",
+                params![
+                    fixture.plan.as_str(),
+                    campaign.as_str(),
+                    fixture.run.as_str()
+                ],
+            )?;
+        }
+        for pair in campaigns.windows(2) {
+            transaction.execute(
+                "INSERT INTO main.campaign_supersessions VALUES (?1, ?2, ?3)",
+                params![fixture.plan.as_str(), pair[0].as_str(), pair[1].as_str()],
+            )?;
+        }
+        transaction.commit()?;
+        assert!(matches!(
+            writer.record_campaign_supersession(&fixture.plan, last, first),
+            Err(CampaignHistoryError::SupersessionCycle)
+        ));
+        let history = writer.campaign_history(&fixture.plan)?;
+        assert_eq!(history.len(), campaigns.len());
+        assert_eq!(
+            history.iter().filter(|entry| entry.superseded()).count(),
+            campaigns.len() - 1
+        );
+        Ok(())
     }
 
     #[test]
@@ -1432,6 +1527,102 @@ mod tests {
             fixture_data.execute("DELETE FROM main.campaign_supersessions", [])?;
         }
         assert!(!writer.campaign_history(&plan)?[0].superseded());
+        Ok(())
+    }
+
+    #[test]
+    fn a_write_rejects_stale_history_when_another_connection_changed_the_index()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let directory = fixture.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development {
+            repository: &directory,
+        })?;
+        let mut writer = StoreEvidenceIndex::open(&store)?;
+        let plan = PlanId::new("fixture.plan")?;
+        let campaign = CampaignId::new("fixture.campaign")?;
+        let hidden = CampaignId::new("fixture.hidden")?;
+        let run = RunId::new("fixture.run")?;
+        let digest = Sha256Digest::hash_content(b"plan");
+        writer.record_campaign_run(&plan, digest, &campaign, &run)?;
+
+        // The history is validated without the writer lock and stamped.
+        let unchanged = writer.validate_history_before_write(&plan)?;
+        assert!(
+            writer
+                .guarded(Some(unchanged), |connection| {
+                    record_run(connection, &plan, digest, &hidden, &run)
+                })
+                .is_ok()
+        );
+        assert_eq!(writer.campaign_history(&plan)?.len(), 2);
+
+        // Another connection then stores a row the schema would refuse. The
+        // earlier stamp no longer matches, so the guarded write returns busy
+        // before attempting a mutation. A fresh call detects the corruption.
+        let stale = writer.validate_history_before_write(&plan)?;
+        let index = store.index_directory()?.join("evidence.sqlite3");
+        let tampered = Connection::open(&index)?;
+        assert!(!tampered.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?);
+        tampered.pragma_update(None, "ignore_check_constraints", true)?;
+        tampered.pragma_update(None, "foreign_keys", false)?;
+        tampered.execute_batch(&format!(
+            "INSERT INTO main.worker_receipts (plan, campaign, run, outcome)
+             VALUES ('{plan}', '{hidden}', '{run}', 9);"
+        ))?;
+        drop(tampered);
+        assert!(matches!(
+            writer.guarded(Some(stale), |connection| {
+                record_run(
+                    connection,
+                    &plan,
+                    digest,
+                    &hidden,
+                    &RunId::new("fixture.new")?,
+                )
+            }),
+            Err(CampaignHistoryError::Index(
+                super::super::IndexPublicationError::Busy
+            ))
+        ));
+        assert!(matches!(
+            writer.record_campaign_run(&plan, digest, &campaign, &run),
+            Err(CampaignHistoryError::CorruptRecord)
+        ));
+        let runs: i64 = writer.index.connection.query_row(
+            "SELECT count(*) FROM main.campaign_runs",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(runs, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_schema_commit_between_validation_and_write_is_busy() -> Result<(), Box<dyn Error>> {
+        let fixture = fixture()?;
+        let mut writer = StoreEvidenceIndex::open(&fixture.store)?;
+        let stamp = writer.validate_history_before_write(&fixture.plan)?;
+        let other = Connection::open(fixture.store.index_directory()?.join("evidence.sqlite3"))?;
+        other.execute_batch("CREATE TABLE unexpected (value INTEGER)")?;
+        assert!(matches!(
+            writer.guarded(Some(stamp), |_| Err::<(), _>(
+                CampaignHistoryError::TerminalConflict
+            )),
+            Err(CampaignHistoryError::Index(
+                super::super::IndexPublicationError::Busy
+            ))
+        ));
+        assert!(matches!(
+            writer.record_campaign_run(&fixture.plan, fixture.digest, &fixture.first, &fixture.run),
+            Err(CampaignHistoryError::Schema(
+                IndexSchemaError::SchemaMismatch
+            ))
+        ));
+        let count: i64 = other.query_row("SELECT count(*) FROM main.campaign_runs", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(count, 0);
         Ok(())
     }
 }

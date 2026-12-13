@@ -784,6 +784,36 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S090 allocation:** Follow ADR-0014. Admit the linked runtime in
+memory before opening or creating the store database. Publish a new WAL-mode
+database with a no-replace rename from a closed, private staging file before
+creating the schema. Existing rollback-mode files and orphaned sidecars
+remain untouched on refusal. Configuration and the
+journal-mode check are applied and verified before the schema is read or
+changed: `synchronous=FULL`, foreign keys on, full filesystem synchronization on
+macOS, automatic checkpointing disabled and no checkpoint on close. The index
+directory lock lives as long as the handle, after its connection, so only that
+one handle may write or checkpoint. Each handle carries one lock-wait budget, at
+most one second by default and never larger, which a caller may narrow. A
+custom busy handler gives each open, read, write and checkpoint one deadline, armed
+with that budget when the operation begins and shared by every lock wait inside
+it; a lock still held at the deadline is reported as busy by every store path
+and is never retried, so a refused write commits nothing. The writer lock is
+held for the scoped mutation and its integrity checks. History writes validate
+recorded history in a read transaction first and return busy if a concurrent
+commit invalidates the observation. Evidence publication resolves existing
+attempt mappings and classifies alternate and conflicting originals before
+taking the writer lock, under the same version check. Campaign supersession
+checks reachability in preflight and retains the schema's insertion constraint.
+Receipt publication brackets byte
+validation with filesystem observations before its write transaction, compares
+the observation again before committing, and
+records at most 64 material references per delivery. Checkpoints run only on
+the owner's request and report whether every frame was written back. These are
+local-filesystem guarantees only; network and cross-device use, actual
+filesystem durability, crash and power-loss recovery and worker isolation
+remain with their owning gates.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its

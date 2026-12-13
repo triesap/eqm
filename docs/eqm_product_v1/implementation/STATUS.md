@@ -226,7 +226,12 @@ evidence file, equal to a full scan on a synthetic history with conflicts.
 The owning and standard gates passed 227 and 1054 executions,
 respectively. See the [S089 coordinate query report](reports/S089.md).
 
-There are 89 numbered local acceptances. S090–S211 remain (122 unaccepted steps).
+S090 qualified linked SQLite admission, atomic WAL bootstrap, bounded lock
+waits, owner checkpoints and receipt rollback. Independent source and evidence
+review passed. The owning and standard gates passed 249 and 1076 executions,
+respectively. See the [S090 contention report](reports/S090.md).
+
+There are 90 numbered local acceptances. S091–S211 remain (121 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

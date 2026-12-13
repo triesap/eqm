@@ -141,6 +141,17 @@ impl Error for SnapshotError {
     }
 }
 
+impl From<super::IndexSchemaError> for SnapshotError {
+    fn from(error: super::IndexSchemaError) -> Self {
+        match &error {
+            super::IndexSchemaError::Sqlite(sqlite) if super::contention::is_busy(sqlite) => {
+                Self::Index(IndexPublicationError::Busy)
+            }
+            _ => Self::Index(IndexPublicationError::Schema(error)),
+        }
+    }
+}
+
 impl From<IndexPublicationError> for SnapshotError {
     fn from(error: IndexPublicationError) -> Self {
         Self::Index(error)
@@ -163,13 +174,14 @@ pub fn read_evidence_snapshot(
     index: &mut StoreEvidenceIndex<'_>,
     max_references: usize,
 ) -> Result<EvidenceSnapshot, SnapshotError> {
+    let _deadline = index.deadline.start(index.busy_budget().duration());
     let store = index.store;
     check_current_database(store, &index.database, &index.index.connection)?;
     let transaction = index
         .index
         .connection
         .transaction_with_behavior(TransactionBehavior::Deferred)?;
-    verify_schema(&transaction).map_err(IndexPublicationError::Schema)?;
+    verify_schema(&transaction).map_err(SnapshotError::from)?;
     let mut statement = transaction.prepare(
         "SELECT committed.attempt_id, committed.raw_digest, original.semantic_digest,
                 object.byte_length

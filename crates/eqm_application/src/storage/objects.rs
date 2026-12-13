@@ -12,6 +12,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
 mod install;
+pub(in crate::storage) use install::OriginalFingerprint;
 pub use install::{InstallError, InstalledEvidenceObject, install_staged_evidence_object};
 pub(in crate::storage) use install::{read_installed_original, read_installed_original_named};
 

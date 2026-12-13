@@ -1,16 +1,22 @@
 //! Object-first publication of references in the local SQLite index.
 
-use super::{IndexSchemaError, SqliteEvidenceIndex, verify_schema};
+use super::contention::{
+    BusyBudget, CheckpointMode, CheckpointOutcome, OperationDeadline, RuntimeAdmissionError,
+    RuntimeFacts, admit_runtime, check_linked_identity, data_version, linked_identity,
+};
+use super::{IndexSchemaError, SqliteEvidenceIndex, contention, verify_schema};
 use crate::storage::{InstallError, InstalledEvidenceObject, StoreRootError, StoreRoots};
 use eqm_domain::{EvidenceLineage, RawObjectDigest, SemanticEvidenceDigest, Sha256Digest};
 use eqm_protocol::{AdmittedEvidenceV2, V2DtoError, canonical_evidence_subject_v2};
+use rusqlite::config::DbConfig;
 use rusqlite::{
     Connection, DEFAULT_NAME, FileControl, OpenFlags, OptionalExtension, TransactionBehavior,
     params,
 };
-use rustix::fd::OwnedFd;
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, flock, fstat, openat, statat,
+    AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat, flock, fstat, fsync,
+    openat, renameat_with, statat,
 };
 use rustix::io::Errno;
 use rustix::process::geteuid;
@@ -20,6 +26,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 
 const DATABASE_NAME: &str = "evidence.sqlite3";
+const ROLLBACK_JOURNAL_NAME: &str = "evidence.sqlite3-journal";
 
 /// A checked original could not be made visible through the local index.
 #[derive(Debug)]
@@ -43,8 +50,13 @@ pub enum IndexPublicationError {
     MissingCoordinates,
     /// A committed reference of the exact attempt lacks its original mapping.
     IncompleteReference,
-    /// Index schema or connection configuration failed its validation.
+    /// The index, schema or exact object metadata failed validation.
     Schema(IndexSchemaError),
+    /// A lock was unavailable within the budget or a concurrent commit
+    /// invalidated the checked snapshot before the write.
+    Busy,
+    /// The linked SQLite runtime or local configuration is unsupported.
+    Runtime(RuntimeAdmissionError),
     /// The exact admission subject could not be encoded.
     Subject(V2DtoError),
     /// A filesystem check could not be completed.
@@ -75,6 +87,12 @@ impl Display for IndexPublicationError {
             Self::Schema(error) => {
                 write!(formatter, "evidence index rejected the reference: {error}")
             }
+            Self::Busy => {
+                formatter.write_str("evidence index stayed busy for the whole busy budget")
+            }
+            Self::Runtime(error) => {
+                write!(formatter, "evidence index runtime is unsupported: {error}")
+            }
             Self::Subject(error) => {
                 write!(formatter, "evidence subject cannot be encoded: {error}")
             }
@@ -92,6 +110,7 @@ impl Error for IndexPublicationError {
             Self::Store(error) => Some(error),
             Self::Object(error) => Some(error),
             Self::Schema(error) => Some(error),
+            Self::Runtime(error) => Some(error),
             Self::Subject(error) => Some(error),
             Self::Io(error) => Some(error),
             _ => None,
@@ -99,9 +118,22 @@ impl Error for IndexPublicationError {
     }
 }
 
+impl From<IndexSchemaError> for IndexPublicationError {
+    fn from(error: IndexSchemaError) -> Self {
+        match &error {
+            IndexSchemaError::Sqlite(sqlite) if contention::is_busy(sqlite) => Self::Busy,
+            _ => Self::Schema(error),
+        }
+    }
+}
+
 impl From<rusqlite::Error> for IndexPublicationError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Schema(IndexSchemaError::Sqlite(error))
+        if contention::is_busy(&error) {
+            Self::Busy
+        } else {
+            Self::from(IndexSchemaError::Sqlite(error))
+        }
     }
 }
 
@@ -155,17 +187,91 @@ impl CommittedEvidenceReference {
 pub struct StoreEvidenceIndex<'a> {
     pub(super) store: &'a StoreRoots,
     pub(super) database: Stat,
+    busy_budget: BusyBudget,
+    pub(super) deadline: OperationDeadline,
     pub(super) index: SqliteEvidenceIndex,
+    // Declared after the connection so that it is released only after the
+    // connection has closed: ownership ends after the last possible write.
+    _directory_lock: IndexDirectoryLock,
+}
+
+struct IndexDirectoryLock(OwnedFd);
+
+impl AsFd for IndexDirectoryLock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl Drop for IndexDirectoryLock {
+    fn drop(&mut self) {
+        // A concurrently forked child may briefly inherit the descriptor
+        // before exec closes it. Release ownership explicitly after SQLite
+        // closes, even when another process still has a copy of the fd.
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
 }
 
 impl<'a> StoreEvidenceIndex<'a> {
+    /// Narrows the lock-wait budget of later operations on this handle. The
+    /// ceiling is never exceeded and no retry is stacked on it.
+    pub fn set_busy_budget(&mut self, budget: BusyBudget) -> Result<(), IndexPublicationError> {
+        self.busy_budget = budget;
+        Ok(())
+    }
+
+    /// The current lock-wait budget.
+    #[must_use]
+    pub const fn busy_budget(&self) -> BusyBudget {
+        self.busy_budget
+    }
+
+    /// Runs one checkpoint as the index owner. Automatic checkpoints and
+    /// checkpoints on close stay disabled; this handle decides when.
+    pub fn checkpoint(
+        &mut self,
+        mode: CheckpointMode,
+    ) -> Result<CheckpointOutcome, IndexPublicationError> {
+        self.with_deadline(|owner| {
+            check_current_database(owner.store, &owner.database, &owner.index.connection)?;
+            contention::checkpoint(&owner.index.connection, mode).map_err(Into::into)
+        })
+    }
+
+    /// Runs one writer or owner operation under one shared deadline: every
+    /// lock wait inside it ends when the operation's budget is used, and the
+    /// budget is released afterwards.
+    pub(super) fn with_deadline<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, IndexPublicationError>,
+    ) -> Result<T, IndexPublicationError> {
+        let _deadline = self.deadline.start(self.busy_budget.duration());
+        operation(self)
+    }
+
     /// Opens or initializes the index beneath the retained private directory.
     ///
     /// The generated filename is opened without URI processing or symlink
     /// following. The connection uses full synchronization. WAL policy and
     /// actual worker isolation are verified through separate host gates.
     pub fn open(store: &'a StoreRoots) -> Result<Self, IndexPublicationError> {
-        PreparedDatabase::prepare(store)?.open()
+        Self::open_with_identity(store, || {
+            Ok(linked_identity(&Connection::open_in_memory()?)?)
+        })
+    }
+
+    pub(super) fn open_with_identity(
+        store: &'a StoreRoots,
+        read_identity: impl FnOnce() -> Result<(String, String, bool, bool), IndexPublicationError>,
+    ) -> Result<Self, IndexPublicationError> {
+        let deadline = OperationDeadline::default();
+        let _active = deadline.start(BusyBudget::ceiling().duration());
+        // The linked library is process-wide. Probe it without opening or
+        // creating any file in the store, even when WAL frames are pending.
+        let (version, source, thread_safe, wal_omitted) = read_identity()?;
+        check_linked_identity(&version, &source, thread_safe, wal_omitted)
+            .map_err(IndexPublicationError::Runtime)?;
+        PreparedDatabase::prepare(store, &deadline)?.open(deadline)
     }
 
     /// Commits one exact checked assertion for a durably installed original.
@@ -177,6 +283,7 @@ impl<'a> StoreEvidenceIndex<'a> {
         installed: &InstalledEvidenceObject<'_>,
         admitted: &AdmittedEvidenceV2,
     ) -> Result<CommittedEvidenceReference, IndexPublicationError> {
+        let _deadline = self.deadline.start(self.busy_budget.duration());
         if !same_store(self.store, installed.store())? {
             return Err(IndexPublicationError::ForeignStore);
         }
@@ -205,12 +312,26 @@ impl<'a> StoreEvidenceIndex<'a> {
         installed
             .check_published_name()
             .map_err(IndexPublicationError::Object)?;
+        let stamp = data_version(&self.index.connection)?;
+        let classified = {
+            let snapshot = self
+                .index
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Deferred)?;
+            verify_schema(&snapshot)?;
+            let classification = classify_attempt(&snapshot, &reference)?;
+            snapshot.commit()?;
+            classification
+        };
         let transaction = self
             .index
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_schema(&transaction).map_err(IndexPublicationError::Schema)?;
-        let receipt = insert_reference(&transaction, &reference)?;
+        if data_version(&transaction)? != stamp {
+            return Err(IndexPublicationError::Busy);
+        }
+        verify_schema(&transaction).map_err(IndexPublicationError::from)?;
+        let receipt = insert_reference(&transaction, &reference, classified)?;
         check_current_database(store, database, &transaction)?;
         installed
             .check_published_name()
@@ -223,11 +344,18 @@ impl<'a> StoreEvidenceIndex<'a> {
 struct PreparedDatabase<'a> {
     store: &'a StoreRoots,
     database: Stat,
-    _lock: OwnedFd,
+    lock: IndexDirectoryLock,
 }
 
 impl<'a> PreparedDatabase<'a> {
-    fn prepare(store: &'a StoreRoots) -> Result<Self, IndexPublicationError> {
+    fn prepare(
+        store: &'a StoreRoots,
+        deadline: &OperationDeadline,
+    ) -> Result<Self, IndexPublicationError> {
+        Self::prepare_locked(store, Self::lock_index(store)?, deadline, || Ok(()))
+    }
+
+    fn lock_index(store: &StoreRoots) -> Result<IndexDirectoryLock, IndexPublicationError> {
         store
             .index_directory()
             .map_err(IndexPublicationError::Store)?;
@@ -242,56 +370,212 @@ impl<'a> PreparedDatabase<'a> {
         )
         .map_err(|error| IndexPublicationError::Io(error.into()))?;
         match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {}
-            Err(Errno::WOULDBLOCK) => return Err(IndexPublicationError::InitializationBusy),
-            Err(error) => return Err(IndexPublicationError::Io(error.into())),
+            Ok(()) => Ok(IndexDirectoryLock(lock)),
+            Err(Errno::WOULDBLOCK) => Err(IndexPublicationError::InitializationBusy),
+            Err(error) => Err(IndexPublicationError::Io(error.into())),
         }
+    }
+
+    fn prepare_locked(
+        store: &'a StoreRoots,
+        lock: IndexDirectoryLock,
+        deadline: &OperationDeadline,
+        before_publish: impl FnOnce() -> Result<(), IndexPublicationError>,
+    ) -> Result<Self, IndexPublicationError> {
         let database = match inspect_entries(store)? {
             Some(database) => database,
-            None => {
-                let file = openat(
-                    &lock,
-                    DATABASE_NAME,
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::RUSR | Mode::WUSR,
-                )
-                .map_err(|error| IndexPublicationError::Io(error.into()))?;
-                fstat(&file).map_err(|error| IndexPublicationError::Io(error.into()))?
-            }
+            None => Self::bootstrap(store, &lock, deadline, |_| {}, before_publish)?,
         };
         Ok(Self {
             store,
             database,
-            _lock: lock,
+            lock,
         })
     }
 
-    fn open(self) -> Result<StoreEvidenceIndex<'a>, IndexPublicationError> {
+    /// Publishes a WAL-mode database header only after the SQLite bootstrap
+    /// connection has closed. Failure before publication leaves a private
+    /// staging file for recovery and never exposes a final placeholder.
+    fn bootstrap(
+        store: &StoreRoots,
+        lock: &IndexDirectoryLock,
+        deadline: &OperationDeadline,
+        after_mode_row: impl FnOnce(&Connection),
+        before_publish: impl FnOnce() -> Result<(), IndexPublicationError>,
+    ) -> Result<Stat, IndexPublicationError> {
+        let directory = store
+            .index_directory()
+            .map_err(IndexPublicationError::Store)?;
+        let nonce = getrandom::u64()
+            .map_err(|error| IndexPublicationError::Io(io::Error::other(error.to_string())))?;
+        let name = format!("stage-index-{nonce:016x}");
+        let file = openat(
+            lock,
+            name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|error| IndexPublicationError::Io(error.into()))?;
+        let stat = fstat(&file).map_err(|error| IndexPublicationError::Io(error.into()))?;
+        {
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let mut connection = Connection::open_with_flags(directory.join(&name), flags)?;
+            deadline.install(&mut connection)?;
+            let named = statat(lock, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| IndexPublicationError::Io(error.into()))?;
+            let mut moved = 0;
+            connection.file_control(DEFAULT_NAME, FileControl::HasMoved(&mut moved))?;
+            if moved != 0 || !same_entry(&stat, &named) {
+                return Err(IndexPublicationError::UnsafeDatabase);
+            }
+            connection.pragma_update(None, "synchronous", "FULL")?;
+            #[cfg(target_os = "macos")]
+            connection.pragma_update(None, "fullfsync", true)?;
+            let mode: String = {
+                let mut statement = connection.prepare("PRAGMA journal_mode = WAL")?;
+                let mut rows = statement.query([])?;
+                let mode = rows
+                    .next()?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?
+                    .get(0)?;
+                // The virtual machine can still fail while committing after
+                // returning the mode. Step through SQLITE_DONE explicitly.
+                after_mode_row(&connection);
+                while rows.next()?.is_some() {}
+                mode
+            };
+            if mode != "wal" {
+                return Err(IndexPublicationError::Runtime(
+                    RuntimeAdmissionError::JournalMode(mode),
+                ));
+            }
+            connection
+                .close()
+                .map_err(|(_, error)| IndexPublicationError::from(error))?;
+        }
+        for suffix in ["-journal", "-wal", "-shm"] {
+            match statat(
+                lock,
+                format!("{name}{suffix}").as_str(),
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(_) => return Err(IndexPublicationError::UnsafeDatabase),
+                Err(Errno::NOENT) => {}
+                Err(error) => return Err(IndexPublicationError::Io(error.into())),
+            }
+        }
+        fsync(&file).map_err(|error| IndexPublicationError::Io(error.into()))?;
+        store
+            .index_directory()
+            .map_err(IndexPublicationError::Store)?;
+        let named = statat(lock, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| IndexPublicationError::Io(error.into()))?;
+        if named.st_size == 0 || !same_entry(&stat, &named) || inspect_entries(store)?.is_some() {
+            return Err(IndexPublicationError::UnsafeDatabase);
+        }
+        before_publish()?;
+        renameat_with(
+            lock,
+            name.as_str(),
+            lock,
+            DATABASE_NAME,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|error| {
+            if error == Errno::EXIST {
+                IndexPublicationError::UnsafeDatabase
+            } else {
+                IndexPublicationError::Io(error.into())
+            }
+        })?;
+        fsync(lock).map_err(|error| IndexPublicationError::Io(error.into()))?;
+        check_named_database(store, &stat)?;
+        Ok(stat)
+    }
+
+    fn open(
+        self,
+        deadline: OperationDeadline,
+    ) -> Result<StoreEvidenceIndex<'a>, IndexPublicationError> {
+        let index = self.open_index(&deadline)?;
+        Ok(StoreEvidenceIndex {
+            store: self.store,
+            database: self.database,
+            busy_budget: BusyBudget::ceiling(),
+            deadline,
+            index,
+            // Only the handle that holds this lock may write or checkpoint.
+            _directory_lock: self.lock,
+        })
+    }
+
+    fn open_index(
+        &self,
+        deadline: &OperationDeadline,
+    ) -> Result<SqliteEvidenceIndex, IndexPublicationError> {
         let store = self.store;
         let directory = store
             .index_directory()
             .map_err(IndexPublicationError::Store)?;
         check_named_database(store, &self.database)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let connection = Connection::open_with_flags(directory.join(DATABASE_NAME), flags)?;
+        let path = directory.join(DATABASE_NAME);
+        let flags = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        {
+            // Refuse rollback mode before opening read-write, which could
+            // replay a hot rollback journal while loading the schema.
+            match statat(&self.lock, ROLLBACK_JOURNAL_NAME, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => {
+                    return Err(IndexPublicationError::Runtime(
+                        RuntimeAdmissionError::JournalMode("rollback journal present".into()),
+                    ));
+                }
+                Err(Errno::NOENT) => {}
+                Err(error) => return Err(IndexPublicationError::Io(error.into())),
+            }
+            let mut probe =
+                Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            deadline.install(&mut probe)?;
+            Self::disable_checkpoint_on_close(&probe)?;
+            check_current_database(store, &self.database, &probe)?;
+            let mode: String = probe.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            if mode != "wal" {
+                return Err(IndexPublicationError::Runtime(
+                    RuntimeAdmissionError::JournalMode(mode),
+                ));
+            }
+        }
+        let mut connection =
+            Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        deadline.install(&mut connection)?;
+        Self::disable_checkpoint_on_close(&connection)?;
         check_current_database(store, &self.database, &connection)?;
+        if !connection.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)? {
+            return Err(IndexPublicationError::Runtime(
+                RuntimeAdmissionError::ForeignKeys,
+            ));
+        }
         connection.pragma_update(None, "synchronous", "FULL")?;
         #[cfg(target_os = "macos")]
         connection.pragma_update(None, "fullfsync", true)?;
+        connection.pragma_update(None, "wal_autocheckpoint", 0)?;
+        // The runtime and the journal mode are admitted before the schema is
+        // read or changed, so an unsupported index is left exactly as it was.
+        admit_runtime(&RuntimeFacts::read(&connection)?).map_err(IndexPublicationError::Runtime)?;
         let index =
-            SqliteEvidenceIndex::initialize(connection).map_err(IndexPublicationError::Schema)?;
+            SqliteEvidenceIndex::initialize(connection).map_err(IndexPublicationError::from)?;
         check_current_database(store, &self.database, &index.connection)?;
-        Ok(StoreEvidenceIndex {
-            store,
-            database: self.database,
-            index,
-        })
+        Ok(index)
+    }
+
+    fn disable_checkpoint_on_close(connection: &Connection) -> Result<(), IndexPublicationError> {
+        if !connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)? {
+            return Err(IndexPublicationError::Runtime(
+                RuntimeAdmissionError::CheckpointOnClose,
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -319,9 +603,10 @@ fn same_entry(left: &Stat, right: &Stat) -> bool {
 
 fn inspect_entries(store: &StoreRoots) -> Result<Option<Stat>, IndexPublicationError> {
     let mut database = None;
+    let mut sidecar = false;
     for name in [
         DATABASE_NAME,
-        "evidence.sqlite3-journal",
+        ROLLBACK_JOURNAL_NAME,
         "evidence.sqlite3-wal",
         "evidence.sqlite3-shm",
     ] {
@@ -339,7 +624,12 @@ fn inspect_entries(store: &StoreRoots) -> Result<Option<Stat>, IndexPublicationE
         }
         if name == DATABASE_NAME {
             database = Some(entry);
+        } else {
+            sidecar = true;
         }
+    }
+    if database.is_none() && sidecar {
+        return Err(IndexPublicationError::UnsafeDatabase);
     }
     Ok(database)
 }
@@ -409,9 +699,52 @@ pub(super) fn record_raw_object(
     Ok(())
 }
 
+struct AttemptClassification {
+    has_alternate: bool,
+    conflicted: bool,
+}
+
+/// Checks every existing reference for this attempt in the read snapshot.
+/// No replay may fill an unresolved mapping, even for another original.
+fn classify_attempt(
+    snapshot: &Connection,
+    reference: &ImportReference<'_>,
+) -> Result<AttemptClassification, IndexPublicationError> {
+    let (complete, has_alternate, conflicted) = snapshot.query_row(
+        "SELECT
+            NOT COALESCE(max(original.semantic_digest IS NULL), 0),
+            COALESCE(max(original.semantic_digest = ?7 AND ref.raw_digest <> ?8), 0),
+            COALESCE(max(original.semantic_digest <> ?7), 0)
+         FROM main.execution_attempts AS attempt
+         JOIN main.committed_evidence AS ref ON ref.attempt_id = attempt.id
+         LEFT JOIN main.evidence_originals AS original USING (raw_digest)
+         WHERE attempt.subject = ?1 AND attempt.plan = ?2 AND attempt.campaign = ?3
+           AND attempt.run = ?4 AND attempt.logical_case = ?5 AND attempt.attempt = ?6",
+        params![
+            reference.subject,
+            reference.lineage.plan().as_str(),
+            reference.lineage.campaign().as_str(),
+            reference.lineage.run().as_str(),
+            reference.lineage.logical_case().as_str(),
+            reference.lineage.attempt().as_str(),
+            reference.semantic.as_digest().as_bytes().as_slice(),
+            reference.raw.as_digest().as_bytes().as_slice(),
+        ],
+        |row| Ok((row.get::<_, bool>(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if !complete {
+        return Err(IndexPublicationError::IncompleteReference);
+    }
+    Ok(AttemptClassification {
+        has_alternate,
+        conflicted,
+    })
+}
+
 fn insert_reference(
     transaction: &rusqlite::Transaction<'_>,
     reference: &ImportReference<'_>,
+    classified: AttemptClassification,
 ) -> Result<CommittedEvidenceReference, IndexPublicationError> {
     let raw_digest = reference.raw.as_digest();
     let raw = raw_digest.as_bytes().as_slice();
@@ -447,23 +780,6 @@ fn insert_reference(
         coordinate,
         |row| row.get(0),
     )?;
-    // Every reference already committed for this attempt must resolve to one
-    // exact original. No original mapping is written before this check, so a
-    // replay cannot silently repair an unresolved reference.
-    let (committed, resolvable) = transaction.query_row(
-        "SELECT (
-             SELECT count(*) FROM main.committed_evidence WHERE attempt_id = ?1
-         ), (
-             SELECT count(*) FROM main.committed_evidence AS ref
-             JOIN main.evidence_originals AS original USING (raw_digest)
-             WHERE ref.attempt_id = ?1
-         )",
-        [attempt_id],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-    )?;
-    if committed != resolvable {
-        return Err(IndexPublicationError::IncompleteReference);
-    }
     transaction.execute(
         "INSERT INTO main.evidence_originals VALUES (?1, ?2)
          ON CONFLICT(raw_digest) DO NOTHING",
@@ -513,23 +829,9 @@ fn insert_reference(
             )?;
         }
     }
-    let (has_alternate, attempt_conflicted) = transaction.query_row(
-        "SELECT EXISTS (
-             SELECT 1 FROM main.committed_evidence AS ref
-             JOIN main.evidence_originals AS original USING (raw_digest)
-             WHERE ref.attempt_id = ?1 AND original.semantic_digest = ?2
-                   AND ref.raw_digest <> ?3
-         ), EXISTS (
-             SELECT 1 FROM main.committed_evidence AS ref
-             JOIN main.evidence_originals AS original USING (raw_digest)
-             WHERE ref.attempt_id = ?1 AND original.semantic_digest <> ?2
-         )",
-        params![attempt_id, semantic, raw],
-        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
-    )?;
     let delivery = if inserted == 0 {
         ImportDelivery::ExactReplay
-    } else if has_alternate {
+    } else if classified.has_alternate {
         ImportDelivery::AlternateOriginal
     } else {
         ImportDelivery::NewAssertion
@@ -538,7 +840,7 @@ fn insert_reference(
         raw: reference.raw,
         semantic: reference.semantic,
         delivery,
-        attempt_conflicted,
+        attempt_conflicted: classified.conflicted,
     })
 }
 
@@ -555,12 +857,208 @@ mod tests {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     #[test]
+    fn a_failure_after_the_wal_pragma_result_never_publishes_a_database()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+        let directory = store.index_directory()?;
+        let deadline = OperationDeadline::default();
+        {
+            let lock = PreparedDatabase::lock_index(&store)?;
+            let result = PreparedDatabase::bootstrap(
+                &store,
+                &lock,
+                &deadline,
+                |connection| connection.get_interrupt_handle().interrupt(),
+                || Ok(()),
+            );
+            assert!(matches!(
+                result,
+                Err(IndexPublicationError::Schema(IndexSchemaError::Sqlite(error)))
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+            ));
+        }
+        assert!(!directory.join(DATABASE_NAME).exists());
+        let _owner = StoreEvidenceIndex::open(&store)?;
+        Ok(())
+    }
+
+    #[test]
+    fn closing_the_owner_releases_the_lock_even_if_a_descriptor_was_inherited()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+        let owner = StoreEvidenceIndex::open(&store)?;
+        let inherited = rustix::io::dup(&owner._directory_lock)?;
+        assert!(matches!(
+            StoreEvidenceIndex::open(&store),
+            Err(IndexPublicationError::InitializationBusy)
+        ));
+        drop(owner);
+        let second = StoreEvidenceIndex::open(&store)?;
+        drop(inherited);
+        drop(second);
+        Ok(())
+    }
+
+    #[test]
+    fn bootstrap_failure_never_exposes_a_placeholder_and_retry_is_safe()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+        let deadline = OperationDeadline::default();
+        let lock = PreparedDatabase::lock_index(&store)?;
+        let directory = store.index_directory()?;
+        assert!(matches!(
+            PreparedDatabase::prepare_locked(&store, lock, &deadline, || Err(
+                IndexPublicationError::Busy
+            )),
+            Err(IndexPublicationError::Busy)
+        ));
+        let final_path = directory.join(DATABASE_NAME);
+        assert!(!final_path.exists());
+        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        let lock = PreparedDatabase::lock_index(&store)?;
+        assert!(matches!(
+            PreparedDatabase::prepare_locked(&store, lock, &deadline, || {
+                fs::write(&final_path, b"concurrent replacement").map_err(IndexPublicationError::Io)
+            }),
+            Err(IndexPublicationError::UnsafeDatabase)
+        ));
+        assert_eq!(fs::read(&final_path)?, b"concurrent replacement");
+        fs::rename(&final_path, root.join("preserved-replacement"))?;
+        let _owner = StoreEvidenceIndex::open(&store)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_sidecar_without_a_database_prevents_bootstrap_and_releases_ownership()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+        let directory = store.index_directory()?;
+        let sidecar = directory.join(ROLLBACK_JOURNAL_NAME);
+        fs::write(&sidecar, b"orphan journal")?;
+        let lock = PreparedDatabase::lock_index(&store)?;
+        let inherited = rustix::io::dup(&lock)?;
+        assert!(matches!(
+            PreparedDatabase::prepare_locked(
+                &store,
+                lock,
+                &OperationDeadline::default(),
+                || Ok(())
+            ),
+            Err(IndexPublicationError::UnsafeDatabase)
+        ));
+        assert!(!directory.join(DATABASE_NAME).exists());
+        assert_eq!(fs::read(&sidecar)?, b"orphan journal");
+        let acquired = PreparedDatabase::lock_index(&store)?;
+        drop(acquired);
+        drop(inherited);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hot_rollback_journal_is_refused_without_recovery() -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+        let source_path = root.join("source.sqlite");
+        let source = Connection::open(&source_path)?;
+        source.execute_batch(
+            "PRAGMA page_size = 1024; PRAGMA journal_mode = DELETE; PRAGMA cache_size = 7;
+             CREATE TABLE fixture (payload BLOB);
+             WITH RECURSIVE inputs(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM inputs WHERE i < 128)
+             INSERT INTO fixture SELECT zeroblob(800) FROM inputs;",
+        )?;
+        let clean = fs::read(&source_path)?;
+        source.execute_batch("BEGIN IMMEDIATE; UPDATE fixture SET payload = randomblob(800)")?;
+        let spilled = fs::read(&source_path)?;
+        let journal = fs::read(root.join("source.sqlite-journal"))?;
+        // Verify that the copied fixture includes spilled, uncommitted pages
+        // and a complete rollback header, rather than a cold journal.
+        assert_ne!(spilled, clean);
+        assert_eq!(
+            journal.get(..8),
+            Some([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7].as_slice())
+        );
+        source.execute_batch("ROLLBACK")?;
+        let directory = store.index_directory()?;
+        let database_path = directory.join(DATABASE_NAME);
+        let journal_path = directory.join(ROLLBACK_JOURNAL_NAME);
+        for (path, bytes) in [(&database_path, &spilled), (&journal_path, &journal)] {
+            fs::write(path, bytes)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        assert!(matches!(
+            StoreEvidenceIndex::open(&store),
+            Err(IndexPublicationError::Runtime(
+                RuntimeAdmissionError::JournalMode(_)
+            ))
+        ));
+        assert_eq!(fs::read(database_path)?, spilled);
+        assert_eq!(fs::read(journal_path)?, journal);
+        assert_eq!(fs::read_dir(directory)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_refusal_leaves_a_new_or_live_wal_store_unchanged() -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+        let directory = store.index_directory()?;
+        let reject = || {
+            StoreEvidenceIndex::open_with_identity(&store, || {
+                Ok(("unrecognized".into(), "unrecognized".into(), true, false))
+            })
+        };
+        assert!(matches!(
+            reject(),
+            Err(IndexPublicationError::Runtime(
+                RuntimeAdmissionError::Runtime
+            ))
+        ));
+        assert!(fs::read_dir(&directory)?.next().is_none());
+
+        let owner = StoreEvidenceIndex::open(&store)?;
+        assert!(fs::metadata(directory.join("evidence.sqlite3-wal"))?.len() > 0);
+        drop(owner);
+        let capture = || -> std::io::Result<std::collections::BTreeMap<_, _>> {
+            fs::read_dir(&directory)?
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok((entry.file_name(), fs::read(entry.path())?))
+                })
+                .collect()
+        };
+        let before = capture()?;
+        assert!(
+            before
+                .get(std::ffi::OsStr::new("evidence.sqlite3-wal"))
+                .is_some_and(|wal| !wal.is_empty())
+        );
+        assert!(matches!(
+            reject(),
+            Err(IndexPublicationError::Runtime(
+                RuntimeAdmissionError::Runtime
+            ))
+        ));
+        assert_eq!(capture()?, before);
+        Ok(())
+    }
+
+    #[test]
     fn replaced_index_directory_receives_no_database() -> Result<(), Box<dyn Error>> {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().canonicalize()?;
         let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
         let directory = store.index_directory()?;
-        let prepared = PreparedDatabase::prepare(&store)?;
+        let prepared = PreparedDatabase::prepare(&store, &OperationDeadline::default())?;
         assert!(matches!(
             StoreEvidenceIndex::open(&store),
             Err(IndexPublicationError::InitializationBusy)
@@ -569,14 +1067,14 @@ mod tests {
         fs::rename(&directory, &parked)?;
         fs::DirBuilder::new().mode(0o700).create(&directory)?;
         assert!(matches!(
-            prepared.open(),
+            prepared.open(OperationDeadline::default()),
             Err(IndexPublicationError::Store(
                 StoreRootError::NamespaceChanged
             ))
         ));
         assert!(fs::read_dir(&directory)?.next().is_none());
         let original = fs::metadata(parked.join(DATABASE_NAME))?;
-        assert_eq!(original.len(), 0);
+        assert!(original.len() > 0);
         assert_eq!(original.permissions().mode() & 0o777, 0o600);
         Ok(())
     }
@@ -655,8 +1153,9 @@ mod tests {
                 .index
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            verify_schema(&transaction).map_err(IndexPublicationError::Schema)?;
-            let receipt = insert_reference(&transaction, reference)?;
+            verify_schema(&transaction).map_err(IndexPublicationError::from)?;
+            let classification = classify_attempt(&transaction, reference)?;
+            let receipt = insert_reference(&transaction, reference, classification)?;
             transaction.commit().map_err(IndexPublicationError::from)?;
             Ok::<_, IndexPublicationError>(receipt)
         };
@@ -707,6 +1206,69 @@ mod tests {
     }
 
     #[test]
+    fn a_large_attempt_keeps_alternate_conflict_and_incomplete_results_distinct()
+    -> Result<(), Box<dyn Error>> {
+        let index = SqliteEvidenceIndex::initialize(Connection::open_in_memory()?)?;
+        let conn = &index.connection;
+        let lineage = EvidenceLineage::from_parts(EvidenceLineageParts {
+            plan: Some(PlanId::new("fixture.plan")?),
+            campaign: Some(CampaignId::new("fixture.campaign")?),
+            run: Some(RunId::new("fixture.run")?),
+            logical_case: Some(LogicalCaseId::new("fixture.case")?),
+            attempt: Some(AttemptId::new("fixture.attempt")?),
+        })?;
+        let reference = ImportReference {
+            raw: RawObjectDigest::hash_content(b"new encoding"),
+            semantic: SemanticEvidenceDigest::hash_content(b"same assertion"),
+            byte_length: 12,
+            subject: b"subject",
+            lineage: &lineage,
+            specification: Sha256Digest::hash_content(b"specification"),
+            policy: Sha256Digest::hash_content(b"policy"),
+        };
+        conn.execute(
+            "INSERT INTO execution_attempts VALUES
+             (1, ?1, 'fixture.plan', 'fixture.campaign', 'fixture.run', 'fixture.case', 'fixture.attempt')",
+            [reference.subject],
+        )?;
+        conn.execute_batch(
+            "WITH RECURSIVE seeds(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM seeds WHERE id < 256)
+             INSERT INTO raw_objects SELECT unhex(printf('%064x', id)), 12 FROM seeds;",
+        )?;
+        let semantic = reference.semantic.as_digest();
+        conn.execute(
+            "INSERT INTO semantic_objects VALUES (?1)",
+            [semantic.as_bytes()],
+        )?;
+        conn.execute(
+            "INSERT INTO evidence_originals SELECT digest, ?1 FROM raw_objects",
+            [semantic.as_bytes()],
+        )?;
+        conn.execute_batch(
+            "INSERT INTO committed_evidence SELECT 1, raw_digest FROM evidence_originals",
+        )?;
+        let observed = classify_attempt(conn, &reference)?;
+        assert!(observed.has_alternate);
+        assert!(!observed.conflicted);
+        conn.execute_batch(
+            "INSERT INTO semantic_objects VALUES (zeroblob(32));
+             UPDATE evidence_originals SET semantic_digest = zeroblob(32)
+             WHERE raw_digest = unhex(printf('%064x', 256));",
+        )?;
+        let observed = classify_attempt(conn, &reference)?;
+        assert!(observed.has_alternate && observed.conflicted);
+        conn.pragma_update(None, "foreign_keys", false)?;
+        conn.execute_batch(
+            "DELETE FROM evidence_originals WHERE raw_digest = unhex(printf('%064x', 128))",
+        )?;
+        assert!(matches!(
+            classify_attempt(conn, &reference),
+            Err(IndexPublicationError::IncompleteReference)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn interruption_before_commit_leaves_only_an_unindexed_original() -> Result<(), Box<dyn Error>>
     {
         let directory = tempfile::tempdir()?;
@@ -741,7 +1303,8 @@ mod tests {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_schema(&transaction)?;
-        insert_reference(&transaction, &reference)?;
+        let classification = classify_attempt(&transaction, &reference)?;
+        insert_reference(&transaction, &reference, classification)?;
         let pending: i64 =
             transaction.query_row("SELECT count(*) FROM main.committed_evidence", [], |row| {
                 row.get(0)

@@ -185,6 +185,17 @@ impl Error for SupportingRecordError {
     }
 }
 
+impl From<super::IndexSchemaError> for SupportingRecordError {
+    fn from(error: super::IndexSchemaError) -> Self {
+        match &error {
+            super::IndexSchemaError::Sqlite(sqlite) if super::contention::is_busy(sqlite) => {
+                Self::Index(IndexPublicationError::Busy)
+            }
+            _ => Self::Index(IndexPublicationError::Schema(error)),
+        }
+    }
+}
+
 impl From<IndexPublicationError> for SupportingRecordError {
     fn from(error: IndexPublicationError) -> Self {
         Self::Index(error)
@@ -232,6 +243,7 @@ impl StoreEvidenceIndex<'_> {
         expected: &SupportingRecordExpectation<'_>,
     ) -> Result<bool, SupportingRecordError> {
         let store = self.store;
+        let _deadline = self.deadline.start(self.busy_budget().duration());
         if !same_store(store, installed.store())? {
             return Err(IndexPublicationError::ForeignStore.into());
         }
@@ -250,7 +262,7 @@ impl StoreEvidenceIndex<'_> {
             .index
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_schema(&transaction).map_err(IndexPublicationError::Schema)?;
+        verify_schema(&transaction).map_err(SupportingRecordError::from)?;
         let inserted = match indexed_length(&transaction, key, raw)? {
             Some(existing) if existing == length => false,
             Some(_) => return Err(IndexPublicationError::MetadataConflict.into()),
@@ -285,6 +297,7 @@ impl StoreEvidenceIndex<'_> {
         expected: &SupportingRecordExpectation<'_>,
         limit: NonZeroUsize,
     ) -> Result<RawEvidenceObject, SupportingRecordError> {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
         let key = expected.key()?;
         let store = self.store;
         check_current_database(store, &self.database, &self.index.connection)?;
@@ -292,7 +305,7 @@ impl StoreEvidenceIndex<'_> {
             .index
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        verify_schema(&transaction).map_err(IndexPublicationError::Schema)?;
+        verify_schema(&transaction).map_err(SupportingRecordError::from)?;
         let length = indexed_length(&transaction, key, raw.as_digest())?
             .ok_or(SupportingRecordError::MissingReference)?;
         let length = usize::try_from(length)

@@ -74,6 +74,19 @@ impl Error for InstallError {
 ///
 /// The handle establishes original-byte availability for later index
 /// operations. It carries no semantic or independent verification authority.
+/// One observation of an installed original's directory entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OriginalFingerprint {
+    device: u64,
+    inode: u64,
+    length: u64,
+    links: u64,
+    mode: u32,
+    changed: (i64, i64),
+    modified: (i64, i64),
+}
+
+/// A durably installed original that stays tied to its retained store.
 pub struct InstalledEvidenceObject<'a> {
     store: &'a StoreRoots,
     digest: RawObjectDigest,
@@ -115,6 +128,34 @@ impl<'a> InstalledEvidenceObject<'a> {
         } else {
             Err(InstallError::Collision)
         }
+    }
+
+    /// Observes the installed entry as it is now: identity, length, mode,
+    /// link count and change and modification times. Comparing two
+    /// fingerprints of the same entry detects any write, rename or permission
+    /// change between them without reading the bytes again.
+    pub(in crate::storage) fn fingerprint(&self) -> Result<OriginalFingerprint, InstallError> {
+        let metadata = self.file.metadata().map_err(InstallError::Io)?;
+        require_private_object(&metadata)?;
+        Ok(OriginalFingerprint {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            links: metadata.nlink(),
+            mode: metadata.mode(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+        })
+    }
+
+    /// Whether the installed entry is exactly as it was when `earlier` was
+    /// observed. The published name is checked at the same time.
+    pub(in crate::storage) fn is_unchanged(
+        &self,
+        earlier: OriginalFingerprint,
+    ) -> Result<bool, InstallError> {
+        self.check_published_name()?;
+        Ok(self.fingerprint()? == earlier)
     }
 
     pub(in crate::storage) fn check_published_name(&self) -> Result<(), InstallError> {
