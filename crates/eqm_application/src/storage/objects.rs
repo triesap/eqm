@@ -16,7 +16,8 @@ pub(in crate::storage) use install::OriginalFingerprint;
 pub use install::{InstallError, InstalledEvidenceObject, install_staged_evidence_object};
 pub(in crate::storage) use install::{read_installed_original, read_installed_original_named};
 pub(in crate::storage) use install::{
-    read_installed_original_with_exact_budget, same_original_state,
+    read_installed_original_observed, read_installed_original_with_exact_budget,
+    same_original_state,
 };
 
 /// Bounded staging or validation failed before object publication.

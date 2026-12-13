@@ -855,6 +855,13 @@ impl CheckedEvidenceResultV2 {
         &self.record
     }
 
+    /// Returns the canonical subject of this checked record for index comparison.
+    pub fn canonical_subject_bytes(&self) -> Result<Vec<u8>, V2DtoError> {
+        let subject = crate::admission::subject(&self.record.subject)
+            .map_err(|_| V2DtoError::InvalidSubject)?;
+        canonical_evidence_subject_v2(&subject)
+    }
+
     /// Returns the exact original bytes, unchanged.
     #[must_use]
     pub fn raw_bytes(&self) -> &[u8] {

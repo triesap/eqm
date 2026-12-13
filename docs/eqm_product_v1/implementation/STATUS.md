@@ -249,7 +249,13 @@ and descriptor-bound reclaim in disposable storage. The owning and standard
 gates passed 264 and 1091 executions, respectively, followed by independent
 source and evidence acceptance. See the [S093 retention report](reports/S093.md).
 
-There are 93 numbered local acceptances. S094–S211 remain (118 unaccepted steps).
+S094 rebuilt a deleted disposable index from retained originals and a
+sealed recovery point. It preserved conflicts, campaign history and archive
+references and recovered missing pre-v5 coordinates. The owning and standard
+gates passed 269 and 1096 executions, respectively, followed by independent
+source and evidence acceptance. See the [S094 rebuild report](reports/S094.md).
+
+There are 94 numbered local acceptances. S095–S211 remain (117 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

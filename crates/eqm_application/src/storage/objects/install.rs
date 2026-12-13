@@ -198,15 +198,24 @@ pub(in crate::storage) fn read_installed_original_with_exact_budget(
     digest: Sha256Digest,
     length: NonZeroUsize,
 ) -> Result<Stat, InstallError> {
+    read_installed_original_observed(store, digest, length).map(|(_, state)| state)
+}
+
+/// Reads the exact verified bytes and the stable descriptor state of an original.
+pub(in crate::storage) fn read_installed_original_observed(
+    store: &StoreRoots,
+    digest: Sha256Digest,
+    length: NonZeroUsize,
+) -> Result<(RawEvidenceObject, Stat), InstallError> {
     let name = digest.to_string();
     let file = open_named_original(store, &name)?;
     let before = fstat(&file).map_err(filesystem_error)?;
-    read_named_original(store, &file, &name, digest, length, false)?;
+    let original = read_named_original(store, &file, &name, digest, length, false)?;
     let after = fstat(&file).map_err(filesystem_error)?;
     if !same_original_state(&before, &after) {
         return Err(InstallError::UnsafeEntry);
     }
-    Ok(after)
+    Ok((original, after))
 }
 
 pub(in crate::storage) fn same_original_state(left: &Stat, right: &Stat) -> bool {

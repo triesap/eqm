@@ -862,6 +862,23 @@ marker. Coordination covers the supported store owner and native lease
 participants.
 The operation has no default policy or automatic invocation.
 
+**DEV-035 S094 allocation:** Capture a bounded, deterministic binary recovery
+manifest from one exact v6 index snapshot. The local format has its own
+version and a closed list of ordered metadata relations, with no SQL or
+verification verdicts in the payload. Retain the exact manifest and record its
+digest independently in protected recovery custody while original objects
+remain protected and available. Restore only to an empty admitted index under
+native exclusion. Use the recorded digest, strict format and schema checks,
+bounded exact-name reads of all original bytes, and recomputed evidence
+identities before committing rows atomically. Verify existing subject and
+specification/policy coordinates against checked original evidence. Rebuild
+absent specification/policy coordinates for pre-v5 references as allocated in
+S089. Keep campaign, conflict,
+verification and archive reference relationships as recorded. Receipt bytes
+remain original inputs to separate replay and trust verification. A manifest
+only describes its captured generation. Required native durability and
+operator policy gates remain separate.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its

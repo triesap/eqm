@@ -279,7 +279,10 @@ fn validate_recorded_runs(connection: &Connection, plan: &PlanId) -> HistoryResu
 }
 
 /// Checks the recorded identifiers, receipts and campaign references for one plan.
-fn validate_recorded_history(connection: &Connection, plan: &PlanId) -> HistoryResult<()> {
+pub(super) fn validate_recorded_history(
+    connection: &Connection,
+    plan: &PlanId,
+) -> HistoryResult<()> {
     if plan_digest_of(connection, plan)?.is_none() {
         let has_history: bool = connection.query_row(
             "SELECT EXISTS (

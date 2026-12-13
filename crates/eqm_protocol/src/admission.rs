@@ -440,7 +440,9 @@ fn scope(dto: &ScopeSubjectV2Dto) -> Result<EvidenceScopeSubject, EvidenceAdmiss
     }
 }
 
-fn subject(dto: &EvidenceSubjectV2Dto) -> Result<EvidenceSubject, EvidenceAdmissionError> {
+pub(crate) fn subject(
+    dto: &EvidenceSubjectV2Dto,
+) -> Result<EvidenceSubject, EvidenceAdmissionError> {
     let repository: RepositoryIdentity = dto
         .repository
         .parse()

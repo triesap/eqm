@@ -20,7 +20,11 @@ An empty marker carries no original bytes to restore.
 
 ## Index rebuild
 
-Use the implemented bounded rebuild operation over retained immutable manifests/receipts in a disposable or protected destination. Validate versions and signed originals. Compare identities, campaign history, conflict records and decision references with the preserved source. Rebuilding discoverability must not mint trust or accept serialized verified flags. Promote a rebuilt index only after the recorded integrity checks pass.
+Before retiring an index, capture a recovery point with `StoreEvidenceIndex::capture_rebuild_manifest`. Set explicit row, manifest byte, original byte and directory entry limits. Preserve the exact returned bytes in protected recovery custody and record their raw-object digest independently. Retain the referenced immutable originals and verification material under the approved archive policy. Later index commits require a new capture to be included in the recovery point.
+
+With an admitted empty index in a protected or disposable destination, call `StoreEvidenceIndex::rebuild_from_manifest` with those bytes, the independently recorded digest and explicit limits. Retain the old index, if available, until comparison is complete. Rebuild checks the manifest version, index version, exact original names and digests, and evidence identity. Missing or changed originals and incompatible inputs leave the destination rows unchanged.
+
+Compare the recovered identities, campaign history, conflict records and available decision references with the retained recovery point. References recorded before specification and policy indexing recover both coordinates from their checked originals. Run separate historical verification against the original receipt and material bytes before claiming historical trust. Rebuild returns discoverability only. Promote the rebuilt index after applicable integrity, authority and native-host gates pass.
 
 ## Migration/restore
 

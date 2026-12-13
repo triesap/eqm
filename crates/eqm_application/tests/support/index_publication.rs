@@ -495,3 +495,229 @@ fn published_originals_form_consistent_snapshot_generations() -> Result<(), Box<
     ));
     Ok(())
 }
+
+#[test]
+fn retained_recovery_point_rebuilds_a_deleted_fixture_index() -> Result<(), Box<dyn Error>> {
+    use eqm_application::acquisition::{AcquisitionOutcome, AcquisitionReceipt};
+    use eqm_application::storage::sqlite::{
+        CheckpointMode, IndexRebuildError, IndexRebuildLimits, VerificationReceiptExpectation,
+    };
+    use eqm_domain::{
+        CampaignId, ObligationDigest, PlanId, RawObjectDigest, RunId, Sha256Digest,
+        TrustConfigurationDigest,
+    };
+    use eqm_engine::{VerificationBinding, VerificationObject};
+
+    let fixture = super::kind_fixture(EvidenceKind::Test)?;
+    let session = super::session_for(fixture.path())?;
+    let (mut value, expected) =
+        super::record_for_kind(&super::projections(&session)?, EvidenceKind::Test)?;
+    let passed = super::seal(value.clone())?;
+    let EvidencePayloadV2Dto::Test { execution } = &mut value.payload else {
+        return Err("expected test execution".into());
+    };
+    execution.attempts[0].outcome = "failed".to_owned();
+    execution.counts.passed = WireUint::new(0);
+    execution.counts.failed = WireUint::new(1);
+    let failed = super::seal(value)?;
+    let lineage = super::lineage()?;
+    let execution = super::execution()?;
+    let first = admit_evidence_bytes(passed.raw_bytes(), &lineage, &execution, &expected)?;
+    let second = admit_evidence_bytes(failed.raw_bytes(), &lineage, &execution, &expected)?;
+
+    let root = fixture.path().canonicalize()?;
+    let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+    let plan = PlanId::new("plan.release")?;
+    let campaign = CampaignId::new("campaign.signup")?;
+    let replacement = CampaignId::new("campaign.replacement")?;
+    let run = RunId::new("run.one")?;
+    let plan_digest = Sha256Digest::hash_content(b"approved plan fixture");
+    let trust_context = VerificationBinding {
+        object: VerificationObject::Evidence(first.semantic_identity()),
+        obligation: ObligationDigest::hash_content(b"required review fixture"),
+        subject: first.result().subject().clone(),
+        grouped_subjects: None,
+        trust_configuration: TrustConfigurationDigest::hash_content(b"trust fixture"),
+        evaluated_at: "2026-01-01T00:00:00Z".parse()?,
+    };
+    let receipt_expected = VerificationReceiptExpectation {
+        binding: &trust_context,
+        verifier: Sha256Digest::hash_content(b"verifier fixture"),
+    };
+    let receipt_bytes = br#"{"verified":true,"effective_trust":"signed_ci"}"#;
+    let material_bytes = b"original verification material";
+    let receipt_digest = RawObjectDigest::hash_content(receipt_bytes);
+    let material_digest = RawObjectDigest::hash_content(material_bytes).as_digest();
+    let archive = Sha256Digest::hash_content(b"recorded decision archive");
+    let fixture_limit = NonZeroUsize::new(200_000).ok_or("fixture limits")?;
+    let limits = IndexRebuildLimits {
+        rows: fixture_limit,
+        manifest_bytes: fixture_limit,
+        original_bytes: fixture_limit,
+        directory_entries: fixture_limit,
+    };
+    let subject = canonical_evidence_subject_v2(first.result().subject())?;
+    let query = CoordinateQuery {
+        subject: Some(&subject),
+        ..Default::default()
+    };
+
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    for original in [&first, &second] {
+        let staged = stage_input(&store, &root.join("assertion"), original.raw_bytes())?;
+        let installed = install_staged_evidence_object(&staged)?;
+        writer.commit_original(&installed, original)?;
+    }
+    for (recorded_campaign, outcome) in [
+        (&campaign, AcquisitionOutcome::Failed),
+        (&replacement, AcquisitionOutcome::Completed),
+    ] {
+        writer.record_campaign_run(&plan, plan_digest, recorded_campaign, &run)?;
+        writer.record_worker_receipt(
+            &plan,
+            recorded_campaign,
+            &run,
+            &AcquisitionReceipt {
+                plan_digest,
+                outcome,
+            },
+        )?;
+    }
+    writer.record_campaign_supersession(&plan, &campaign, &replacement)?;
+    writer.select_campaign(&plan, &replacement)?;
+    {
+        let receipt = stage_input(&store, &root.join("receipt"), receipt_bytes)?;
+        let material = stage_input(&store, &root.join("material"), material_bytes)?;
+        let receipt = install_staged_evidence_object(&receipt)?;
+        let material = install_staged_evidence_object(&material)?;
+        assert!(writer.commit_verification_receipt(&receipt, &receipt_expected, &[&material])?);
+        assert!(writer.retain_archive_original(archive, &material)?);
+    }
+    let before = query_evidence(&mut writer, &query)?;
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|record| record.conflicted()));
+    let history = writer.campaign_history(&plan)?;
+    let complete_manifest = writer.capture_rebuild_manifest(limits)?;
+    assert!(writer.checkpoint(CheckpointMode::Truncate)?.complete());
+    drop(writer);
+
+    // An additive upgrade from v4 leaves earlier evidence without these coordinates.
+    let index = index_path(&root);
+    let connection = Connection::open(&index)?;
+    assert_eq!(
+        connection.execute(
+            "DELETE FROM main.evidence_coordinates WHERE raw_digest = ?1",
+            [first.raw_identity().as_digest().as_bytes()]
+        )?,
+        1
+    );
+    drop(connection);
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    let incomplete = query_evidence(&mut writer, &query)?;
+    assert!(
+        incomplete
+            .iter()
+            .any(|record| record.specification().is_none())
+    );
+    let manifest = writer.capture_rebuild_manifest(limits)?;
+    assert_ne!(manifest.digest(), complete_manifest.digest());
+    let durable_fixture = root.join("retained-manifest");
+    fs::write(&durable_fixture, manifest.bytes())?;
+    assert!(writer.checkpoint(CheckpointMode::Truncate)?.complete());
+    drop(writer);
+
+    for path in [
+        index.with_file_name("evidence.sqlite3-shm"),
+        index.with_file_name("evidence.sqlite3-wal"),
+    ] {
+        if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+    }
+    fs::remove_file(index)?;
+
+    let bytes = fs::read(durable_fixture)?;
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    assert!(query_evidence(&mut writer, &query)?.is_empty());
+    assert!(matches!(
+        writer.rebuild_from_manifest(&bytes, receipt_digest, limits),
+        Err(IndexRebuildError::ManifestDigest)
+    ));
+    let mut extra = bytes.clone();
+    extra.push(0);
+    assert!(matches!(
+        writer.rebuild_from_manifest(&extra, RawObjectDigest::hash_content(&extra), limits),
+        Err(IndexRebuildError::InvalidManifest)
+    ));
+    let one_byte = IndexRebuildLimits {
+        original_bytes: NonZeroUsize::MIN,
+        ..limits
+    };
+    assert!(matches!(
+        writer.rebuild_from_manifest(&bytes, manifest.digest(), one_byte),
+        Err(IndexRebuildError::LimitExceeded)
+    ));
+
+    // The final archive row must resolve even when every prior insert works.
+    let mut invalid_reference = bytes.clone();
+    let archive_raw_offset = invalid_reference.len() - 33;
+    let archive_raw = &mut invalid_reference[archive_raw_offset..][..32];
+    assert_eq!(archive_raw, material_digest.as_bytes());
+    archive_raw.fill(0);
+    assert!(matches!(
+        writer.rebuild_from_manifest(
+            &invalid_reference,
+            RawObjectDigest::hash_content(&invalid_reference),
+            limits
+        ),
+        Err(IndexRebuildError::Index(_))
+    ));
+    assert!(query_evidence(&mut writer, &query)?.is_empty());
+    assert!(matches!(
+        writer.campaign_history(&plan),
+        Err(CampaignHistoryError::UnknownPlan)
+    ));
+
+    let retained_material = root
+        .join(".eqm/store/objects")
+        .join(material_digest.to_string());
+    let parked = root.join("parked-material");
+    fs::rename(&retained_material, &parked)?;
+    assert!(
+        matches!(writer.rebuild_from_manifest(&bytes, manifest.digest(), limits), Err(IndexRebuildError::Original { digest, .. }) if digest == material_digest)
+    );
+    assert!(query_evidence(&mut writer, &query)?.is_empty());
+    assert!(matches!(
+        writer.campaign_history(&plan),
+        Err(CampaignHistoryError::UnknownPlan)
+    ));
+    fs::rename(parked, &retained_material)?;
+
+    writer.rebuild_from_manifest(&bytes, manifest.digest(), limits)?;
+    assert_eq!(writer.capture_rebuild_manifest(limits)?, complete_manifest);
+    assert_eq!(query_evidence(&mut writer, &query)?, before);
+    assert_eq!(writer.campaign_history(&plan)?, history);
+    assert_eq!(writer.selected_campaign(&plan)?, Some(replacement));
+    assert!(writer.is_archive_protected(material_digest)?);
+    let receipt =
+        writer.read_verification_receipt(receipt_digest, &receipt_expected, fixture_limit)?;
+    assert_eq!(receipt.receipt().bytes(), receipt_bytes);
+    assert_eq!(receipt.material(), &[material_digest]);
+    assert_eq!(
+        writer
+            .read_verification_material(
+                material_digest,
+                receipt_digest,
+                &receipt_expected,
+                fixture_limit
+            )?
+            .bytes(),
+        material_bytes
+    );
+    assert_eq!(fs::read(retained_material)?, material_bytes);
+    assert!(matches!(
+        writer.rebuild_from_manifest(&bytes, manifest.digest(), limits),
+        Err(IndexRebuildError::DestinationNotEmpty)
+    ));
+    Ok(())
+}

@@ -73,7 +73,7 @@ impl LeasePolicy {
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct EpochMark {
+pub(super) struct EpochMark {
     seconds: i64,
     nanos: u32,
 }
@@ -89,7 +89,7 @@ impl EpochMark {
         })
     }
 
-    fn read(seconds: i64, nanos: i64) -> Result<Self, LeaseError> {
+    pub(super) fn read(seconds: i64, nanos: i64) -> Result<Self, LeaseError> {
         let nanos = u32::try_from(nanos)
             .ok()
             .filter(|nanos| *nanos < 1_000_000_000)
