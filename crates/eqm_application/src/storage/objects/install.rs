@@ -116,6 +116,18 @@ impl<'a> InstalledEvidenceObject<'a> {
             Err(InstallError::Collision)
         }
     }
+
+    pub(in crate::storage) fn check_published_name(&self) -> Result<(), InstallError> {
+        self.store
+            .publication_parents()
+            .map_err(InstallError::Store)?;
+        let name = self.digest.to_string();
+        if retains_name(&self.file, self.store.objects(), &name).map_err(filesystem_error)? {
+            Ok(())
+        } else {
+            Err(InstallError::UnsafeEntry)
+        }
+    }
 }
 
 fn filesystem_error(errno: Errno) -> InstallError {

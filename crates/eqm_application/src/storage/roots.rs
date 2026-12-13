@@ -103,6 +103,15 @@ impl StoreRoots {
         self.publication.check(self)
     }
 
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(super) fn index_directory(&self) -> Result<std::path::PathBuf, StoreRootError> {
+        self.publication.check(self)?;
+        Ok(self.publication.index_directory())
+    }
+
     /// Retained handle for the store directory.
     #[must_use]
     pub const fn root(&self) -> &File {

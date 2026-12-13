@@ -12,12 +12,13 @@
 
 use crate::{CanonicalSet, WireInt, WireUint};
 use eqm_domain::{
-    AdapterId, AttemptOutcome, DimensionId, EvidenceCounts, EvidenceKind, Facet, FullRequirementId,
-    HttpMethod, InventoryCompleteness, OccurrenceId, OwnerRef, ProducerRef, ProfileId,
-    ProviderConfigurationDigest, ProviderId, RawObjectDigest, ReleaseChannel, RepoPath,
-    RepositoryIdentity, Revision, SelectorText, SemanticEvidenceDigest, Sha256Digest, SourceCommit,
-    SubjectAssignment, SubjectManifest, SubjectManifestDigest, SurfaceId, SymbolicValueId,
-    TargetConfigurationDigest, TargetId, TrustLevel, UnitId, UtcInstantV2, V2_UTC_PATTERN,
+    AdapterId, AttemptOutcome, DimensionId, EvidenceCounts, EvidenceKind, EvidenceScopeSubject,
+    EvidenceSubject, Facet, FullRequirementId, HttpMethod, InventoryCompleteness, OccurrenceId,
+    OwnerRef, ProducerRef, ProfileId, ProviderConfigurationDigest, ProviderId, RawObjectDigest,
+    ReleaseChannel, RepoPath, RepositoryIdentity, Revision, SelectorText, SemanticEvidenceDigest,
+    Sha256Digest, SourceCommit, SubjectAssignment, SubjectManifest, SubjectManifestDigest,
+    SurfaceId, SymbolicValueId, TargetConfigurationDigest, TargetId, TrustLevel, UnitId,
+    UtcInstantV2, V2_UTC_PATTERN,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -393,6 +394,39 @@ impl EvidenceSubjectV2Dto {
         }
         Ok(())
     }
+}
+
+/// Encodes the exact typed evidence subject in the v2 canonical representation.
+/// This projection does not establish the subject's authority.
+pub fn canonical_evidence_subject_v2(subject: &EvidenceSubject) -> Result<Vec<u8>, V2DtoError> {
+    let scope = match subject.scope() {
+        EvidenceScopeSubject::Target(target) => ScopeSubjectV2Dto::Target {
+            target: target.as_str().to_owned(),
+        },
+        EvidenceScopeSubject::Provider(provider) => ScopeSubjectV2Dto::Provider {
+            provider: provider.as_str().to_owned(),
+        },
+        EvidenceScopeSubject::TargetSet(targets) => ScopeSubjectV2Dto::TargetSet {
+            targets: CanonicalSet::from_members(
+                targets
+                    .iter()
+                    .map(|target| target.as_str().to_owned())
+                    .collect(),
+            )
+            .map_err(|_| V2DtoError::InvalidSubject)?,
+        },
+    };
+    let view = EvidenceSubjectV2Dto {
+        repository: subject.repository().as_str().to_owned(),
+        repository_id_digest: subject.repository_id_digest().to_string(),
+        scope,
+        source_commit: subject.source_commit().as_str().to_owned(),
+        build_id: subject.build_id().map(|id| id.as_str().to_owned()),
+        artifact_digest: subject.artifact_digest().map(|digest| digest.to_string()),
+        target_configuration_digest: subject.target_configuration_digest().to_string(),
+    };
+    view.validate()?;
+    serde_json_canonicalizer::to_vec(&view).map_err(|_| V2DtoError::Json)
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Eq, PartialEq, Serialize)]

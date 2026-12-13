@@ -784,6 +784,21 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S083 allocation:** Bind the native writer to the selected store's
+private index file. Coordinate exclusive first creation through the retained
+directory descriptor. Open SQLite without creation or symlink following,
+and verify the retained name and SQLite's open file identity before schema
+work and reference publication. Require the installed original from the
+same store and the actual checked v2 admission for its exact bytes.
+Project the exact subject through the v2 canonical representation. Insert
+the raw, semantic, original mapping, exact attempt and committed reference
+inside one immediate transaction after verifying the current schema. Only
+commit returns a stored-reference receipt. Verify the transaction's
+visibility before rollback and after reopen, exercise the actual
+installed-original entry point, and verify that namespace replacement leaves
+the replacement untouched. Leave idempotent committed replay, durable
+conflict handling, snapshots, WAL tuning and recovery with their owning steps.
+
 **DEV-035 S082 allocation:** Initialize the index schema through an explicit
 SQLite connection and one immediate transaction. Use a dedicated application
 identifier and independent database version 1. Require UTF-8 and enforce

@@ -4,6 +4,17 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, config::DbCon
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod publication;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use publication::{CommittedEvidenceReference, IndexPublicationError, StoreEvidenceIndex};
+
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 
 /// The initial local index version, independent of evidence and result schemas.

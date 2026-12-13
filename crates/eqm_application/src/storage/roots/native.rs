@@ -61,6 +61,10 @@ pub(super) struct PublicationNamespace {
 }
 
 impl PublicationNamespace {
+    pub(super) fn index_directory(&self) -> PathBuf {
+        self.path.join("index")
+    }
+
     pub(super) fn check(&self, store: &StoreRoots) -> Result<&[File], StoreRootError> {
         let current =
             open_chain(&self.path, self.protected).map_err(|_| StoreRootError::NamespaceChanged)?;

@@ -43,6 +43,12 @@ use std::path::Path;
 
 const REPOSITORY: &str = "https://example.com/team/project";
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[path = "support/index_publication.rs"]
+mod index_publication;
 #[path = "support/storage_contract.rs"]
 mod storage_contract;
 
