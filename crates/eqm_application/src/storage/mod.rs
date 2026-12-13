@@ -16,6 +16,7 @@ use std::num::NonZeroUsize;
 
 mod roots;
 pub use roots::{StoreLocation, StoreRootError, StoreRoots, initialize_store_roots};
+pub mod sqlite;
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),

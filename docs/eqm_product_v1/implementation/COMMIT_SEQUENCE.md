@@ -784,6 +784,19 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S082 allocation:** Initialize the index schema through an explicit
+SQLite connection and one immediate transaction. Use a dedicated application
+identifier and independent database version 1. Require UTF-8 and enforce
+foreign key and CHECK constraints on each admitted connection. Initialize
+only an empty unmarked database, verify the known schema on
+reopen, and reject foreign, unsupported or inconsistent schemas without
+rewriting data. Use strict tables for raw objects, semantic assertions, the
+raw-to-semantic relation, exact subject plus five-part execution lineage,
+and committed relationships. Distinct raw transports may share a semantic
+identity. Conflicting claims can remain visible on one attempt. Store no
+verification flags. S083 onward retains reference publication, reads and
+native store opening and contention integration.
+
 **DEV-035 S081 allocation:** Publish the already-opened original into the
 same store under its canonical raw digest. Verify the staging name against
 the retained descriptor and publish atomically from that descriptor. Use

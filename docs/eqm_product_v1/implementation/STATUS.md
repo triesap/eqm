@@ -181,7 +181,11 @@ S081 verified no-clobber object installation and sync operations on macOS
 arm64 with APFS. Owning and standard checks passed 232 and 1010 executions,
 respectively. See the [S081 object installation report](reports/S081.md).
 
-There are 81 numbered local acceptances. S082–S211 remain (130 unaccepted steps).
+S082 accepted the versioned SQLite evidence index and its exact identity
+constraints. Owning and standard checks passed 189 and 1016 executions,
+respectively. See the [S082 index schema report](reports/S082.md).
+
+There are 82 numbered local acceptances. S083–S211 remain (129 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,
