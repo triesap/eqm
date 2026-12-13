@@ -784,6 +784,16 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S080 allocation:** Stage one explicit regular-file handle through
+a caller byte budget capped by the existing raw-evidence envelope. Read by
+offset, recheck the opened file for a length or metadata change, and derive
+the raw identity from the exact bounded bytes. Use the retained staging
+directory handle for exclusive temporary creation, validate the completed
+write, and retain the file handle and raw identity. Test growth, type and
+bound rejection, an incomplete write and preservation of exact bytes. Use
+the existing workspace getrandom pin for exclusive staging names. Durable
+installation and index visibility retain their original owning steps.
+
 **DEV-035 S079 allocation:** Select development storage at the explicit
 repository's `.eqm/store` and protected storage at a separately configured
 absolute root. Protected initialization checks the candidate repository and

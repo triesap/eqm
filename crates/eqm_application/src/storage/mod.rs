@@ -17,6 +17,17 @@ use std::num::NonZeroUsize;
 mod roots;
 pub use roots::{StoreLocation, StoreRootError, StoreRoots, initialize_store_roots};
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod objects;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use objects::{StageError, StagedEvidenceObject, stage_evidence_object};
+
 /// A store lookup could not return complete available material.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageError {
