@@ -124,6 +124,20 @@ pub struct ProfileValueDto {
 }
 
 impl ProfileValueDto {
+    pub(crate) fn valid_exact_context(values: &[Self]) -> bool {
+        values.iter().all(|item| {
+            ProfileId::new(item.profile.as_str()).is_ok()
+                && Revision::new(item.revision).is_ok()
+                && DimensionId::new(item.dimension.as_str()).is_ok()
+                && SymbolicValueId::new(item.value.as_str()).is_ok()
+        }) && values.windows(2).all(|pair| {
+            let [left, right] = [&pair[0], &pair[1]];
+            left < right
+                && (left.profile != right.profile
+                    || (left.revision == right.revision && left.dimension != right.dimension))
+        })
+    }
+
     /// Creates one exact known selected profile dimension record.
     #[must_use]
     pub fn from_parts(

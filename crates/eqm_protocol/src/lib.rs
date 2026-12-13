@@ -47,7 +47,10 @@ pub use evidence::{
     EvidenceSelectorDto, EvidenceSubjectDto, ExecutionPayloadDto, ScopeSubjectDto, TestResultDto,
 };
 pub use query_v2::*;
-pub use records::{ReleaseRecordDto, RuntimeFactDto, RuntimeFactsDto, RuntimeFactsDtoError};
+pub use records::{
+    MAX_RELEASE_RECORD_BYTES, ReleaseRecordDto, RuntimeFactDto, RuntimeFactsDto,
+    RuntimeFactsDtoError,
+};
 pub use report::{
     CommandIdentity, CommandResultDto, DiagnosticDto, EvaluationModeDto, InvocationContextDto,
     ProfileValueDto, ReportBuildError, ReportEnvelope, ResultSchema, SeverityDto,

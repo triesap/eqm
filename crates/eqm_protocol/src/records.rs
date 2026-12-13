@@ -6,8 +6,9 @@ use crate::{
     EvidenceSubjectDto, FactValueDto, ProfileValueDto, RELEASE_RECORD_SCHEMA, RUNTIME_FACTS_SCHEMA,
 };
 use eqm_domain::{
-    DimensionId, ProducerRef, ProviderId, RepositoryIdentity, SelectorText, Sha256Digest,
-    SourceCommit, SurfaceId, TargetId, TrustLevel, UtcInstant,
+    AppVersion, BuildNumber, DimensionId, ProducerRef, ProviderId, ReleaseChannel,
+    RepositoryIdentity, SelectorText, Sha256Digest, SourceCommit, SurfaceId, TargetId, TrustLevel,
+    UtcInstant,
 };
 use eqm_domain::{ReleaseRecord, RuntimeFact, RuntimeFactsSnapshot};
 use schemars::JsonSchema;
@@ -16,6 +17,8 @@ use serde_json::Value;
 
 const MAX_RUNTIME_FACTS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RUNTIME_FACTS: usize = 100_000;
+/// Byte limit for an exact v1 release-record original.
+pub const MAX_RELEASE_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +81,43 @@ impl From<&RuntimeFactsSnapshot> for RuntimeFactsDto {
 }
 
 impl RuntimeFactsDto {
+    /// Requires one typed revision and one value per profile dimension.
+    pub fn validate_profile_context(&self) -> Result<(), RuntimeFactsDtoError> {
+        if ProfileValueDto::valid_exact_context(&self.profile_values) {
+            Ok(())
+        } else {
+            Err(RuntimeFactsDtoError::InvalidOrdering)
+        }
+    }
+
+    /// Requires the canonical form covered by the facts digest to reproduce
+    /// the original numeric content exactly. JSON numbers that canonicalize
+    /// to a different value, such as integers beyond the exact range, have no
+    /// unambiguous digest identity. This does not change what `from_json`
+    /// parses.
+    pub fn require_exact_digest_identity(bytes: &[u8]) -> Result<(), RuntimeFactsDtoError> {
+        if bytes.len() > MAX_RUNTIME_FACTS_BYTES {
+            return Err(RuntimeFactsDtoError::TooLarge);
+        }
+        let mut original: Value =
+            crate::strict::parse_strict_limited(bytes, MAX_RUNTIME_FACTS_BYTES)
+                .map_err(|_| RuntimeFactsDtoError::Json)?;
+        original
+            .as_object_mut()
+            .ok_or(RuntimeFactsDtoError::Json)?
+            .remove("facts_digest");
+        let canonical =
+            serde_json_canonicalizer::to_vec(&original).map_err(|_| RuntimeFactsDtoError::Json)?;
+        let reparsed: Value =
+            serde_json::from_slice(&canonical).map_err(|_| RuntimeFactsDtoError::Json)?;
+        let exact = serde_json::to_vec(&original).map_err(|_| RuntimeFactsDtoError::Json)?;
+        if serde_json::to_vec(&reparsed).map_err(|_| RuntimeFactsDtoError::Json)? == exact {
+            Ok(())
+        } else {
+            Err(RuntimeFactsDtoError::AmbiguousDigest)
+        }
+    }
+
     /// Parses, bounds, and validates one immutable runtime-facts snapshot.
     pub fn from_json(bytes: &[u8]) -> Result<Self, RuntimeFactsDtoError> {
         if bytes.len() > MAX_RUNTIME_FACTS_BYTES {
@@ -225,6 +265,8 @@ pub enum RuntimeFactsDtoError {
     InvalidOrdering,
     /// A fact coordinate or value was invalid.
     InvalidFact,
+    /// The canonical form does not reproduce the original numbers exactly.
+    AmbiguousDigest,
 }
 
 impl std::fmt::Display for RuntimeFactsDtoError {
@@ -249,6 +291,39 @@ pub struct ReleaseRecordDto {
     pub producer: String,
     pub claimed_trust: String,
     pub record_digest: String,
+}
+
+impl ReleaseRecordDto {
+    /// Strictly decodes an exact v1 original and checks its canonical record digest.
+    /// The result retains a claim and does not establish verification.
+    pub fn decode(bytes: &[u8]) -> Result<(Self, ReleaseRecord), Box<dyn std::error::Error>> {
+        let dto: Self = crate::strict_from_slice_limited(bytes, MAX_RELEASE_RECORD_BYTES)?;
+        if dto.schema != RELEASE_RECORD_SCHEMA.to_string() {
+            return Err("release record schema mismatch".into());
+        }
+        let claimed: Sha256Digest = dto.record_digest.parse()?;
+        let mut value = crate::parse_strict_limited(bytes, MAX_RELEASE_RECORD_BYTES)?;
+        value
+            .as_object_mut()
+            .ok_or("release record object")?
+            .remove("record_digest");
+        if Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&value)?) != claimed {
+            return Err("release record digest mismatch".into());
+        }
+        let record = ReleaseRecord::new(
+            TargetId::new(dto.target.as_str())?,
+            AppVersion::new(dto.app_version.as_str())?,
+            BuildNumber::new(dto.build_number.as_str())?,
+            dto.source_commit.parse::<SourceCommit>()?,
+            dto.artifact_digest.parse()?,
+            dto.channel.parse::<ReleaseChannel>()?,
+            dto.released_at.parse()?,
+            dto.producer.parse::<ProducerRef>()?,
+            dto.claimed_trust.parse::<TrustLevel>()?,
+            claimed,
+        );
+        Ok((dto, record))
+    }
 }
 
 impl From<&ReleaseRecord> for ReleaseRecordDto {

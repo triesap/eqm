@@ -1,7 +1,9 @@
 # Implementation status
 
-DEV-035 in COMMIT_SEQUENCE.md governs active `pfc all`. Codex owns implementation,
-tests, planning and green local commits through all eligible S211 work.
+DEV-035 in COMMIT_SEQUENCE.md governs the active implementation sequence.
+Implementation, tests, planning and green local commits continue through all
+eligible S211 work. Every step requires an independent review that its
+implementer cannot supply.
 P04-R4B1/R4B2/R4C and S052-A/B/C are verified and accepted for allocated scope.
 S052 exact provider/scenario derivation, protected graph/map preparation and
 application/CLI consumption passed the standard gate: 839 workspace executions
@@ -202,7 +204,12 @@ S085 persisted exact campaign history, terminal receipts and recorded campaign
 selection. The owning and standard gates passed 207 and 1034 executions,
 respectively. See the [S085 campaign history report](reports/S085.md).
 
-There are 85 numbered local acceptances. S086–S211 remain (126 unaccepted steps).
+S086 stored exact runtime facts, candidate subject manifest and release record
+originals as subject-bound index references. The owning and standard gates
+passed 467 and 1037 executions, respectively. See the
+[S086 supporting records report](reports/S086.md).
+
+There are 86 numbered local acceptances. S087–S211 remain (125 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

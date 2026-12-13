@@ -399,34 +399,43 @@ impl EvidenceSubjectV2Dto {
 /// Encodes the exact typed evidence subject in the v2 canonical representation.
 /// This projection does not establish the subject's authority.
 pub fn canonical_evidence_subject_v2(subject: &EvidenceSubject) -> Result<Vec<u8>, V2DtoError> {
-    let scope = match subject.scope() {
-        EvidenceScopeSubject::Target(target) => ScopeSubjectV2Dto::Target {
-            target: target.as_str().to_owned(),
-        },
-        EvidenceScopeSubject::Provider(provider) => ScopeSubjectV2Dto::Provider {
-            provider: provider.as_str().to_owned(),
-        },
-        EvidenceScopeSubject::TargetSet(targets) => ScopeSubjectV2Dto::TargetSet {
-            targets: CanonicalSet::from_members(
-                targets
-                    .iter()
-                    .map(|target| target.as_str().to_owned())
-                    .collect(),
-            )
-            .map_err(|_| V2DtoError::InvalidSubject)?,
-        },
-    };
-    let view = EvidenceSubjectV2Dto {
-        repository: subject.repository().as_str().to_owned(),
-        repository_id_digest: subject.repository_id_digest().to_string(),
-        scope,
-        source_commit: subject.source_commit().as_str().to_owned(),
-        build_id: subject.build_id().map(|id| id.as_str().to_owned()),
-        artifact_digest: subject.artifact_digest().map(|digest| digest.to_string()),
-        target_configuration_digest: subject.target_configuration_digest().to_string(),
-    };
-    view.validate()?;
+    let view = EvidenceSubjectV2Dto::try_from(subject)?;
     serde_json_canonicalizer::to_vec(&view).map_err(|_| V2DtoError::Json)
+}
+
+impl TryFrom<&EvidenceSubject> for EvidenceSubjectV2Dto {
+    type Error = V2DtoError;
+
+    fn try_from(subject: &EvidenceSubject) -> Result<Self, Self::Error> {
+        let scope = match subject.scope() {
+            EvidenceScopeSubject::Target(target) => ScopeSubjectV2Dto::Target {
+                target: target.as_str().to_owned(),
+            },
+            EvidenceScopeSubject::Provider(provider) => ScopeSubjectV2Dto::Provider {
+                provider: provider.as_str().to_owned(),
+            },
+            EvidenceScopeSubject::TargetSet(targets) => ScopeSubjectV2Dto::TargetSet {
+                targets: CanonicalSet::from_members(
+                    targets
+                        .iter()
+                        .map(|target| target.as_str().to_owned())
+                        .collect(),
+                )
+                .map_err(|_| V2DtoError::InvalidSubject)?,
+            },
+        };
+        let view = Self {
+            repository: subject.repository().as_str().to_owned(),
+            repository_id_digest: subject.repository_id_digest().to_string(),
+            scope,
+            source_commit: subject.source_commit().as_str().to_owned(),
+            build_id: subject.build_id().map(|id| id.as_str().to_owned()),
+            artifact_digest: subject.artifact_digest().map(|digest| digest.to_string()),
+            target_configuration_digest: subject.target_configuration_digest().to_string(),
+        };
+        view.validate()?;
+        Ok(view)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Eq, PartialEq, Serialize)]
@@ -1574,12 +1583,13 @@ pub fn match_subjects(
             return Err(SubjectMatchError::MissingOccurrence(occurrence.clone()));
         }
     }
+    let expected_occurrences: BTreeSet<_> = expected
+        .occurrences
+        .keys()
+        .map(OccurrenceId::as_str)
+        .collect();
     for occurrence in actual.keys() {
-        if !expected
-            .occurrences
-            .keys()
-            .any(|key| key.as_str() == *occurrence)
-        {
+        if !expected_occurrences.contains(occurrence) {
             let occurrence =
                 OccurrenceId::new(*occurrence).map_err(|_| SubjectMatchError::InvalidRecord)?;
             return Err(SubjectMatchError::ExtraOccurrence(occurrence));

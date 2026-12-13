@@ -26,11 +26,21 @@ mod history;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use history::{CampaignHistoryError, RecordedCampaign, RecordedRun, RunState};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod supporting;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use supporting::{SupportingRecordError, SupportingRecordExpectation};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 
 /// The current local index version, independent of evidence and result schemas.
-pub const EVIDENCE_INDEX_VERSION: i32 = 2;
+pub const EVIDENCE_INDEX_VERSION: i32 = 3;
 
 // Keep each statement exact. Reopen checks it against SQLite's stored shape,
 // including constraints, before handing the connection to index operations.
@@ -375,6 +385,17 @@ fn objects(version: i32) -> Option<Vec<(&'static str, &'static str, &'static str
             objects.extend(APPEND_ONLY_HISTORY);
             Some(objects)
         }
+        3 => Some(vec![(
+            "table",
+            "supporting_originals",
+            "CREATE TABLE supporting_originals (
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 1 AND 4),
+    context_digest BLOB NOT NULL CHECK (length(context_digest) = 32),
+    record_digest BLOB NOT NULL CHECK (length(record_digest) = 32),
+    raw_digest BLOB NOT NULL REFERENCES raw_objects(digest),
+    PRIMARY KEY (kind, context_digest, record_digest, raw_digest)
+) STRICT, WITHOUT ROWID",
+        )]),
         _ => None,
     }
 }
@@ -713,6 +734,39 @@ mod tests {
         }
         drop(index);
         SqliteEvidenceIndex::initialize(Connection::open(&path)?)?.check_schema()?;
+        Ok(())
+    }
+
+    #[test]
+    fn version_two_campaign_survives_additive_supporting_record_upgrade()
+    -> Result<(), Box<dyn Error>> {
+        let old = Connection::open_in_memory()?;
+        old.pragma_update(None, "application_id", APPLICATION_ID)?;
+        old.pragma_update(None, "user_version", 2)?;
+        for (_, _, create) in all_objects(2).ok_or("version 2")? {
+            old.execute_batch(create)?;
+        }
+        let digest = [7_u8; 32];
+        old.execute(
+            "INSERT INTO main.acquisition_plans VALUES ('fixture.plan', ?1)",
+            [digest.as_slice()],
+        )?;
+        old.execute(
+            "INSERT INTO main.campaign_runs VALUES ('fixture.plan', 'fixture.campaign', 'fixture.run')",
+            [],
+        )?;
+        let index = SqliteEvidenceIndex::initialize(old)?;
+        let (runs, originals): (i64, i64) = index.connection.query_row(
+            "SELECT (SELECT count(*) FROM main.campaign_runs WHERE run = 'fixture.run'),
+                    (SELECT count(*) FROM main.supporting_originals)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((runs, originals), (1, 0));
+        assert_eq!(
+            header(&index.connection)?,
+            (APPLICATION_ID, EVIDENCE_INDEX_VERSION)
+        );
         Ok(())
     }
 

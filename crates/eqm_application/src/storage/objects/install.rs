@@ -130,6 +130,29 @@ impl<'a> InstalledEvidenceObject<'a> {
     }
 }
 
+pub(in crate::storage) fn read_installed_original(
+    store: &StoreRoots,
+    digest: RawObjectDigest,
+    length: NonZeroUsize,
+) -> Result<RawEvidenceObject, InstallError> {
+    store.publication_parents().map_err(InstallError::Store)?;
+    let name = digest.to_string();
+    let file = open_existing(store.objects(), &name)?;
+    require_device(
+        &file,
+        store.objects().metadata().map_err(InstallError::Io)?.dev(),
+    )?;
+    let original = read_existing(&file, length)?;
+    if original.digest() != digest {
+        return Err(InstallError::Collision);
+    }
+    store.publication_parents().map_err(InstallError::Store)?;
+    if !retains_name(&file, store.objects(), &name).map_err(filesystem_error)? {
+        return Err(InstallError::UnsafeEntry);
+    }
+    Ok(original)
+}
+
 fn filesystem_error(errno: Errno) -> InstallError {
     match errno {
         Errno::LOOP | Errno::NOTDIR | Errno::NOENT => InstallError::UnsafeEntry,

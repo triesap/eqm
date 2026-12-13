@@ -283,7 +283,10 @@ impl<'a> PreparedDatabase<'a> {
     }
 }
 
-fn same_store(left: &StoreRoots, right: &StoreRoots) -> Result<bool, IndexPublicationError> {
+pub(super) fn same_store(
+    left: &StoreRoots,
+    right: &StoreRoots,
+) -> Result<bool, IndexPublicationError> {
     for (a, b) in [
         (left.root(), right.root()),
         (left.objects(), right.objects()),
@@ -362,6 +365,26 @@ struct ImportReference<'a> {
     lineage: &'a EvidenceLineage,
 }
 
+pub(super) fn record_raw_object(
+    connection: &Connection,
+    raw: &[u8],
+    expected_length: i64,
+) -> Result<(), IndexPublicationError> {
+    connection.execute(
+        "INSERT INTO main.raw_objects VALUES (?1, ?2) ON CONFLICT(digest) DO NOTHING",
+        params![raw, expected_length],
+    )?;
+    let byte_length: i64 = connection.query_row(
+        "SELECT byte_length FROM main.raw_objects WHERE digest = ?1",
+        [raw],
+        |row| row.get(0),
+    )?;
+    if byte_length != expected_length {
+        return Err(IndexPublicationError::MetadataConflict);
+    }
+    Ok(())
+}
+
 fn insert_reference(
     transaction: &rusqlite::Transaction<'_>,
     reference: &ImportReference<'_>,
@@ -370,18 +393,7 @@ fn insert_reference(
     let raw = raw_digest.as_bytes().as_slice();
     let semantic_digest = reference.semantic.as_digest();
     let semantic = semantic_digest.as_bytes().as_slice();
-    transaction.execute(
-        "INSERT INTO main.raw_objects VALUES (?1, ?2) ON CONFLICT(digest) DO NOTHING",
-        params![raw, reference.byte_length],
-    )?;
-    let byte_length: i64 = transaction.query_row(
-        "SELECT byte_length FROM main.raw_objects WHERE digest = ?1",
-        [raw],
-        |row| row.get(0),
-    )?;
-    if byte_length != reference.byte_length {
-        return Err(IndexPublicationError::MetadataConflict);
-    }
+    record_raw_object(transaction, raw, reference.byte_length)?;
     transaction.execute(
         "INSERT INTO main.semantic_objects VALUES (?1) ON CONFLICT(digest) DO NOTHING",
         [semantic],

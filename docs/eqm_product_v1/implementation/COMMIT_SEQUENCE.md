@@ -784,6 +784,27 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S086 allocation:** Add an index version 3 relation for supporting
+records, keyed by exact family, typed subject or complete manifest context,
+semantic digest and raw digest. Retain original bytes in the existing object
+store and reuse the raw metadata relation. Admit explicitly selected v1/v2
+runtime facts, matched v2 candidate subject manifests and the existing v1
+release envelope through their strict bounded parsers. Also check typed v1
+profile values and forbid conflicting revisions and duplicate dimensions
+at the storage boundary. Match manifest occurrences with indexed membership.
+A v1 runtime original is admitted only when the canonical form covered by
+its facts digest reproduces its numeric content exactly, because JSON numbers
+beyond the exact range canonicalize to one value; the established v1 parser is
+unchanged.
+Every publication
+and retrieval matches the expected digest and independently supplied subject
+or occurrence context. The release tuple uses the existing release subject
+type. The subject manifest context is bound by its matched canonical digest.
+Keep alternate exact transports and make equal delivery idempotent. Lookup
+requires the exact raw reference and byte budget, validates the installed
+original and rechecks the expected context. Verification and snapshot
+authority remain with their owning steps.
+
 **DEV-035 S085 allocation:** Introduce additive index version 2. Initialization
 admits versions 1 and 2, verifies a version-1 index against its exact tables
 and upgrades it inside the initialization transaction by creating only the new

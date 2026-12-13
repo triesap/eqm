@@ -5,8 +5,7 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use eqm_domain::{
-    AppVersion, BuildNumber, DurationMillis, ProducerRef, ReleaseChannel, ReleaseRecord, RepoPath,
-    Sha256Digest, SourceCommit, TargetId, TrustLevel, UtcInstant,
+    DurationMillis, ReleaseRecord, RepoPath, Sha256Digest, TargetId, TrustLevel, UtcInstant,
 };
 use eqm_engine::{
     CoverageStatus, EvidenceOutcome, FacetEvaluationInput, FacetStatus, FreshnessStatus,
@@ -19,6 +18,7 @@ use eqm_protocol::{
     InvocationContextDto, ReleaseCheckResultDto, ReleaseRecordDto, ReportEnvelope, RuntimeFactsDto,
     ScopeSubjectDto,
 };
+#[cfg(test)]
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -26,9 +26,6 @@ use std::fs;
 use std::path::Path;
 #[cfg(test)]
 use std::process::Command;
-
-/// Established release-record ingress bound; every strict parse uses it.
-const RELEASE_RECORD_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Evaluates one exact release record against current policy and prepared evidence.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -316,35 +313,7 @@ fn read_release_record(
     let relative = RepoPath::new(path)?;
     let absolute = session.repository_root().join(relative.as_str());
     let bytes = confined_bytes(session, &absolute)?;
-    // RF07: the strict parse must honor the same established 16 MiB bound as the
-    // confined read, not the smaller default protocol bound.
-    let dto: ReleaseRecordDto =
-        eqm_protocol::strict_from_slice_limited(&bytes, RELEASE_RECORD_MAX_BYTES)?;
-    if dto.schema != eqm_protocol::RELEASE_RECORD_SCHEMA.to_string() {
-        return Err("release record schema mismatch".into());
-    }
-    let claimed: Sha256Digest = dto.record_digest.parse()?;
-    let mut value: Value = eqm_protocol::parse_strict_limited(&bytes, RELEASE_RECORD_MAX_BYTES)?;
-    value
-        .as_object_mut()
-        .ok_or("release record object")?
-        .remove("record_digest");
-    if Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&value)?) != claimed {
-        return Err("release record digest mismatch".into());
-    }
-    let record = ReleaseRecord::new(
-        TargetId::new(dto.target.as_str())?,
-        AppVersion::new(dto.app_version.as_str())?,
-        BuildNumber::new(dto.build_number.as_str())?,
-        dto.source_commit.parse::<SourceCommit>()?,
-        dto.artifact_digest.parse()?,
-        dto.channel.parse::<ReleaseChannel>()?,
-        dto.released_at.parse()?,
-        dto.producer.parse::<ProducerRef>()?,
-        dto.claimed_trust.parse::<TrustLevel>()?,
-        claimed,
-    );
-    Ok((dto, record))
+    ReleaseRecordDto::decode(&bytes)
 }
 
 fn read_evidence_set(session: &PreparedSession) -> Result<Vec<EvidenceResultDto>, Box<dyn Error>> {
@@ -695,7 +664,7 @@ fn confined_bytes(session: &PreparedSession, path: &Path) -> Result<Vec<u8>, Box
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
-        || metadata.len() > RELEASE_RECORD_MAX_BYTES as u64
+        || metadata.len() > eqm_protocol::MAX_RELEASE_RECORD_BYTES as u64
     {
         return Err("input must be a bounded regular file".into());
     }
