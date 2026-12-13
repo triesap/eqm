@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S085",
+ "next_step": "S086",
  "implementation": "in_progress",
- "local_verification": "S084_allocated_accepted_Rust1.99_owning245_standard1016workspace_plus7endtoend;84_numbered_accepted;whole_MVP_incomplete",
+ "local_verification": "S085_allocated_accepted_Rust1.99_owning207_standard1027workspace_plus7endtoend;85_numbered_accepted;whole_MVP_incomplete",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2224,7 +2224,7 @@
   {
    "id": "S084",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "a62c3ba092547ca519b3594a25de173021eb344c",
    "report": "implementation/reports/S084.md",
    "verification": [
     "cargo fmt --all --check",
@@ -2243,11 +2243,23 @@
   },
   {
    "id": "S085",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S085.md",
+   "verification": [
+    "cargo fmt --all --check",
+    "cargo check --workspace --all-targets --locked",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo test --locked -p eqm_application --lib storage::sqlite::",
+    "cargo test --locked -p eqm_application --test admission_provenance index_publication::",
+    "cargo test --all-targets --locked -p eqm_application",
+    "cargo xtask check",
+    "independent local source/evidence review",
+    "package structure and git diff --check"
+   ],
+   "baseline_exceptions": [],
+   "implementation_status": "implemented",
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S086",
@@ -3590,7 +3602,7 @@
   "limits": "Approval settles recommended direction; it does not supply undisclosed product repositories, business policies, operational identities or access. Optional embedding remains inactive; publication/deployment and live enforcement remain separately authorized."
  },
  "next_cycle": "EQM-P06",
- "active_step": "S085",
+ "active_step": "S086",
  "cycles": [
   {
    "id": "EQM-P01",
@@ -3652,10 +3664,10 @@
    "first_step": "S077",
    "last_step": "S096",
    "status": "in_progress",
-   "completed_steps": 8,
+   "completed_steps": 9,
    "total_steps": 20,
-   "accepted_steps": 8,
-   "next_step": "S085"
+   "accepted_steps": 9,
+   "next_step": "S086"
   },
   {
    "id": "EQM-P07",

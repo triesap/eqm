@@ -198,7 +198,11 @@ Owning and standard checks passed 245 and 1023 executions, respectively.
 Linux cross-compilation and native execution were unverified for this step.
 See the [S084 replay report](reports/S084.md).
 
-There are 84 numbered local acceptances. S085–S211 remain (127 unaccepted steps).
+S085 persisted exact campaign history, terminal receipts and recorded campaign
+selection. The owning and standard gates passed 207 and 1034 executions,
+respectively. See the [S085 campaign history report](reports/S085.md).
+
+There are 85 numbered local acceptances. S086–S211 remain (126 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

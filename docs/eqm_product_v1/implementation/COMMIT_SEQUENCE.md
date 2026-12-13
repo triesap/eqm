@@ -784,6 +784,47 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S085 allocation:** Introduce additive index version 2. Initialization
+admits versions 1 and 2, verifies a version-1 index against its exact tables
+and upgrades it inside the initialization transaction by creating only the new
+tables and triggers. No existing row is rewritten, and a newer version still
+rejects explicitly. Version 2 adds acquisition plans with their exact plan
+digest, started campaign runs, terminal worker receipts keyed by plan,
+campaign and run, directed campaign supersessions and one explicitly selected
+campaign per plan. A receipt carries the executed plan digest, which must equal
+the recorded plan digest, requires its started run and is immutable once
+terminal. Supersession requires recorded runs of both campaigns under the plan
+and rejects a relation to a campaign without a started run, and one that closes
+a cycle, exactly and without a depth bound; schema triggers refuse both and a
+selection without a started run. The plan's current selection cannot be
+superseded. Selection requires a recorded, unsuperseded campaign. A stored
+selection that no longer names a recorded, unsuperseded campaign is a corrupt
+record: it is not returned as state and a later selection cannot overwrite it.
+Every reference rule is a schema trigger, so it does not depend on a
+connection's foreign-key setting: a run, receipt or supersession must name a
+recorded plan, and a receipt or selection must name a started run. Plans, runs,
+receipts and supersessions are append-only in the schema: an existing row can
+be neither replaced, updated nor deleted, and the API inserts a row only when
+that row is absent. Only the current selection changes, again only to a
+campaign with a started run under its plan that is not superseded. The
+schema also refuses superseding the plan's current selection, moving a
+plan's selection row to another plan and deleting a selection. These schema
+rules bind every writer that keeps trigger execution and CHECK enforcement
+enabled. Before a history operation, reject dependent rows for an absent
+plan and reject any stored supersession whose endpoints lack started runs
+under that plan. Validate recorded identifiers and receipt outcomes when
+decoding the runs, reject receipts without a started run, and validate the
+stored selection before it can be used or overwritten. A
+connection that disables trigger execution or CHECK enforcement, or direct
+modification of the database file or schema, can store what the API would
+not. The listed checks fail closed on those inconsistencies. Index rebuild
+and general fault-injection coverage remain with their owning steps. History operations
+check the retained store and database identity as publication does. Every row is a recorded claim with validated references, not
+policy authority: current-campaign selection for evaluation still comes from
+protected policy authority. A run without a terminal receipt is unfinished,
+never a completed campaign. Supersession and selection neither remove nor hide
+earlier committed evidence references.
+
 **DEV-035 S084 allocation:** Keep the v1 index tables. The committed
 attempt/raw key makes exact delivery idempotent. Classify a new raw original
 as a new assertion or an alternate original of an already committed semantic

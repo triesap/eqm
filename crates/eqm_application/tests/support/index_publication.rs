@@ -1,6 +1,8 @@
 //! Actual v2 admission through object-first index publication.
 
-use eqm_application::storage::sqlite::{ImportDelivery, IndexPublicationError, StoreEvidenceIndex};
+use eqm_application::storage::sqlite::{
+    CampaignHistoryError, ImportDelivery, IndexPublicationError, RunState, StoreEvidenceIndex,
+};
 use eqm_application::{
     admit_evidence_bytes,
     storage::{
@@ -300,6 +302,89 @@ fn unresolvable_committed_reference_of_the_attempt_rejects_replay() -> Result<()
     ));
     drop(writer);
     assert_eq!(writer_reopen_counts(&root)?, (2, 1));
+    Ok(())
+}
+
+#[test]
+fn committed_references_survive_campaign_supersession_and_selection() -> Result<(), Box<dyn Error>>
+{
+    use eqm_application::acquisition::{AcquisitionOutcome, AcquisitionReceipt};
+    use eqm_domain::{CampaignId, PlanId, RunId, Sha256Digest};
+
+    let kind = EvidenceKind::Test;
+    let fixture = super::kind_fixture(kind)?;
+    let session = super::session_for(fixture.path())?;
+    let (value, expected) = super::record_for_kind(&super::projections(&session)?, kind)?;
+    let admitted = super::seal(value)?;
+    let lineage = super::lineage()?;
+    let execution = super::execution()?;
+    let first = admit_evidence_bytes(admitted.raw_bytes(), &lineage, &execution, &expected)?;
+    let plan = PlanId::new("plan.release")?;
+    let campaign = CampaignId::new("campaign.signup")?;
+    let later = CampaignId::new("campaign.later")?;
+    let run = RunId::new("run.one")?;
+    let digest = Sha256Digest::hash_content(b"approved plan bytes");
+
+    let root = fixture.path().canonicalize()?;
+    let input = root.join("selection-original");
+    let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+    let staged = stage_input(&store, &input, first.raw_bytes())?;
+    let installed = install_staged_evidence_object(&staged)?;
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    writer.record_campaign_run(&plan, digest, &campaign, &run)?;
+    let committed = writer.commit_original(&installed, &first)?;
+    assert_eq!(committed.delivery(), ImportDelivery::NewAssertion);
+    let receipt = |outcome| AcquisitionReceipt {
+        plan_digest: digest,
+        outcome,
+    };
+    writer.record_worker_receipt(&plan, &campaign, &run, &receipt(AcquisitionOutcome::Failed))?;
+    writer.record_campaign_run(&plan, digest, &later, &run)?;
+    writer.record_worker_receipt(&plan, &later, &run, &receipt(AcquisitionOutcome::Completed))?;
+    writer.record_campaign_supersession(&plan, &campaign, &later)?;
+    assert_eq!(writer.select_campaign(&plan, &later)?, None);
+    assert!(matches!(
+        writer.select_campaign(&plan, &campaign),
+        Err(CampaignHistoryError::Superseded)
+    ));
+    drop(writer);
+
+    let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+    let mut reopened = StoreEvidenceIndex::open(&store)?;
+    assert_eq!(reopened.selected_campaign(&plan)?, Some(later.clone()));
+    let history = reopened.campaign_history(&plan)?;
+    assert_eq!(history.len(), 2);
+    let position = |campaign: &CampaignId| {
+        history
+            .iter()
+            .position(|record| record.campaign() == campaign)
+            .ok_or("recorded campaign")
+    };
+    let superseded = position(&campaign)?;
+    let selected = position(&later)?;
+    assert!(history[superseded].superseded());
+    assert!(history[superseded].is_complete());
+    assert_eq!(
+        history[superseded].runs()[0].state(),
+        RunState::Terminal(AcquisitionOutcome::Failed)
+    );
+    assert!(!history[selected].superseded());
+    assert!(history[selected].is_complete());
+    let replayed = reopened.commit_original(&installed, &first)?;
+    assert_eq!(replayed.delivery(), ImportDelivery::ExactReplay);
+    drop(reopened);
+
+    let index = Connection::open(index_path(&root))?;
+    let retained: (i64, i64, i64, i64) = index.query_row(
+        "SELECT (SELECT count(*) FROM main.committed_evidence),
+                (SELECT count(*) FROM main.execution_attempts WHERE campaign = ?1),
+                (SELECT count(*) FROM main.campaign_supersessions),
+                (SELECT count(*) FROM main.worker_receipts)",
+        [campaign.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    assert_eq!(retained, (1, 1, 1, 2));
+    assert_eq!(installed.read_original()?.bytes(), first.raw_bytes());
     Ok(())
 }
 

@@ -16,11 +16,21 @@ mod publication;
 pub use publication::{
     CommittedEvidenceReference, ImportDelivery, IndexPublicationError, StoreEvidenceIndex,
 };
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod history;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use history::{CampaignHistoryError, RecordedCampaign, RecordedRun, RunState};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 
-/// The initial local index version, independent of evidence and result schemas.
-pub const EVIDENCE_INDEX_VERSION: i32 = 1;
+/// The current local index version, independent of evidence and result schemas.
+pub const EVIDENCE_INDEX_VERSION: i32 = 2;
 
 // Keep each statement exact. Reopen checks it against SQLite's stored shape,
 // including constraints, before handing the connection to index operations.
@@ -67,6 +77,314 @@ const V1_TABLES: [(&str, &str); 5] = [
 ) STRICT, WITHOUT ROWID",
     ),
 ];
+
+// Index version 2 adds recorded campaign history. Each level is additive:
+// an upgrade creates the next level's tables and never rewrites a row.
+/// Three triggers that make one recorded-history table append-only.
+///
+/// Rows that record what was delivered are never replaced, updated or
+/// deleted through the index, whatever conflict handling a writer uses. A
+/// writer can disable trigger execution for its own connection; that is
+/// treated as corruption of the index. Explicit retention is a separate,
+/// later operation.
+macro_rules! append_only_history {
+    ($table:literal, $key:literal) => {
+        (
+            (
+                "trigger",
+                concat!($table, "_rejects_replacement"),
+                concat!(
+                    "CREATE TRIGGER ",
+                    $table,
+                    "_rejects_replacement\nBEFORE INSERT ON ",
+                    $table,
+                    "\nBEGIN\n    SELECT RAISE(ABORT, 'recorded campaign history is immutable')\n    WHERE EXISTS (SELECT 1 FROM ",
+                    $table,
+                    " WHERE ",
+                    $key,
+                    ");\nEND"
+                ),
+            ),
+            (
+                "trigger",
+                concat!($table, "_rejects_update"),
+                concat!(
+                    "CREATE TRIGGER ",
+                    $table,
+                    "_rejects_update\nBEFORE UPDATE ON ",
+                    $table,
+                    "\nBEGIN\n    SELECT RAISE(ABORT, 'recorded campaign history is immutable');\nEND"
+                ),
+            ),
+            (
+                "trigger",
+                concat!($table, "_rejects_delete"),
+                concat!(
+                    "CREATE TRIGGER ",
+                    $table,
+                    "_rejects_delete\nBEFORE DELETE ON ",
+                    $table,
+                    "\nBEGIN\n    SELECT RAISE(ABORT, 'recorded campaign history is immutable');\nEND"
+                ),
+            ),
+        )
+    };
+}
+
+const APPEND_ONLY_HISTORY: [(&str, &str, &str); 12] = [
+    append_only_history!(
+        "acquisition_plans",
+        "plan = NEW.plan OR digest = NEW.digest"
+    )
+    .0,
+    append_only_history!(
+        "acquisition_plans",
+        "plan = NEW.plan OR digest = NEW.digest"
+    )
+    .1,
+    append_only_history!(
+        "acquisition_plans",
+        "plan = NEW.plan OR digest = NEW.digest"
+    )
+    .2,
+    append_only_history!(
+        "campaign_runs",
+        "plan = NEW.plan AND campaign = NEW.campaign AND run = NEW.run"
+    )
+    .0,
+    append_only_history!(
+        "campaign_runs",
+        "plan = NEW.plan AND campaign = NEW.campaign AND run = NEW.run"
+    )
+    .1,
+    append_only_history!(
+        "campaign_runs",
+        "plan = NEW.plan AND campaign = NEW.campaign AND run = NEW.run"
+    )
+    .2,
+    append_only_history!(
+        "worker_receipts",
+        "plan = NEW.plan AND campaign = NEW.campaign AND run = NEW.run"
+    )
+    .0,
+    append_only_history!(
+        "worker_receipts",
+        "plan = NEW.plan AND campaign = NEW.campaign AND run = NEW.run"
+    )
+    .1,
+    append_only_history!(
+        "worker_receipts",
+        "plan = NEW.plan AND campaign = NEW.campaign AND run = NEW.run"
+    )
+    .2,
+    append_only_history!(
+        "campaign_supersessions",
+        "plan = NEW.plan AND superseded = NEW.superseded AND replacement = NEW.replacement"
+    )
+    .0,
+    append_only_history!(
+        "campaign_supersessions",
+        "plan = NEW.plan AND superseded = NEW.superseded AND replacement = NEW.replacement"
+    )
+    .1,
+    append_only_history!(
+        "campaign_supersessions",
+        "plan = NEW.plan AND superseded = NEW.superseded AND replacement = NEW.replacement"
+    )
+    .2,
+];
+
+const V2_OBJECTS: [(&str, &str, &str); 14] = [
+    (
+        "table",
+        "acquisition_plans",
+        "CREATE TABLE acquisition_plans (
+    plan TEXT PRIMARY KEY CHECK (length(CAST(plan AS BLOB)) BETWEEN 1 AND 255),
+    digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32)
+) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
+        "campaign_runs",
+        "CREATE TABLE campaign_runs (
+    plan TEXT NOT NULL REFERENCES acquisition_plans(plan),
+    campaign TEXT NOT NULL CHECK (length(CAST(campaign AS BLOB)) BETWEEN 1 AND 255),
+    run TEXT NOT NULL CHECK (length(CAST(run AS BLOB)) BETWEEN 1 AND 255),
+    PRIMARY KEY (plan, campaign, run)
+) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
+        "worker_receipts",
+        "CREATE TABLE worker_receipts (
+    plan TEXT NOT NULL,
+    campaign TEXT NOT NULL,
+    run TEXT NOT NULL,
+    outcome INTEGER NOT NULL CHECK (outcome BETWEEN 1 AND 3),
+    PRIMARY KEY (plan, campaign, run),
+    FOREIGN KEY (plan, campaign, run) REFERENCES campaign_runs (plan, campaign, run)
+) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
+        "campaign_supersessions",
+        "CREATE TABLE campaign_supersessions (
+    plan TEXT NOT NULL REFERENCES acquisition_plans(plan),
+    superseded TEXT NOT NULL CHECK (length(CAST(superseded AS BLOB)) BETWEEN 1 AND 255),
+    replacement TEXT NOT NULL CHECK (length(CAST(replacement AS BLOB)) BETWEEN 1 AND 255),
+    CHECK (superseded <> replacement),
+    PRIMARY KEY (plan, superseded, replacement)
+) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
+        "campaign_selections",
+        "CREATE TABLE campaign_selections (
+    plan TEXT PRIMARY KEY REFERENCES acquisition_plans(plan),
+    campaign TEXT NOT NULL CHECK (length(CAST(campaign AS BLOB)) BETWEEN 1 AND 255)
+) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "trigger",
+        "campaign_supersession_relates_started_runs",
+        "CREATE TRIGGER campaign_supersession_relates_started_runs
+BEFORE INSERT ON campaign_supersessions
+BEGIN
+    SELECT RAISE(ABORT, 'superseded campaign has no started run')
+    WHERE NOT EXISTS (SELECT 1 FROM campaign_runs
+                      WHERE plan = NEW.plan AND campaign = NEW.superseded);
+    SELECT RAISE(ABORT, 'replacement campaign has no started run')
+    WHERE NOT EXISTS (SELECT 1 FROM campaign_runs
+                      WHERE plan = NEW.plan AND campaign = NEW.replacement);
+END",
+    ),
+    (
+        "trigger",
+        "campaign_run_has_plan",
+        "CREATE TRIGGER campaign_run_has_plan
+BEFORE INSERT ON campaign_runs
+BEGIN
+    SELECT RAISE(ABORT, 'campaign run names an unrecorded plan')
+    WHERE NOT EXISTS (SELECT 1 FROM acquisition_plans WHERE plan = NEW.plan);
+END",
+    ),
+    (
+        "trigger",
+        "worker_receipt_has_started_run",
+        "CREATE TRIGGER worker_receipt_has_started_run
+BEFORE INSERT ON worker_receipts
+BEGIN
+    SELECT RAISE(ABORT, 'worker receipt names a run that was not started')
+    WHERE NOT EXISTS (SELECT 1 FROM campaign_runs
+                      WHERE plan = NEW.plan AND campaign = NEW.campaign AND run = NEW.run);
+END",
+    ),
+    (
+        "trigger",
+        "campaign_supersession_has_plan",
+        "CREATE TRIGGER campaign_supersession_has_plan
+BEFORE INSERT ON campaign_supersessions
+BEGIN
+    SELECT RAISE(ABORT, 'campaign supersession names an unrecorded plan')
+    WHERE NOT EXISTS (SELECT 1 FROM acquisition_plans WHERE plan = NEW.plan);
+    SELECT RAISE(ABORT, 'superseded campaign is the current selection')
+    WHERE EXISTS (SELECT 1 FROM campaign_selections
+                  WHERE plan = NEW.plan AND campaign = NEW.superseded);
+END",
+    ),
+    (
+        "trigger",
+        "campaign_supersession_is_acyclic",
+        "CREATE TRIGGER campaign_supersession_is_acyclic
+BEFORE INSERT ON campaign_supersessions
+BEGIN
+    SELECT RAISE(ABORT, 'campaign supersession closes a cycle')
+    WHERE EXISTS (
+        WITH RECURSIVE chain(campaign) AS (
+            SELECT NEW.replacement
+            UNION
+            SELECT next.replacement
+            FROM campaign_supersessions AS next
+            JOIN chain ON next.superseded = chain.campaign
+            WHERE next.plan = NEW.plan
+        )
+        SELECT 1 FROM chain WHERE campaign = NEW.superseded
+    );
+END",
+    ),
+    (
+        "trigger",
+        "campaign_selection_is_current",
+        "CREATE TRIGGER campaign_selection_is_current
+BEFORE INSERT ON campaign_selections
+BEGIN
+    SELECT RAISE(ABORT, 'selected campaign has no started run')
+    WHERE NOT EXISTS (SELECT 1 FROM campaign_runs
+                      WHERE plan = NEW.plan AND campaign = NEW.campaign);
+    SELECT RAISE(ABORT, 'selected campaign is superseded')
+    WHERE EXISTS (SELECT 1 FROM campaign_supersessions
+                  WHERE plan = NEW.plan AND superseded = NEW.campaign);
+END",
+    ),
+    (
+        "trigger",
+        "campaign_selection_update_is_current",
+        "CREATE TRIGGER campaign_selection_update_is_current
+BEFORE UPDATE ON campaign_selections
+BEGIN
+    SELECT RAISE(ABORT, 'selected campaign has no started run')
+    WHERE NOT EXISTS (SELECT 1 FROM campaign_runs
+                      WHERE plan = NEW.plan AND campaign = NEW.campaign);
+    SELECT RAISE(ABORT, 'selected campaign is superseded')
+    WHERE EXISTS (SELECT 1 FROM campaign_supersessions
+                  WHERE plan = NEW.plan AND superseded = NEW.campaign);
+END",
+    ),
+    (
+        "trigger",
+        "campaign_selection_keeps_plan",
+        "CREATE TRIGGER campaign_selection_keeps_plan
+BEFORE UPDATE ON campaign_selections
+BEGIN
+    SELECT RAISE(ABORT, 'a plan keeps its selection row')
+    WHERE NEW.plan <> OLD.plan;
+END",
+    ),
+    (
+        "trigger",
+        "campaign_selection_is_not_deleted",
+        "CREATE TRIGGER campaign_selection_is_not_deleted
+BEFORE DELETE ON campaign_selections
+BEGIN
+    SELECT RAISE(ABORT, 'a plan keeps its selection row');
+END",
+    ),
+];
+
+/// Schema objects introduced by one index version: kind, name and exact SQL.
+fn objects(version: i32) -> Option<Vec<(&'static str, &'static str, &'static str)>> {
+    match version {
+        1 => Some(
+            V1_TABLES
+                .iter()
+                .map(|(name, sql)| ("table", *name, *sql))
+                .collect(),
+        ),
+        2 => {
+            let mut objects = V2_OBJECTS.to_vec();
+            objects.extend(APPEND_ONLY_HISTORY);
+            Some(objects)
+        }
+        _ => None,
+    }
+}
+
+/// Every schema object of an index version, from the first level to the named
+/// one.
+fn all_objects(version: i32) -> Option<Vec<(&'static str, &'static str, &'static str)>> {
+    let levels = (1..=version).map(objects).collect::<Option<Vec<_>>>()?;
+    Some(levels.into_iter().flatten().collect())
+}
 
 /// Why a connection could not be admitted to the versioned evidence index.
 #[derive(Debug)]
@@ -154,11 +472,15 @@ impl SqliteEvidenceIndex {
             if version != 0 || populated {
                 return Err(IndexSchemaError::UnmanagedDatabase);
             }
-            for (_, create) in V1_TABLES {
+            for (_, _, create) in all_objects(EVIDENCE_INDEX_VERSION)
+                .ok_or(IndexSchemaError::UnsupportedVersion(EVIDENCE_INDEX_VERSION))?
+            {
                 transaction.execute_batch(create)?;
             }
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
             transaction.pragma_update(None, "user_version", EVIDENCE_INDEX_VERSION)?;
+        } else if application == APPLICATION_ID && version != EVIDENCE_INDEX_VERSION {
+            upgrade(&transaction, version)?;
         }
         verify_schema(&transaction)?;
         transaction.commit()?;
@@ -198,16 +520,42 @@ fn verify_connection(connection: &Connection) -> Result<(), IndexSchemaError> {
     Ok(())
 }
 
+/// Upgrades an older owned index one additive level at a time.
+///
+/// Each existing level is verified against its own exact tables before the
+/// next level is created. A version outside the supported range or a schema
+/// that disagrees with its declared version leaves the index unchanged.
+fn upgrade(connection: &Connection, from: i32) -> Result<(), IndexSchemaError> {
+    if !(1..=EVIDENCE_INDEX_VERSION).contains(&from) {
+        return Err(IndexSchemaError::UnsupportedVersion(from));
+    }
+    for version in from..EVIDENCE_INDEX_VERSION {
+        verify_version(connection, version)?;
+        for (_, _, create) in
+            objects(version + 1).ok_or(IndexSchemaError::UnsupportedVersion(version + 1))?
+        {
+            connection.execute_batch(create)?;
+        }
+        connection.pragma_update(None, "user_version", version + 1)?;
+    }
+    Ok(())
+}
+
 fn verify_schema(connection: &Connection) -> Result<(), IndexSchemaError> {
+    verify_version(connection, EVIDENCE_INDEX_VERSION)
+}
+
+fn verify_version(connection: &Connection, version: i32) -> Result<(), IndexSchemaError> {
     verify_connection(connection)?;
-    let (application, version) = header(connection)?;
+    let (application, actual) = header(connection)?;
     if application != APPLICATION_ID {
         return Err(IndexSchemaError::ForeignApplication(application));
     }
-    if version != EVIDENCE_INDEX_VERSION {
-        return Err(IndexSchemaError::UnsupportedVersion(version));
+    if actual != version {
+        return Err(IndexSchemaError::UnsupportedVersion(actual));
     }
-    let expected_count = V1_TABLES.len() as i64;
+    let mut expected = all_objects(version).ok_or(IndexSchemaError::UnsupportedVersion(version))?;
+    let expected_count = expected.len() as i64;
     let object_count: i64 = connection.query_row(
         "SELECT count(*) FROM (
             SELECT 1 FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT ?1
@@ -218,11 +566,12 @@ fn verify_schema(connection: &Connection) -> Result<(), IndexSchemaError> {
     if object_count != expected_count {
         return Err(IndexSchemaError::SchemaMismatch);
     }
-    let mut table = connection
-        .prepare("SELECT type = 'table' AND sql = ?2 FROM main.sqlite_schema WHERE name = ?1")?;
-    for (name, expected) in V1_TABLES {
-        if table
-            .query_row(params![name, expected], |row| row.get(0))
+    let mut statement = connection
+        .prepare("SELECT type = ?2 AND sql = ?3 FROM main.sqlite_schema WHERE name = ?1")?;
+    expected.sort_unstable();
+    for (kind, name, expected) in expected {
+        if statement
+            .query_row(params![name, kind, expected], |row| row.get(0))
             .optional()?
             != Some(true)
         {
@@ -238,11 +587,189 @@ mod tests {
     use eqm_domain::{MAX_RAW_EVIDENCE_BYTES, PlanId, RawObjectDigest, SemanticEvidenceDigest};
     use rusqlite::ErrorCode;
 
+    type UpgradedRow = (
+        Vec<u8>,
+        i64,
+        Vec<u8>,
+        Vec<u8>,
+        String,
+        String,
+        String,
+        String,
+        String,
+    );
+
     fn assert_constraint(result: rusqlite::Result<usize>) {
         assert!(
             matches!(result, Err(rusqlite::Error::SqliteFailure(error, _))
                 if error.code == ErrorCode::ConstraintViolation)
         );
+    }
+
+    fn version_one_index(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
+        let old = Connection::open(path)?;
+        for (_, create) in V1_TABLES {
+            old.execute_batch(create)?;
+        }
+        old.pragma_update(None, "application_id", APPLICATION_ID)?;
+        old.pragma_update(None, "user_version", 1)?;
+        old.execute_batch(
+            "INSERT INTO main.raw_objects VALUES (X'0100000000000000000000000000000000000000000000000000000000000000', 1);
+             INSERT INTO main.semantic_objects VALUES (X'0200000000000000000000000000000000000000000000000000000000000000');
+             INSERT INTO main.evidence_originals VALUES (
+                 X'0100000000000000000000000000000000000000000000000000000000000000',
+                 X'0200000000000000000000000000000000000000000000000000000000000000');
+             INSERT INTO main.execution_attempts (subject, plan, campaign, run, logical_case, attempt)
+                 VALUES (X'7375626A656374', 'plan', 'campaign', 'run', 'case', 'attempt');
+             INSERT INTO main.committed_evidence VALUES (1,
+                 X'0100000000000000000000000000000000000000000000000000000000000000');",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn version_one_index_upgrades_additively_without_rewriting_rows() -> Result<(), Box<dyn Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("upgrade.sqlite3");
+        version_one_index(&path)?;
+        let index = SqliteEvidenceIndex::initialize(Connection::open(&path)?)?;
+        let connection = &index.connection;
+        assert_eq!(
+            header(connection)?,
+            (APPLICATION_ID, EVIDENCE_INDEX_VERSION)
+        );
+        let retained: [i64; 5] = connection.query_row(
+            "SELECT (SELECT count(*) FROM main.raw_objects),
+                    (SELECT count(*) FROM main.semantic_objects),
+                    (SELECT count(*) FROM main.evidence_originals),
+                    (SELECT count(*) FROM main.execution_attempts),
+                    (SELECT count(*) FROM main.committed_evidence)",
+            [],
+            |row| {
+                Ok([
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            },
+        )?;
+        assert_eq!(retained, [1; 5]);
+        let row: UpgradedRow = connection.query_row(
+            "SELECT objects.digest, objects.byte_length, originals.semantic_digest,
+                    attempts.subject, attempts.plan, attempts.campaign, attempts.run,
+                    attempts.logical_case, attempts.attempt
+             FROM main.committed_evidence AS reference
+             JOIN main.evidence_originals AS originals ON originals.raw_digest = reference.raw_digest
+             JOIN main.raw_objects AS objects ON objects.digest = originals.raw_digest
+             JOIN main.execution_attempts AS attempts ON attempts.id = reference.attempt_id",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )?;
+        let mut expected_raw = [0_u8; 32];
+        expected_raw[0] = 1;
+        let mut expected_semantic = [0_u8; 32];
+        expected_semantic[0] = 2;
+        assert_eq!(
+            row,
+            (
+                expected_raw.to_vec(),
+                1,
+                expected_semantic.to_vec(),
+                b"subject".to_vec(),
+                "plan".to_owned(),
+                "campaign".to_owned(),
+                "run".to_owned(),
+                "case".to_owned(),
+                "attempt".to_owned()
+            )
+        );
+        for name in [
+            "acquisition_plans",
+            "campaign_runs",
+            "worker_receipts",
+            "campaign_supersessions",
+            "campaign_selections",
+        ] {
+            let rows: i64 =
+                connection.query_row(&format!("SELECT count(*) FROM main.{name}"), [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(rows, 0, "{name}");
+        }
+        drop(index);
+        SqliteEvidenceIndex::initialize(Connection::open(&path)?)?.check_schema()?;
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_rejects_newer_mistaken_and_mismatched_versions_untouched()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("reject.sqlite3");
+        version_one_index(&path)?;
+        let tables = |connection: &Connection| -> rusqlite::Result<i64> {
+            connection.query_row(
+                "SELECT count(*) FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*'",
+                [],
+                |row| row.get(0),
+            )
+        };
+
+        let newer = Connection::open(&path)?;
+        newer.pragma_update(None, "user_version", EVIDENCE_INDEX_VERSION + 1)?;
+        drop(newer);
+        assert!(matches!(
+            SqliteEvidenceIndex::initialize(Connection::open(&path)?),
+            Err(IndexSchemaError::UnsupportedVersion(actual))
+                if actual == EVIDENCE_INDEX_VERSION + 1
+        ));
+        let verify = Connection::open(&path)?;
+        assert_eq!(
+            header(&verify)?,
+            (APPLICATION_ID, EVIDENCE_INDEX_VERSION + 1)
+        );
+        assert_eq!(tables(&verify)?, V1_TABLES.len() as i64);
+        drop(verify);
+
+        let mistaken = Connection::open(&path)?;
+        mistaken.pragma_update(None, "user_version", 1)?;
+        mistaken.execute_batch(
+            "DROP TABLE main.committed_evidence;
+             CREATE TABLE committed_evidence (attempt_id INTEGER, raw_digest BLOB);",
+        )?;
+        drop(mistaken);
+        assert!(matches!(
+            SqliteEvidenceIndex::initialize(Connection::open(&path)?),
+            Err(IndexSchemaError::SchemaMismatch)
+        ));
+        let verify = Connection::open(&path)?;
+        assert_eq!(header(&verify)?, (APPLICATION_ID, 1));
+        assert_eq!(tables(&verify)?, V1_TABLES.len() as i64);
+        let table: String = verify.query_row(
+            "SELECT sql FROM main.sqlite_schema WHERE name = 'committed_evidence'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            table,
+            "CREATE TABLE committed_evidence (attempt_id INTEGER, raw_digest BLOB)"
+        );
+        Ok(())
     }
 
     #[test]

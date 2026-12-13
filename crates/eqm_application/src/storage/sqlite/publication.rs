@@ -144,9 +144,9 @@ impl CommittedEvidenceReference {
 
 /// A versioned writer tied to the selected native store and database entry.
 pub struct StoreEvidenceIndex<'a> {
-    store: &'a StoreRoots,
-    database: Stat,
-    index: SqliteEvidenceIndex,
+    pub(super) store: &'a StoreRoots,
+    pub(super) database: Stat,
+    pub(super) index: SqliteEvidenceIndex,
 }
 
 impl<'a> StoreEvidenceIndex<'a> {
@@ -329,7 +329,7 @@ fn inspect_entries(store: &StoreRoots) -> Result<Option<Stat>, IndexPublicationE
     Ok(database)
 }
 
-fn check_current_database(
+pub(super) fn check_current_database(
     store: &StoreRoots,
     expected: &Stat,
     connection: &Connection,
