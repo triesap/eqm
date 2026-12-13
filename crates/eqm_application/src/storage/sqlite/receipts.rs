@@ -15,6 +15,7 @@ use crate::storage::{
     InstallError, InstalledEvidenceObject,
     objects::OriginalFingerprint,
     objects::{read_installed_original, read_installed_original_named},
+    retention::PublicationPin,
 };
 use crate::trust::verification_binding_digest;
 use eqm_domain::{MAX_RAW_EVIDENCE_BYTES, RawEvidenceObject, RawObjectDigest, Sha256Digest};
@@ -349,6 +350,7 @@ impl StoreEvidenceIndex<'_> {
         let _deadline = self.deadline.start(self.busy_budget().duration());
         let key = ReceiptKey::new(expected, raw)?;
         let store = self.store;
+        let _pin = PublicationPin::acquire(store).map_err(IndexPublicationError::PublicationPin)?;
         check_current_database(store, &self.database, &self.index.connection)?;
         let transaction = self
             .index
@@ -412,6 +414,7 @@ impl StoreEvidenceIndex<'_> {
         let _deadline = self.deadline.start(self.busy_budget().duration());
         let key = ReceiptKey::new(expected, receipt)?;
         let store = self.store;
+        let _pin = PublicationPin::acquire(store).map_err(IndexPublicationError::PublicationPin)?;
         check_current_database(store, &self.database, &self.index.connection)?;
         let transaction = self
             .index

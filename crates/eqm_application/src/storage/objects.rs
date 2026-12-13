@@ -1,6 +1,6 @@
 //! Bounded staging of exact immutable originals.
 
-use super::StoreRoots;
+use super::{PublicationPinError, StoreRoots, retention::PublicationPin};
 use eqm_domain::{MAX_RAW_EVIDENCE_BYTES, RawEvidenceObject, RawObjectDigest};
 use rustix::fs::{AtFlags, Mode, OFlags, fchmod, fstat, openat, statat, unlinkat};
 use rustix::io::Errno;
@@ -22,6 +22,8 @@ pub(in crate::storage) use install::{
 /// Bounded staging or validation failed before object publication.
 #[derive(Debug)]
 pub enum StageError {
+    /// Reclamation exclusion prevented a live acquisition pin.
+    PublicationPin(PublicationPinError),
     /// The input handle does not name a regular file.
     NotRegular,
     /// The handle contains no evidence bytes.
@@ -43,6 +45,9 @@ pub enum StageError {
 impl Display for StageError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PublicationPin(error) => {
+                write!(formatter, "cannot protect staged original: {error}")
+            }
             Self::NotRegular => formatter.write_str("evidence input is not a regular file"),
             Self::Empty => formatter.write_str("evidence input is empty"),
             Self::LimitExceeded => formatter.write_str("evidence input exceeds its byte limit"),
@@ -58,6 +63,7 @@ impl Display for StageError {
 impl Error for StageError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::PublicationPin(error) => Some(error),
             Self::Io(error) => Some(error),
             _ => None,
         }
@@ -120,6 +126,7 @@ pub struct StagedEvidenceObject<'a> {
     staging: StagingFile<'a>,
     digest: RawObjectDigest,
     bytes: NonZeroUsize,
+    pin: PublicationPin,
 }
 
 impl StagedEvidenceObject<'_> {
@@ -259,6 +266,7 @@ fn stage_checked<'a>(
 ) -> Result<StagedEvidenceObject<'a>, StageError> {
     let original = read_checked(input, before, limit)?;
     let bytes = NonZeroUsize::new(original.bytes().len()).ok_or(StageError::Empty)?;
+    let pin = PublicationPin::acquire(store).map_err(StageError::PublicationPin)?;
     let mut staging = StagingFile::create(store.staging())?;
     write(&mut staging.file, original.bytes()).map_err(StageError::Io)?;
     if staging.file.metadata().map_err(StageError::Io)?.len() != bytes.get() as u64 {
@@ -270,6 +278,7 @@ fn stage_checked<'a>(
         staging,
         digest: original.digest(),
         bytes,
+        pin,
     })
 }
 

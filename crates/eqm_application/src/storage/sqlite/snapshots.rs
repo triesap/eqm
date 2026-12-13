@@ -3,8 +3,9 @@
 use super::publication::check_current_database;
 use super::{IndexPublicationError, StoreEvidenceIndex, verify_schema};
 use crate::storage::{
-    InstallError, StoreRoots,
+    InstallError, PublicationPinError, StoreRoots,
     objects::{read_installed_original, read_installed_original_named},
+    retention::PublicationPin,
 };
 use eqm_domain::{MAX_RAW_EVIDENCE_BYTES, RawEvidenceObject, RawObjectDigest, Sha256Digest};
 use rusqlite::TransactionBehavior;
@@ -54,13 +55,24 @@ impl SnapshotReference {
 /// committed reference in attempt and original order. Two snapshots with one
 /// generation hold exactly the same references, and a later commit that
 /// changes the reference set yields a different generation. The snapshot owns
-/// its data: no transaction stays open while it is used.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// its data and retains a live publication pin until the last clone is dropped.
+#[derive(Clone, Debug)]
 pub struct EvidenceSnapshot {
     generation: Sha256Digest,
     identity: StoreIdentity,
     references: Vec<SnapshotReference>,
+    _pin: PublicationPin,
 }
+
+impl PartialEq for EvidenceSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.identity == other.identity
+            && self.references == other.references
+    }
+}
+
+impl Eq for EvidenceSnapshot {}
 
 impl EvidenceSnapshot {
     /// Digest of the exact committed reference set that was read.
@@ -102,6 +114,8 @@ impl EvidenceSnapshot {
 /// A consistent snapshot could not be read or loaded.
 #[derive(Debug)]
 pub enum SnapshotError {
+    /// Reclamation exclusion prevented a live reader pin.
+    PublicationPin(PublicationPinError),
     /// The index, schema or exact object metadata failed validation.
     Index(IndexPublicationError),
     /// A referenced installed original is missing, changed or unreadable.
@@ -119,6 +133,7 @@ pub enum SnapshotError {
 impl Display for SnapshotError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PublicationPin(error) => write!(f, "cannot protect evidence snapshot: {error}"),
             Self::Index(error) => write!(f, "evidence snapshot index unavailable: {error}"),
             Self::Object(error) => {
                 write!(f, "evidence snapshot original unavailable: {error}")
@@ -134,6 +149,7 @@ impl Display for SnapshotError {
 impl Error for SnapshotError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::PublicationPin(error) => Some(error),
             Self::Index(error) => Some(error),
             Self::Object(error) => Some(error),
             _ => None,
@@ -176,6 +192,7 @@ pub fn read_evidence_snapshot(
 ) -> Result<EvidenceSnapshot, SnapshotError> {
     let _deadline = index.deadline.start(index.busy_budget().duration());
     let store = index.store;
+    let pin = PublicationPin::acquire(store).map_err(SnapshotError::PublicationPin)?;
     check_current_database(store, &index.database, &index.index.connection)?;
     let transaction = index
         .index
@@ -253,6 +270,7 @@ pub fn read_evidence_snapshot(
         generation,
         identity,
         references,
+        _pin: pin,
     })
 }
 

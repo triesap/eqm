@@ -1,7 +1,7 @@
 //! Local no-clobber installation and its native durability barrier.
 
 use super::{StageError, StagedEvidenceObject, read_bounded_using, retains_name};
-use crate::storage::{StoreRootError, StoreRoots};
+use crate::storage::{StoreRootError, StoreRoots, retention::PublicationPin};
 use eqm_domain::{RawEvidenceObject, RawObjectDigest, Sha256Digest};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, fsync, openat, statat};
 use rustix::io::Errno;
@@ -93,6 +93,7 @@ pub struct InstalledEvidenceObject<'a> {
     byte_len: NonZeroUsize,
     file: File,
     created: bool,
+    _pin: PublicationPin,
 }
 
 impl<'a> InstalledEvidenceObject<'a> {
@@ -448,6 +449,7 @@ impl<'store> PreparedInstall<'_, 'store> {
             byte_len: staged.bytes,
             file,
             created,
+            _pin: staged.pin.clone(),
         })
     }
 }

@@ -831,6 +831,20 @@ inherited two-lock contention test. Qualify those same SQLite locks with a
 deterministic test clock that must spend exactly one operation budget. The
 production handler keeps using the monotonic clock and native sleep.
 
+**DEV-035 S092 allocation:** Coordinate reclamation with a native shared pin
+held for the lifetime of staged originals, installed handles and evidence
+snapshots, including snapshot clones. An exclusive reclamation guard uses
+the retained store root and never waits for a live user or authorizes
+deletion by itself. SQLite index version 6 records bounded read and
+acquisition hold windows and exact archive-to-original references. Hold
+durations and counts come from explicit operator policy. A live native pin
+survives expiry of its recorded hold. After the pin ends, an unexpired
+persisted hold still protects the store, and expiry is evaluated against
+one supplied canonical instant. Bounded reconciliation removes expired lease
+metadata only after excluding live pins and rechecking the validated index
+version. Archive references have no lease expiry. Leave
+physical reclamation and retention classes to S093.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its

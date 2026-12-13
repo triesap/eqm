@@ -95,11 +95,21 @@ mod queries;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use queries::{CoordinateQuery, LocatedReference, QueryError, query_evidence};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod leases;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use leases::{LeaseError, LeaseId, LeaseKind, LeasePolicy, LiveStorageLease, RecoveredLease};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 
 /// The current local index version, independent of evidence and result schemas.
-pub const EVIDENCE_INDEX_VERSION: i32 = 5;
+pub const EVIDENCE_INDEX_VERSION: i32 = 6;
 
 // Keep each statement exact. Reopen checks it against SQLite's stored shape,
 // including constraints, before handing the connection to index operations.
@@ -523,6 +533,35 @@ ON execution_attempts (attempt, id)",
                 "execution_attempts_by_subject",
                 "CREATE INDEX execution_attempts_by_subject
 ON execution_attempts (subject, id)",
+            ),
+        ]),
+        6 => Some(vec![
+            (
+                "table",
+                "storage_leases",
+                "CREATE TABLE storage_leases (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    kind INTEGER NOT NULL CHECK (kind IN (1, 2)),
+    started_seconds INTEGER NOT NULL,
+    started_nanos INTEGER NOT NULL CHECK (started_nanos BETWEEN 0 AND 999999999),
+    expires_seconds INTEGER NOT NULL,
+    expires_nanos INTEGER NOT NULL CHECK (expires_nanos BETWEEN 0 AND 999999999),
+    CHECK ((started_seconds, started_nanos) < (expires_seconds, expires_nanos))
+) STRICT, WITHOUT ROWID",
+            ),
+            (
+                "table",
+                "archive_originals",
+                "CREATE TABLE archive_originals (
+    archive_digest BLOB NOT NULL CHECK (length(archive_digest) = 32),
+    raw_digest BLOB NOT NULL REFERENCES raw_objects(digest),
+    PRIMARY KEY (archive_digest, raw_digest)
+) STRICT, WITHOUT ROWID",
+            ),
+            (
+                "index",
+                "archive_originals_by_raw",
+                "CREATE INDEX archive_originals_by_raw ON archive_originals (raw_digest, archive_digest)",
             ),
         ]),
         _ => None,
@@ -958,6 +997,38 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         assert_eq!((receipts, coordinates), (1, 0));
+        assert_eq!(
+            header(&index.connection)?,
+            (APPLICATION_ID, EVIDENCE_INDEX_VERSION)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn version_five_coordinates_survive_additive_lease_upgrade() -> Result<(), Box<dyn Error>> {
+        let old = Connection::open_in_memory()?;
+        old.pragma_update(None, "application_id", APPLICATION_ID)?;
+        old.pragma_update(None, "user_version", 5)?;
+        for (_, _, create) in all_objects(5).ok_or("version 5")? {
+            old.execute_batch(create)?;
+        }
+        old.execute_batch(
+            "INSERT INTO raw_objects VALUES (zeroblob(32), 7);
+             INSERT INTO semantic_objects VALUES (zeroblob(32));
+             INSERT INTO evidence_originals VALUES (zeroblob(32), zeroblob(32));
+             INSERT INTO execution_attempts VALUES (1, X'01', 'p', 'c', 'r', 'c', 'a');
+             INSERT INTO committed_evidence VALUES (1, zeroblob(32));
+             INSERT INTO evidence_coordinates VALUES (1, zeroblob(32), zeroblob(32), zeroblob(32));",
+        )?;
+        let index = SqliteEvidenceIndex::initialize(old)?;
+        let counts: (i64, i64, i64) = index.connection.query_row(
+            "SELECT (SELECT count(*) FROM evidence_coordinates),
+                    (SELECT count(*) FROM storage_leases),
+                    (SELECT count(*) FROM archive_originals)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(counts, (1, 0, 0));
         assert_eq!(
             header(&index.connection)?,
             (APPLICATION_ID, EVIDENCE_INDEX_VERSION)

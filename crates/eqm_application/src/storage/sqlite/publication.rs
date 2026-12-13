@@ -5,7 +5,9 @@ use super::contention::{
     RuntimeFacts, admit_runtime, check_linked_identity, data_version, linked_identity,
 };
 use super::{IndexSchemaError, SqliteEvidenceIndex, contention, verify_schema};
-use crate::storage::{InstallError, InstalledEvidenceObject, StoreRootError, StoreRoots};
+use crate::storage::{
+    InstallError, InstalledEvidenceObject, PublicationPinError, StoreRootError, StoreRoots,
+};
 use eqm_domain::{EvidenceLineage, RawObjectDigest, SemanticEvidenceDigest, Sha256Digest};
 use eqm_protocol::{AdmittedEvidenceV2, V2DtoError, canonical_evidence_subject_v2};
 use rusqlite::config::DbConfig;
@@ -33,6 +35,8 @@ const ROLLBACK_JOURNAL_NAME: &str = "evidence.sqlite3-journal";
 pub enum IndexPublicationError {
     /// The configured store namespace is unavailable.
     Store(StoreRootError),
+    /// A simultaneous reclamation guard prevented a live read.
+    PublicationPin(PublicationPinError),
     /// A database entry or sidecar changed or is unsafe.
     UnsafeDatabase,
     /// Another connection is preparing the index.
@@ -67,6 +71,9 @@ impl Display for IndexPublicationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Store(error) => write!(formatter, "evidence store is unavailable: {error}"),
+            Self::PublicationPin(error) => {
+                write!(formatter, "cannot protect evidence read: {error}")
+            }
             Self::UnsafeDatabase => formatter.write_str("evidence index entry is unsafe"),
             Self::InitializationBusy => {
                 formatter.write_str("evidence index initialization is busy")
@@ -108,6 +115,7 @@ impl Error for IndexPublicationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Store(error) => Some(error),
+            Self::PublicationPin(error) => Some(error),
             Self::Object(error) => Some(error),
             Self::Schema(error) => Some(error),
             Self::Runtime(error) => Some(error),

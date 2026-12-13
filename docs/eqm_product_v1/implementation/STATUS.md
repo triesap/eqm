@@ -238,7 +238,13 @@ standard gates passed 254 and 1081 executions, respectively, followed by
 independent source and evidence acceptance. See the
 [S091 recovery report](reports/S091.md).
 
-There are 91 numbered local acceptances. S092–S211 remain (120 unaccepted steps).
+S092 qualified live storage pins, durable lease reconciliation and archive
+reference protection. The v5-to-v6 migration preserved existing coordinates.
+The owning and standard gates passed 259 and 1086 executions, respectively,
+followed by independent source and evidence acceptance. See the
+[S092 lease report](reports/S092.md).
+
+There are 92 numbered local acceptances. S093–S211 remain (119 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

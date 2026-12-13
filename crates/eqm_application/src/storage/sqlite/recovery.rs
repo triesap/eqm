@@ -145,7 +145,11 @@ fn committed_originals(
              ON receipt.binding_digest = material.binding_digest
             AND receipt.verifier_digest = material.verifier_digest
             AND receipt.raw_digest = material.receipt_digest
-           LEFT JOIN main.raw_objects AS raw ON raw.digest = material.material_digest",
+           LEFT JOIN main.raw_objects AS raw ON raw.digest = material.material_digest
+         UNION ALL
+         SELECT archive.raw_digest, raw.byte_length
+           FROM main.archive_originals AS archive
+           LEFT JOIN main.raw_objects AS raw ON raw.digest = archive.raw_digest",
     )?;
     let mut rows = statement.query([])?;
     let mut originals = BTreeMap::new();

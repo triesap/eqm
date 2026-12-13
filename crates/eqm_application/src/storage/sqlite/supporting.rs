@@ -2,7 +2,10 @@
 
 use super::publication::{check_current_database, record_raw_object, same_store};
 use super::{IndexPublicationError, StoreEvidenceIndex, verify_schema};
-use crate::storage::{InstallError, InstalledEvidenceObject, objects::read_installed_original};
+use crate::storage::{
+    InstallError, InstalledEvidenceObject, objects::read_installed_original,
+    retention::PublicationPin,
+};
 use eqm_domain::{
     EvidenceSubject, MAX_RAW_EVIDENCE_BYTES, RawEvidenceObject, RawObjectDigest, Sha256Digest,
     SubjectManifestDigest,
@@ -300,6 +303,7 @@ impl StoreEvidenceIndex<'_> {
         let _deadline = self.deadline.start(self.busy_budget().duration());
         let key = expected.key()?;
         let store = self.store;
+        let _pin = PublicationPin::acquire(store).map_err(IndexPublicationError::PublicationPin)?;
         check_current_database(store, &self.database, &self.index.connection)?;
         let transaction = self
             .index

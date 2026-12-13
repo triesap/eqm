@@ -22,6 +22,17 @@ pub mod sqlite;
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
+mod retention;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use retention::{PublicationPinError, StoreReclamationGuard};
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 mod objects;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
