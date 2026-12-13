@@ -3,12 +3,16 @@
 use super::StoreRoots;
 use eqm_domain::{MAX_RAW_EVIDENCE_BYTES, RawEvidenceObject, RawObjectDigest};
 use rustix::fs::{AtFlags, Mode, OFlags, fchmod, fstat, openat, statat, unlinkat};
+use rustix::io::Errno;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs::{File, Metadata};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::{FileExt, MetadataExt};
+
+mod install;
+pub use install::{InstallError, InstalledEvidenceObject, install_staged_evidence_object};
 
 /// Bounded staging or validation failed before object publication.
 #[derive(Debug)]
@@ -83,16 +87,21 @@ impl StagingFile<'_> {
 
 impl Drop for StagingFile<'_> {
     fn drop(&mut self) {
-        if let Ok(opened) = fstat(&self.file)
-            && let Ok(named) = statat(
-                self.directory,
-                self.name.as_str(),
-                AtFlags::SYMLINK_NOFOLLOW,
-            )
-            && (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino)
-        {
+        if matches!(
+            retains_name(&self.file, self.directory, &self.name),
+            Ok(true)
+        ) {
             let _ = unlinkat(self.directory, self.name.as_str(), AtFlags::empty());
         }
+    }
+}
+
+fn retains_name(file: &File, directory: &File, name: &str) -> Result<bool, Errno> {
+    let opened = fstat(file)?;
+    match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(named) => Ok((opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino)),
+        Err(Errno::NOENT) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -102,6 +111,7 @@ impl Drop for StagingFile<'_> {
 /// attempts cleanup of its own entry. Staging alone grants no index or
 /// verification authority.
 pub struct StagedEvidenceObject<'a> {
+    store: &'a StoreRoots,
     staging: StagingFile<'a>,
     digest: RawObjectDigest,
     bytes: NonZeroUsize,
@@ -128,7 +138,7 @@ impl StagedEvidenceObject<'_> {
         if before.len() != self.bytes.get() as u64 {
             return Err(StageError::StagedObjectChanged);
         }
-        let original = read_checked(file, &before, self.bytes)?;
+        let (original, _) = read_bounded(file, &before, self.bytes)?;
         if original.digest() == self.digest {
             Ok(original)
         } else {
@@ -156,6 +166,18 @@ fn read_checked(
     before: &Metadata,
     limit: NonZeroUsize,
 ) -> Result<RawEvidenceObject, StageError> {
+    let (original, after) = read_bounded(input, before, limit)?;
+    if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
+        return Err(StageError::InputChanged);
+    }
+    Ok(original)
+}
+
+fn read_bounded(
+    input: &File,
+    before: &Metadata,
+    limit: NonZeroUsize,
+) -> Result<(RawEvidenceObject, Metadata), StageError> {
     if !before.is_file() {
         return Err(StageError::NotRegular);
     }
@@ -185,11 +207,11 @@ fn read_checked(
     let after = input.metadata().map_err(StageError::Io)?;
     if before.len() != after.len()
         || before.modified().map_err(StageError::Io)? != after.modified().map_err(StageError::Io)?
-        || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
     {
         return Err(StageError::InputChanged);
     }
-    RawEvidenceObject::new(bytes).map_err(|_| StageError::LimitExceeded)
+    let original = RawEvidenceObject::new(bytes).map_err(|_| StageError::LimitExceeded)?;
+    Ok((original, after))
 }
 
 fn stage_checked<'a>(
@@ -208,6 +230,7 @@ fn stage_checked<'a>(
     }
     fchmod(&staging.file, Mode::RUSR).map_err(|error| StageError::Io(error.into()))?;
     Ok(StagedEvidenceObject {
+        store,
         staging,
         digest: original.digest(),
         bytes,

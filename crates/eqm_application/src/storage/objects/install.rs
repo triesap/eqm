@@ -1,0 +1,384 @@
+//! Local no-clobber installation and its native durability barrier.
+
+use super::{StageError, StagedEvidenceObject, read_bounded, retains_name};
+use crate::storage::{StoreRootError, StoreRoots};
+use eqm_domain::{RawEvidenceObject, RawObjectDigest};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fsync, openat, statat};
+use rustix::io::Errno;
+use rustix::process::geteuid;
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+use std::fs::{File, Metadata};
+use std::io;
+use std::num::NonZeroUsize;
+use std::os::unix::fs::MetadataExt;
+
+/// An original could not be installed and qualified for later indexing.
+#[derive(Debug)]
+pub enum InstallError {
+    /// The retained staged original failed revalidation.
+    Stage(StageError),
+    /// The store's directory namespace no longer matches its retained handles.
+    Store(StoreRootError),
+    /// The staging name no longer identifies its retained original.
+    StageNameChanged,
+    /// The installation path requires a cross-device operation.
+    CrossDevice,
+    /// The host volume or descriptor namespace lacks safe atomic publication.
+    UnsupportedPublication,
+    /// The installed name is unsafe or changed during qualification.
+    UnsafeEntry,
+    /// Bytes under this raw identity differ from the staged original.
+    Collision,
+    /// The existing entry exceeds the exact original's comparison budget.
+    ExistingTooLarge,
+    /// The native durability operation failed.
+    Synchronize(io::Error),
+    /// An installation filesystem operation failed.
+    Io(io::Error),
+}
+
+impl Display for InstallError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stage(error) => write!(formatter, "staged evidence is unavailable: {error}"),
+            Self::Store(error) => write!(formatter, "publication store is unavailable: {error}"),
+            Self::StageNameChanged => formatter.write_str("staged evidence name has changed"),
+            Self::CrossDevice => formatter.write_str("publication directories span devices"),
+            Self::UnsupportedPublication => {
+                formatter.write_str("host cannot publish an object from its retained descriptor")
+            }
+            Self::UnsafeEntry => formatter.write_str("installed evidence entry is unsafe"),
+            Self::Collision => formatter.write_str("raw evidence identity collision"),
+            Self::ExistingTooLarge => {
+                formatter.write_str("existing object exceeds comparison limit")
+            }
+            Self::Synchronize(error) => write!(formatter, "object synchronization failed: {error}"),
+            Self::Io(error) => write!(formatter, "object installation failed: {error}"),
+        }
+    }
+}
+
+impl Error for InstallError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Stage(error) => Some(error),
+            Self::Store(error) => Some(error),
+            Self::Synchronize(error) | Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// A raw object installed and synchronized in one exact store.
+///
+/// The handle establishes original-byte availability for later index
+/// operations. It carries no semantic or independent verification authority.
+pub struct InstalledEvidenceObject<'a> {
+    store: &'a StoreRoots,
+    digest: RawObjectDigest,
+    byte_len: NonZeroUsize,
+    file: File,
+    created: bool,
+}
+
+impl<'a> InstalledEvidenceObject<'a> {
+    /// Exact store in which these original bytes were installed.
+    #[must_use]
+    pub const fn store(&self) -> &'a StoreRoots {
+        self.store
+    }
+
+    /// Raw identity of the exact original.
+    #[must_use]
+    pub const fn digest(&self) -> RawObjectDigest {
+        self.digest
+    }
+
+    /// Exact byte length of the installed original.
+    #[must_use]
+    pub const fn byte_len(&self) -> NonZeroUsize {
+        self.byte_len
+    }
+
+    /// Whether this call created the entry or verified an identical one.
+    #[must_use]
+    pub const fn created(&self) -> bool {
+        self.created
+    }
+
+    /// Reads and verifies the original from the retained installed handle.
+    pub fn read_original(&self) -> Result<RawEvidenceObject, InstallError> {
+        let original = read_existing(&self.file, self.byte_len)?;
+        if original.digest() == self.digest {
+            Ok(original)
+        } else {
+            Err(InstallError::Collision)
+        }
+    }
+}
+
+fn filesystem_error(errno: Errno) -> InstallError {
+    match errno {
+        Errno::LOOP | Errno::NOTDIR | Errno::NOENT => InstallError::UnsafeEntry,
+        Errno::XDEV => InstallError::CrossDevice,
+        errno => InstallError::Io(errno.into()),
+    }
+}
+
+fn open_existing(directory: &File, name: &str) -> Result<File, InstallError> {
+    let named = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(filesystem_error)?;
+    if FileType::from_raw_mode(named.st_mode) != FileType::RegularFile {
+        return Err(InstallError::UnsafeEntry);
+    }
+    openat(
+        directory,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(filesystem_error)
+}
+
+fn read_existing(file: &File, limit: NonZeroUsize) -> Result<RawEvidenceObject, InstallError> {
+    let properties = file.metadata().map_err(InstallError::Io)?;
+    require_private_object(&properties)?;
+    match properties.len().cmp(&(limit.get() as u64)) {
+        std::cmp::Ordering::Greater => return Err(InstallError::ExistingTooLarge),
+        std::cmp::Ordering::Less => return Err(InstallError::Collision),
+        std::cmp::Ordering::Equal => {}
+    }
+    // Unlinking a completed staging name can change ctime without changing
+    // the installed bytes. The read checks length and mtime on the same fd.
+    let (original, after) =
+        read_bounded(file, &properties, limit).map_err(|error| match error {
+            StageError::InputChanged => InstallError::UnsafeEntry,
+            StageError::Io(error) => InstallError::Io(error),
+            error => InstallError::Stage(error),
+        })?;
+    require_private_object(&after)?;
+    Ok(original)
+}
+
+fn require_private_object(properties: &Metadata) -> Result<(), InstallError> {
+    if properties.is_file()
+        && properties.uid() == geteuid().as_raw()
+        && properties.mode() & 0o777 == 0o400
+    {
+        Ok(())
+    } else {
+        Err(InstallError::UnsafeEntry)
+    }
+}
+
+fn require_device(file: &File, expected: u64) -> Result<(), InstallError> {
+    if file.metadata().map_err(InstallError::Io)?.dev() != expected {
+        return Err(InstallError::CrossDevice);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn publish_descriptor(file: &File, directory: &File, name: &str) -> Result<bool, InstallError> {
+    use rustix::fs::{CloneFlags, fclonefileat};
+    match fclonefileat(file, directory, name, CloneFlags::NOOWNERCOPY) {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST) => Ok(false),
+        Err(Errno::NOTSUP | Errno::NOSYS) => Err(InstallError::UnsupportedPublication),
+        Err(error) => Err(filesystem_error(error)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_descriptor(file: &File, directory: &File, name: &str) -> Result<bool, InstallError> {
+    use rustix::fs::{PROC_SUPER_MAGIC, fstatfs, linkat, open};
+    use std::os::fd::AsRawFd;
+
+    let fds = open(
+        "/proc/self/fd",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| InstallError::UnsupportedPublication)?;
+    if fstatfs(&fds).map_err(filesystem_error)?.f_type != PROC_SUPER_MAGIC {
+        return Err(InstallError::UnsupportedPublication);
+    }
+    let key = file.as_raw_fd().to_string();
+    let from_proc = statat(&fds, key.as_str(), AtFlags::empty()).map_err(filesystem_error)?;
+    let opened = file.metadata().map_err(InstallError::Io)?;
+    if (from_proc.st_dev, from_proc.st_ino) != (opened.dev(), opened.ino()) {
+        return Err(InstallError::UnsupportedPublication);
+    }
+    match linkat(&fds, key.as_str(), directory, name, AtFlags::SYMLINK_FOLLOW) {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST) => Ok(false),
+        Err(error) => Err(filesystem_error(error)),
+    }
+}
+
+fn sync_file(file: &File) -> Result<(), InstallError> {
+    #[cfg(target_os = "macos")]
+    let result = rustix::fs::fcntl_fullfsync(file);
+    #[cfg(target_os = "linux")]
+    let result = fsync(file);
+    result.map_err(|error| InstallError::Synchronize(error.into()))
+}
+
+fn sync_publication(file: &File, directories: &[&File]) -> Result<(), InstallError> {
+    fsync(file).map_err(|error| InstallError::Synchronize(error.into()))?;
+    for directory in directories {
+        fsync(*directory).map_err(|error| InstallError::Synchronize(error.into()))?;
+    }
+    #[cfg(target_os = "macos")]
+    sync_file(file)?;
+    Ok(())
+}
+
+/// Installs an original under its raw identity without replacing an entry.
+///
+/// A competing identical install is accepted after exact comparison and
+/// synchronization. A failed durability barrier may leave an unindexed
+/// object for recovery. Only success supplies an installed handle.
+pub fn install_staged_evidence_object<'a>(
+    staged: &StagedEvidenceObject<'a>,
+) -> Result<InstalledEvidenceObject<'a>, InstallError> {
+    prepare_install(staged)?.finish()
+}
+
+struct PreparedInstall<'stage, 'store> {
+    staged: &'stage StagedEvidenceObject<'store>,
+    expected: RawEvidenceObject,
+    directories: Vec<&'store File>,
+    device: u64,
+}
+
+fn require_staging_name(staged: &StagedEvidenceObject<'_>) -> Result<(), InstallError> {
+    let stage = &staged.staging;
+    if !retains_name(&stage.file, stage.directory, &stage.name).map_err(filesystem_error)? {
+        return Err(InstallError::StageNameChanged);
+    }
+    Ok(())
+}
+
+fn prepare_install<'stage, 'store>(
+    staged: &'stage StagedEvidenceObject<'store>,
+) -> Result<PreparedInstall<'stage, 'store>, InstallError> {
+    let store = staged.store;
+    let stage = &staged.staging;
+    require_private_object(&stage.file.metadata().map_err(InstallError::Io)?)?;
+    let expected = staged.read_original().map_err(InstallError::Stage)?;
+    let mut directories = vec![store.objects(), store.root()];
+    directories.extend(store.publication_parents().map_err(InstallError::Store)?);
+    let device = stage.file.metadata().map_err(InstallError::Io)?.dev();
+    for directory in &directories {
+        require_device(directory, device)?;
+    }
+    sync_file(&stage.file)?;
+    store.publication_parents().map_err(InstallError::Store)?;
+    require_staging_name(staged)?;
+    Ok(PreparedInstall {
+        staged,
+        expected,
+        directories,
+        device,
+    })
+}
+
+impl<'store> PreparedInstall<'_, 'store> {
+    fn finish(self) -> Result<InstalledEvidenceObject<'store>, InstallError> {
+        let staged = self.staged;
+        let store = staged.store;
+        store.publication_parents().map_err(InstallError::Store)?;
+        require_staging_name(staged)?;
+        let name = staged.digest.to_string();
+        let created = publish_descriptor(&staged.staging.file, store.objects(), &name)?;
+        let file = open_existing(store.objects(), &name)?;
+        require_device(&file, self.device)?;
+        let installed = read_existing(&file, staged.bytes)?;
+        if installed.bytes() != self.expected.bytes() {
+            return Err(InstallError::Collision);
+        }
+        sync_publication(&file, &self.directories)?;
+        store.publication_parents().map_err(InstallError::Store)?;
+        if !retains_name(&file, store.objects(), &name).map_err(filesystem_error)? {
+            return Err(InstallError::UnsafeEntry);
+        }
+        Ok(InstalledEvidenceObject {
+            store,
+            digest: staged.digest,
+            byte_len: staged.bytes,
+            file,
+            created,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{StoreLocation, initialize_store_roots, stage_evidence_object};
+    use std::fs;
+
+    #[test]
+    fn replacement_after_preflight_leaves_digest_clear_and_retry_succeeds()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let repository = fixture.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development {
+            repository: &repository,
+        })?;
+        let source = repository.join("input-fixture");
+        let original = b"checked original";
+        fs::write(&source, original)?;
+        let input = File::open(source)?;
+        let budget = NonZeroUsize::new(original.len()).ok_or("fixture limit")?;
+        let staged = stage_evidence_object(&store, &input, budget)?;
+        let prepared = prepare_install(&staged)?;
+        let named = repository
+            .join(".eqm/store/staging")
+            .join(&staged.staging.name);
+        let digest_path = repository
+            .join(".eqm/store/objects")
+            .join(staged.digest().to_string());
+        let moved = repository.join("moved-fixture");
+        fs::rename(&named, &moved)?;
+        fs::write(&named, b"replacement")?;
+        assert!(matches!(
+            prepared.finish(),
+            Err(InstallError::StageNameChanged)
+        ));
+        assert!(!digest_path.exists());
+        assert_eq!(fs::read(&named)?, b"replacement");
+
+        // Exercise the native primitive with the source name replaced. A
+        // replacement after the final check cannot supply the cloned bytes.
+        let probe = repository.join("native-probe");
+        fs::create_dir(&probe)?;
+        assert!(publish_descriptor(
+            &staged.staging.file,
+            &File::open(&probe)?,
+            "object"
+        )?);
+        assert_eq!(fs::read(probe.join("object"))?, original);
+
+        let restaged = stage_evidence_object(&store, &input, budget)?;
+        let result = install_staged_evidence_object(&restaged)?;
+        assert!(result.created());
+        assert_eq!(fs::read(&digest_path)?, original);
+        assert_eq!(fs::read(named)?, b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn reopened_file_requires_the_publication_device() -> Result<(), Box<dyn Error>> {
+        let file = tempfile::tempfile()?;
+        let device = file.metadata()?.dev();
+        assert!(require_device(&file, device).is_ok());
+        assert!(matches!(
+            require_device(&file, device ^ 1),
+            Err(InstallError::CrossDevice)
+        ));
+        Ok(())
+    }
+}

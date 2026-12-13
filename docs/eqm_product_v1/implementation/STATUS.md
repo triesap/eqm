@@ -177,7 +177,11 @@ S080 stages bounded exact originals through retained file and directory handles.
 Owning and standard checks passed 177 and 1004 executions, respectively.
 See the [S080 staging report](reports/S080.md).
 
-There are 80 numbered local acceptances. S081–S211 remain (131 unaccepted steps).
+S081 verified no-clobber object installation and sync operations on macOS
+arm64 with APFS. Owning and standard checks passed 232 and 1010 executions,
+respectively. See the [S081 object installation report](reports/S081.md).
+
+There are 81 numbered local acceptances. S082–S211 remain (130 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

@@ -26,7 +26,10 @@ mod objects;
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
-pub use objects::{StageError, StagedEvidenceObject, stage_evidence_object};
+pub use objects::{
+    InstallError, InstalledEvidenceObject, StageError, StagedEvidenceObject,
+    install_staged_evidence_object, stage_evidence_object,
+};
 
 /// A store lookup could not return complete available material.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -48,6 +48,49 @@ struct DirectoryChain {
     parents: Vec<DirectoryIdentity>,
 }
 
+struct SelectedRoot {
+    directory: File,
+    parents: Vec<File>,
+}
+
+#[derive(Debug)]
+pub(super) struct PublicationNamespace {
+    path: PathBuf,
+    protected: bool,
+    parents: Vec<File>,
+}
+
+impl PublicationNamespace {
+    pub(super) fn check(&self, store: &StoreRoots) -> Result<&[File], StoreRootError> {
+        let current =
+            open_chain(&self.path, self.protected).map_err(|_| StoreRootError::NamespaceChanged)?;
+        if current.identity != DirectoryIdentity::from(&metadata(store.root())?)
+            || current.parents.len() < self.parents.len()
+        {
+            return Err(StoreRootError::NamespaceChanged);
+        }
+        for (retained, actual) in self.parents.iter().zip(current.parents.iter().rev()) {
+            if DirectoryIdentity::from(&metadata(retained)?) != *actual {
+                return Err(StoreRootError::NamespaceChanged);
+            }
+        }
+        for (name, retained) in [
+            ("staging", store.staging()),
+            ("objects", store.objects()),
+            ("index", store.index()),
+        ] {
+            let opened =
+                open_store_child(store.root(), name)?.ok_or(StoreRootError::NamespaceChanged)?;
+            if DirectoryIdentity::from(&metadata(&opened)?)
+                != DirectoryIdentity::from(&metadata(retained)?)
+            {
+                return Err(StoreRootError::NamespaceChanged);
+            }
+        }
+        Ok(&self.parents)
+    }
+}
+
 fn metadata(directory: &File) -> Result<Metadata, StoreRootError> {
     directory.metadata().map_err(StoreRootError::Io)
 }
@@ -152,7 +195,7 @@ fn protected_root(
     candidate_repository: &Path,
     worker_writable_roots: &[&Path],
     worker_uid: u32,
-) -> Result<File, StoreRootError> {
+) -> Result<SelectedRoot, StoreRootError> {
     if worker_uid == 0 || worker_uid == geteuid().as_raw() {
         return Err(StoreRootError::UnseparatedWorker);
     }
@@ -200,10 +243,13 @@ fn protected_root(
     {
         return Err(StoreRootError::CandidateWritable);
     }
-    Ok(root)
+    Ok(SelectedRoot {
+        directory: root,
+        parents: vec![parent.opened],
+    })
 }
 
-fn development_root(repository: &Path) -> Result<File, StoreRootError> {
+fn development_root(repository: &Path) -> Result<SelectedRoot, StoreRootError> {
     let repository = open_chain(repository, false)?.opened;
     let name = OsStr::new(".eqm");
     let generated = match open_optional(&repository, name)? {
@@ -213,10 +259,14 @@ fn development_root(repository: &Path) -> Result<File, StoreRootError> {
         }
         None => create_directory(&repository, name)?,
     };
-    match open_store_child(&generated, "store")? {
-        Some(directory) => Ok(directory),
-        None => create_directory(&generated, OsStr::new("store")),
-    }
+    let directory = match open_store_child(&generated, "store")? {
+        Some(directory) => directory,
+        None => create_directory(&generated, OsStr::new("store"))?,
+    };
+    Ok(SelectedRoot {
+        directory,
+        parents: vec![generated, repository],
+    })
 }
 
 pub(super) fn initialize(location: StoreLocation<'_>) -> Result<StoreRoots, StoreRootError> {
@@ -243,10 +293,11 @@ pub(super) fn initialize(location: StoreLocation<'_>) -> Result<StoreRoots, Stor
 }
 
 fn initialize_layout(
-    root: File,
+    selected: SelectedRoot,
     directory: &Path,
     protected: bool,
 ) -> Result<StoreRoots, StoreRootError> {
+    let root = selected.directory;
     require_current_directory(&root, directory, protected)?;
     // Inspect the entire existing layout before creating any missing child.
     let staging = open_store_child(&root, "staging")?;
@@ -267,6 +318,11 @@ fn initialize_layout(
         staging,
         objects,
         index,
+        publication: PublicationNamespace {
+            path: directory.to_path_buf(),
+            protected,
+            parents: selected.parents,
+        },
     })
 }
 

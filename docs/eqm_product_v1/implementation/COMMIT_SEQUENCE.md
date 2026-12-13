@@ -784,6 +784,21 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S081 allocation:** Publish the already-opened original into the
+same store under its canonical raw digest. Verify the staging name against
+the retained descriptor and publish atomically from that descriptor. Use
+`fclonefileat` on macOS and a checked procfs descriptor link on Linux.
+Reopen the
+destination without following links and compare bounded bytes, distinguishing
+a different original, an oversized entry, and an unsafe type. Sync the file,
+objects directory and retained store parent directories before returning an
+installed receipt. Require one device for the affected namespace and request
+the macOS full-sync barrier there. Check the actual reopened file's device
+on both fresh install and replay. A failed durability barrier leaves no
+installed receipt. Qualify identical replay, bounded collisions, replaced
+entries, concurrent installation and native sync behavior. Index visibility
+and crash/reopen qualification remain with their owning steps.
+
 **DEV-035 S080 allocation:** Stage one explicit regular-file handle through
 a caller byte budget capped by the existing raw-evidence envelope. Read by
 offset, recheck the opened file for a length or metadata change, and derive

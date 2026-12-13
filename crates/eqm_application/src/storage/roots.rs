@@ -87,9 +87,22 @@ pub struct StoreRoots {
     staging: File,
     objects: File,
     index: File,
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    publication: native::PublicationNamespace,
 }
 
 impl StoreRoots {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(super) fn publication_parents(&self) -> Result<&[File], StoreRootError> {
+        self.publication.check(self)
+    }
+
     /// Retained handle for the store directory.
     #[must_use]
     pub const fn root(&self) -> &File {
