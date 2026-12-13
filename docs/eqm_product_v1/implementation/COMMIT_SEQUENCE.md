@@ -814,6 +814,23 @@ local-filesystem guarantees only; network and cross-device use, actual
 filesystem durability, crash and power-loss recovery and worker isolation
 remain with their owning gates.
 
+**DEV-035 S091 allocation:** Inspect through an already opened store index
+with explicit entry and byte budgets. Capture committed raw references from
+evidence, supporting originals, verification receipts and verification material
+in one read transaction. Inspect the retained private directories without
+following links. Classify regular installed names absent from that reference
+set as orphan candidates. Staging and index-bootstrap names have unresolved
+liveness. Reopen and hash every available committed original against its exact
+length and digest, and distinguish absent originals from validation failures.
+An incomplete reference or exceeded budget fails the inspection. File
+observations may race work outside the index snapshot. This operation issues
+no reclamation, adoption or trust decisions. S092 and S093 own leases and
+retention effects.
+The owning suite exposed a scheduler-sensitive wall-clock assertion in the
+inherited two-lock contention test. Qualify those same SQLite locks with a
+deterministic test clock that must spend exactly one operation budget. The
+production handler keeps using the monotonic clock and native sleep.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its

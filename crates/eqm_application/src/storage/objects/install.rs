@@ -1,9 +1,9 @@
 //! Local no-clobber installation and its native durability barrier.
 
-use super::{StageError, StagedEvidenceObject, read_bounded, retains_name};
+use super::{StageError, StagedEvidenceObject, read_bounded_using, retains_name};
 use crate::storage::{StoreRootError, StoreRoots};
 use eqm_domain::{RawEvidenceObject, RawObjectDigest, Sha256Digest};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, fsync, openat, statat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, fsync, openat, statat};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use std::error::Error;
@@ -11,7 +11,7 @@ use std::fmt::{self, Display, Formatter};
 use std::fs::{File, Metadata};
 use std::io;
 use std::num::NonZeroUsize;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 /// An original could not be installed and qualified for later indexing.
 #[derive(Debug)]
@@ -122,7 +122,7 @@ impl<'a> InstalledEvidenceObject<'a> {
 
     /// Reads and verifies the original from the retained installed handle.
     pub fn read_original(&self) -> Result<RawEvidenceObject, InstallError> {
-        let original = read_existing(&self.file, self.byte_len)?;
+        let original = read_existing(&self.file, self.byte_len, true)?;
         if original.digest() == self.digest {
             Ok(original)
         } else {
@@ -186,19 +186,64 @@ pub(in crate::storage) fn read_installed_original_named(
     digest: Sha256Digest,
     length: NonZeroUsize,
 ) -> Result<RawEvidenceObject, InstallError> {
-    store.publication_parents().map_err(InstallError::Store)?;
     let name = digest.to_string();
-    let file = open_existing(store.objects(), &name)?;
+    let file = open_named_original(store, &name)?;
+    read_named_original(store, &file, &name, digest, length, true)
+}
+
+/// Checks the original within its length and returns the validated file state.
+pub(in crate::storage) fn read_installed_original_with_exact_budget(
+    store: &StoreRoots,
+    digest: Sha256Digest,
+    length: NonZeroUsize,
+) -> Result<Stat, InstallError> {
+    let name = digest.to_string();
+    let file = open_named_original(store, &name)?;
+    let before = fstat(&file).map_err(filesystem_error)?;
+    read_named_original(store, &file, &name, digest, length, false)?;
+    let after = fstat(&file).map_err(filesystem_error)?;
+    if !same_original_state(&before, &after) {
+        return Err(InstallError::UnsafeEntry);
+    }
+    Ok(after)
+}
+
+pub(in crate::storage) fn same_original_state(left: &Stat, right: &Stat) -> bool {
+    left.st_dev == right.st_dev
+        && left.st_ino == right.st_ino
+        && left.st_size == right.st_size
+        && left.st_mode == right.st_mode
+        && left.st_nlink == right.st_nlink
+        && left.st_ctime == right.st_ctime
+        && left.st_ctime_nsec == right.st_ctime_nsec
+        && left.st_mtime == right.st_mtime
+        && left.st_mtime_nsec == right.st_mtime_nsec
+}
+
+fn open_named_original(store: &StoreRoots, name: &str) -> Result<File, InstallError> {
+    store.publication_parents().map_err(InstallError::Store)?;
+    let file = open_existing(store.objects(), name)?;
     require_device(
         &file,
         store.objects().metadata().map_err(InstallError::Io)?.dev(),
     )?;
-    let original = read_existing(&file, length)?;
+    Ok(file)
+}
+
+fn read_named_original(
+    store: &StoreRoots,
+    file: &File,
+    name: &str,
+    digest: Sha256Digest,
+    length: NonZeroUsize,
+    probe_end: bool,
+) -> Result<RawEvidenceObject, InstallError> {
+    let original = read_existing(file, length, probe_end)?;
     if original.digest().as_digest() != digest {
         return Err(InstallError::Collision);
     }
     store.publication_parents().map_err(InstallError::Store)?;
-    if !retains_name(&file, store.objects(), &name).map_err(filesystem_error)? {
+    if !retains_name(file, store.objects(), name).map_err(filesystem_error)? {
         return Err(InstallError::UnsafeEntry);
     }
     Ok(original)
@@ -227,7 +272,11 @@ fn open_existing(directory: &File, name: &str) -> Result<File, InstallError> {
     .map_err(filesystem_error)
 }
 
-fn read_existing(file: &File, limit: NonZeroUsize) -> Result<RawEvidenceObject, InstallError> {
+fn read_existing(
+    file: &File,
+    limit: NonZeroUsize,
+    probe_end: bool,
+) -> Result<RawEvidenceObject, InstallError> {
     let properties = file.metadata().map_err(InstallError::Io)?;
     require_private_object(&properties)?;
     match properties.len().cmp(&(limit.get() as u64)) {
@@ -238,7 +287,10 @@ fn read_existing(file: &File, limit: NonZeroUsize) -> Result<RawEvidenceObject, 
     // Unlinking a completed staging name can change ctime without changing
     // the installed bytes. The read checks length and mtime on the same fd.
     let (original, after) =
-        read_bounded(file, &properties, limit).map_err(|error| match error {
+        read_bounded_using(file, &properties, limit, probe_end, |file, buffer| {
+            file.read_exact_at(buffer, 0)
+        })
+        .map_err(|error| match error {
             StageError::InputChanged => InstallError::UnsafeEntry,
             StageError::Io(error) => InstallError::Io(error),
             error => InstallError::Stage(error),
@@ -381,7 +433,7 @@ impl<'store> PreparedInstall<'_, 'store> {
         let created = publish_descriptor(&staged.staging.file, store.objects(), &name)?;
         let file = open_existing(store.objects(), &name)?;
         require_device(&file, self.device)?;
-        let installed = read_existing(&file, staged.bytes)?;
+        let installed = read_existing(&file, staged.bytes, true)?;
         if installed.bytes() != self.expected.bytes() {
             return Err(InstallError::Collision);
         }

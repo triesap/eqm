@@ -330,19 +330,28 @@ fn decode(nanos: i64) -> Instant {
 impl OperationDeadline {
     /// Installs the handler on the owner's connection.
     pub(super) fn install(&self, connection: &mut Connection) -> rusqlite::Result<()> {
+        self.install_with_clock(connection, Instant::now, std::thread::sleep)
+    }
+
+    fn install_with_clock(
+        &self,
+        connection: &mut Connection,
+        now: impl Fn() -> Instant + Send + 'static,
+        mut wait: impl FnMut(Duration) + Send + 'static,
+    ) -> rusqlite::Result<()> {
         let checked = Arc::clone(&self.0);
         connection.busy_handler(Some(move |attempts: i32| {
             let nanos = checked.load(Ordering::Relaxed);
             if nanos == 0 {
                 return false;
             }
-            let now = Instant::now();
+            let current = now();
             let deadline = decode(nanos);
-            if !should_wait(Some(deadline), now) {
+            if !should_wait(Some(deadline), current) {
                 return false;
             }
-            std::thread::sleep(pause(attempts, deadline, now));
-            should_wait(Some(deadline), Instant::now())
+            wait(pause(attempts, deadline, current));
+            should_wait(Some(deadline), now())
         }))
     }
 
@@ -416,6 +425,7 @@ mod tests {
     use std::time::Instant;
 
     type BoxError = Box<dyn Error>;
+    use std::sync::atomic::AtomicU64;
 
     fn admitted() -> RuntimeFacts {
         RuntimeFacts {
@@ -547,26 +557,32 @@ mod tests {
         first_lock.execute_batch("BEGIN IMMEDIATE")?;
         second_lock.execute_batch("BEGIN IMMEDIATE")?;
         let deadline = OperationDeadline::default();
-        deadline.install(&mut waiting)?;
-        let guard = deadline.start(Duration::from_millis(600));
-        let started = Instant::now();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            first_lock.execute_batch("ROLLBACK")
-        });
-        let first_result = waiting.execute("INSERT INTO main.records VALUES (1)", []);
-        release.join().map_err(|_| "lock owner panicked")??;
-        first_result?;
+        let budget = Duration::from_millis(600);
+        let guard = deadline.start(budget);
+        let origin = decode(deadline.0.load(Ordering::Relaxed)) - budget;
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&elapsed);
+        let sleeper = Arc::clone(&elapsed);
+        let mut first_lock = Some(first_lock);
+        deadline.install_with_clock(
+            &mut waiting,
+            move || origin + Duration::from_nanos(clock.load(Ordering::Relaxed)),
+            move |pause| {
+                let elapsed = sleeper.fetch_add(pause.as_nanos() as u64, Ordering::Relaxed)
+                    + pause.as_nanos() as u64;
+                if elapsed >= 400_000_000 {
+                    drop(first_lock.take());
+                }
+            },
+        )?;
+        waiting.execute("INSERT INTO main.records VALUES (1)", [])?;
+        let first_wait = Duration::from_nanos(elapsed.load(Ordering::Relaxed));
+        assert!((Duration::from_millis(400)..Duration::from_millis(450)).contains(&first_wait));
         let second_result = waiting.execute("INSERT INTO second.records VALUES (1)", []);
-        let elapsed = started.elapsed();
         assert!(matches!(&second_result, Err(error) if is_busy(error)));
-        assert!(
-            elapsed >= Duration::from_millis(550),
-            "waits ended early: {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(850),
-            "a lock received a fresh budget: {elapsed:?}"
+        assert_eq!(
+            Duration::from_nanos(elapsed.load(Ordering::Relaxed)),
+            budget
         );
         drop(guard);
         second_lock.execute_batch("ROLLBACK")?;

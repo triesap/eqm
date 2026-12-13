@@ -231,7 +231,14 @@ waits, owner checkpoints and receipt rollback. Independent source and evidence
 review passed. The owning and standard gates passed 249 and 1076 executions,
 respectively. See the [S090 contention report](reports/S090.md).
 
-There are 90 numbered local acceptances. S091–S211 remain (121 unaccepted steps).
+S091 qualified bounded interrupted-publication inspection across all four
+committed reference families. It reports staged and orphan candidates, verifies
+exact originals, and surfaces missing and invalid originals. The owning and
+standard gates passed 254 and 1081 executions, respectively, followed by
+independent source and evidence acceptance. See the
+[S091 recovery report](reports/S091.md).
+
+There are 91 numbered local acceptances. S092–S211 remain (120 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

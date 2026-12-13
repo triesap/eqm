@@ -15,6 +15,9 @@ mod install;
 pub(in crate::storage) use install::OriginalFingerprint;
 pub use install::{InstallError, InstalledEvidenceObject, install_staged_evidence_object};
 pub(in crate::storage) use install::{read_installed_original, read_installed_original_named};
+pub(in crate::storage) use install::{
+    read_installed_original_with_exact_budget, same_original_state,
+};
 
 /// Bounded staging or validation failed before object publication.
 #[derive(Debug)]
@@ -180,6 +183,18 @@ fn read_bounded(
     before: &Metadata,
     limit: NonZeroUsize,
 ) -> Result<(RawEvidenceObject, Metadata), StageError> {
+    read_bounded_using(input, before, limit, true, |file, buffer| {
+        file.read_exact_at(buffer, 0)
+    })
+}
+
+fn read_bounded_using(
+    input: &File,
+    before: &Metadata,
+    limit: NonZeroUsize,
+    probe_end: bool,
+    read_exact: impl FnOnce(&File, &mut [u8]) -> io::Result<()>,
+) -> Result<(RawEvidenceObject, Metadata), StageError> {
     if !before.is_file() {
         return Err(StageError::NotRegular);
     }
@@ -191,7 +206,7 @@ fn read_bounded(
         return Err(StageError::LimitExceeded);
     }
     let mut bytes = vec![0; length];
-    input.read_exact_at(&mut bytes, 0).map_err(|error| {
+    read_exact(input, &mut bytes).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             StageError::InputChanged
         } else {
@@ -199,10 +214,11 @@ fn read_bounded(
         }
     })?;
     let mut extra = [0];
-    if input
-        .read_at(&mut extra, before.len())
-        .map_err(StageError::Io)?
-        != 0
+    if probe_end
+        && input
+            .read_at(&mut extra, before.len())
+            .map_err(StageError::Io)?
+            != 0
     {
         return Err(StageError::InputChanged);
     }
@@ -214,6 +230,24 @@ fn read_bounded(
     }
     let original = RawEvidenceObject::new(bytes).map_err(|_| StageError::LimitExceeded)?;
     Ok((original, after))
+}
+
+#[cfg(test)]
+#[test]
+fn exact_read_budget_detects_growth_via_metadata() -> Result<(), Box<dyn Error>> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(b"original")?;
+    let before = file.metadata()?;
+    let mut writer = file.try_clone()?;
+    let budget = NonZeroUsize::new(8).ok_or("fixture byte limit")?;
+    let result = read_bounded_using(&file, &before, budget, false, |reader, buffer| {
+        assert_eq!(buffer.len(), budget.get());
+        writer.write_all(b"x")?;
+        reader.read_exact_at(buffer, 0)
+    });
+    assert!(matches!(result, Err(StageError::InputChanged)));
+    assert_eq!(file.metadata()?.len(), 9);
+    Ok(())
 }
 
 fn stage_checked<'a>(
