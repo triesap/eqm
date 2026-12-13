@@ -1,7 +1,8 @@
 //! Actual v2 admission through object-first index publication.
 
 use eqm_application::storage::sqlite::{
-    CampaignHistoryError, ImportDelivery, IndexPublicationError, RunState, StoreEvidenceIndex,
+    CampaignHistoryError, ImportDelivery, IndexPublicationError, RunState, SnapshotError,
+    StoreEvidenceIndex, read_evidence_snapshot,
 };
 use eqm_application::{
     admit_evidence_bytes,
@@ -416,5 +417,57 @@ fn sqlite_open_rejects_an_unsafe_sidecar_before_creating_metadata() -> Result<()
     assert!(!index.exists());
     assert_eq!(fs::read(original)?, b"unrelated bytes");
     assert!(fs::symlink_metadata(sidecar)?.is_symlink());
+    Ok(())
+}
+
+#[test]
+fn published_originals_form_consistent_snapshot_generations() -> Result<(), Box<dyn Error>> {
+    let kind = EvidenceKind::Test;
+    let fixture = super::kind_fixture(kind)?;
+    let session = super::session_for(fixture.path())?;
+    let (value, expected) = super::record_for_kind(&super::projections(&session)?, kind)?;
+    let compact = super::seal(value)?;
+    let lineage = super::lineage()?;
+    let execution = super::execution()?;
+    let admission = admit_evidence_bytes(compact.raw_bytes(), &lineage, &execution, &expected)?;
+    let root = fixture.path().canonicalize()?;
+    let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+    let input = root.join("storage-original");
+    let staged = stage_input(&store, &input, admission.raw_bytes())?;
+    let installed = install_staged_evidence_object(&staged)?;
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    let before = read_evidence_snapshot(&mut writer, 16)?;
+    assert!(before.references().is_empty());
+    writer.commit_original(&installed, &admission)?;
+    let published = read_evidence_snapshot(&mut writer, 16)?;
+    assert_ne!(published.generation(), before.generation());
+    assert_eq!(published.references().len(), 1);
+    let reference = &published.references()[0];
+    assert_eq!(reference.raw(), admission.raw_identity());
+    assert_eq!(
+        reference.semantic().as_bytes(),
+        admission.semantic_identity().as_digest().as_bytes()
+    );
+    assert_eq!(
+        published
+            .load(&store, reference, reference.byte_length())?
+            .bytes(),
+        admission.raw_bytes()
+    );
+    let installed_path = root
+        .join(".eqm/store/objects")
+        .join(installed.digest().to_string());
+    let parked = root.join("parked-original");
+    fs::rename(&installed_path, &parked)?;
+    assert!(matches!(
+        read_evidence_snapshot(&mut writer, 16),
+        Err(SnapshotError::Object(InstallError::UnsafeEntry))
+    ));
+    fs::rename(&parked, &installed_path)?;
+    assert_eq!(read_evidence_snapshot(&mut writer, 16)?, published);
+    assert!(matches!(
+        read_evidence_snapshot(&mut writer, 0),
+        Err(SnapshotError::TooManyReferences)
+    ));
     Ok(())
 }

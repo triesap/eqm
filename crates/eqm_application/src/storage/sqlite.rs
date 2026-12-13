@@ -48,6 +48,16 @@ mod receipts;
 pub use receipts::{
     VerificationReceiptError, VerificationReceiptExpectation, VerificationReceiptOriginal,
 };
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod snapshots;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use snapshots::{EvidenceSnapshot, SnapshotError, SnapshotReference, read_evidence_snapshot};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 

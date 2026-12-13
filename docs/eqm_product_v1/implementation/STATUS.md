@@ -214,7 +214,12 @@ claims bound to an exact verification context, without reading any verified
 claim from receipt bytes. The owning and standard gates passed 217 and 1044
 executions, respectively. See the [S087 receipt report](reports/S087.md).
 
-There are 87 numbered local acceptances. S088–S211 remain (124 unaccepted steps).
+S088 read every committed evidence reference in one transaction as a content-derived
+generation and validated each installed original before returning an owned
+snapshot. The owning and standard gates passed 221 and 1048 executions,
+respectively. See the [S088 snapshot report](reports/S088.md).
+
+There are 88 numbered local acceptances. S089–S211 remain (123 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

@@ -784,6 +784,23 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S088 allocation:** Read all committed evidence references in one
+deferred transaction, in attempt and original order, within an explicit
+reference bound. Derive the snapshot generation inside that transaction as the
+digest of the ordered attempt, original, normalized identity and length of
+every committed reference, hashed inside that transaction, so one generation
+names exactly one reference set and a later commit that changes the set yields
+another generation. After the transaction ends,
+open and read every referenced installed original by exact digest and
+recorded length; a missing, moved or changed original, a committed row without
+its original mapping or stored length, or a count above the bound fails the
+whole snapshot and returns nothing. The
+returned snapshot owns its references and keeps no transaction open, so a
+concurrent writer can commit meanwhile without altering an already read
+generation. Loading a referenced original requires the retained store the
+snapshot was read from, a reference of that snapshot and a byte budget. Preparing evaluation inputs from
+a snapshot remains with its owning step.
+
 **DEV-035 S087 allocation:** Add index version 4 relations for verification
 receipts and their supporting material. A receipt reference binds the digest of
 the independently expected typed verification binding (object kind and digest,
