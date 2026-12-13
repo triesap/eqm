@@ -47,6 +47,7 @@ pub mod session;
 pub mod source;
 pub mod storage;
 pub mod structure;
+pub mod trust;
 
 pub use acquisition::{
     AcquisitionError, AcquisitionOutcome, AcquisitionReceipt, AcquisitionRequest, EvidenceVerifier,

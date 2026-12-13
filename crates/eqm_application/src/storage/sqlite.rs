@@ -36,11 +36,23 @@ mod supporting;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use supporting::{SupportingRecordError, SupportingRecordExpectation};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod receipts;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use receipts::{
+    VerificationReceiptError, VerificationReceiptExpectation, VerificationReceiptOriginal,
+};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 
 /// The current local index version, independent of evidence and result schemas.
-pub const EVIDENCE_INDEX_VERSION: i32 = 3;
+pub const EVIDENCE_INDEX_VERSION: i32 = 4;
 
 // Keep each statement exact. Reopen checks it against SQLite's stored shape,
 // including constraints, before handing the connection to index operations.
@@ -396,6 +408,31 @@ fn objects(version: i32) -> Option<Vec<(&'static str, &'static str, &'static str
     PRIMARY KEY (kind, context_digest, record_digest, raw_digest)
 ) STRICT, WITHOUT ROWID",
         )]),
+        4 => Some(vec![
+            (
+                "table",
+                "verification_receipts",
+                "CREATE TABLE verification_receipts (
+    binding_digest BLOB NOT NULL CHECK (length(binding_digest) = 32),
+    verifier_digest BLOB NOT NULL CHECK (length(verifier_digest) = 32),
+    raw_digest BLOB NOT NULL REFERENCES raw_objects(digest),
+    PRIMARY KEY (binding_digest, verifier_digest, raw_digest)
+) STRICT, WITHOUT ROWID",
+            ),
+            (
+                "table",
+                "verification_material",
+                "CREATE TABLE verification_material (
+    binding_digest BLOB NOT NULL CHECK (length(binding_digest) = 32),
+    verifier_digest BLOB NOT NULL CHECK (length(verifier_digest) = 32),
+    receipt_digest BLOB NOT NULL CHECK (length(receipt_digest) = 32),
+    material_digest BLOB NOT NULL REFERENCES raw_objects(digest),
+    PRIMARY KEY (binding_digest, verifier_digest, receipt_digest, material_digest),
+    FOREIGN KEY (binding_digest, verifier_digest, receipt_digest)
+        REFERENCES verification_receipts(binding_digest, verifier_digest, raw_digest)
+) STRICT, WITHOUT ROWID",
+            ),
+        ]),
         _ => None,
     }
 }
@@ -763,6 +800,40 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         assert_eq!((runs, originals), (1, 0));
+        assert_eq!(
+            header(&index.connection)?,
+            (APPLICATION_ID, EVIDENCE_INDEX_VERSION)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn version_three_supporting_reference_survives_additive_receipt_upgrade()
+    -> Result<(), Box<dyn Error>> {
+        let old = Connection::open_in_memory()?;
+        old.pragma_update(None, "application_id", APPLICATION_ID)?;
+        old.pragma_update(None, "user_version", 3)?;
+        for (_, _, create) in all_objects(3).ok_or("version 3")? {
+            old.execute_batch(create)?;
+        }
+        let digest = [9_u8; 32];
+        old.execute(
+            "INSERT INTO main.raw_objects VALUES (?1, 6)",
+            [digest.as_slice()],
+        )?;
+        old.execute(
+            "INSERT INTO main.supporting_originals VALUES (1, ?1, ?1, ?1)",
+            [digest.as_slice()],
+        )?;
+        let index = SqliteEvidenceIndex::initialize(old)?;
+        let (supporting, receipts, material): (i64, i64, i64) = index.connection.query_row(
+            "SELECT (SELECT count(*) FROM main.supporting_originals),
+                    (SELECT count(*) FROM main.verification_receipts),
+                    (SELECT count(*) FROM main.verification_material)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!((supporting, receipts, material), (1, 0, 0));
         assert_eq!(
             header(&index.connection)?,
             (APPLICATION_ID, EVIDENCE_INDEX_VERSION)

@@ -784,6 +784,24 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S087 allocation:** Add index version 4 relations for verification
+receipts and their supporting material. A receipt reference binds the digest of
+the independently expected typed verification binding (object kind and digest,
+obligation, canonical evidence subject, grouped participants and assignments
+when present, trust configuration and evaluation instant), an independently
+supplied verifier identity digest and the raw digest of the installed receipt
+original. Each supporting material reference names one installed original of
+the same receipt. Receipt bytes stay opaque to storage: no serialized check
+result, level or verified state is read, stored or returned, so a forged claim
+in these bytes has no effect and import must verify again. Publication requires
+published originals of the selected store, is idempotent per reference and
+never removes a material reference. Retrieval requires the exact reference and
+a byte budget, revalidates the installed original and returns unchecked bytes
+with the material digests; each material original is read separately by exact
+digest, and a reference whose original is no longer installed is unavailable.
+Receipt verification, verifier identity binding and trust-material policy
+remain with their owning steps.
+
 **DEV-035 S086 allocation:** Add an index version 3 relation for supporting
 records, keyed by exact family, typed subject or complete manifest context,
 semantic digest and raw digest. Retain original bytes in the existing object

@@ -209,7 +209,12 @@ originals as subject-bound index references. The owning and standard gates
 passed 467 and 1037 executions, respectively. See the
 [S086 supporting records report](reports/S086.md).
 
-There are 86 numbered local acceptances. S087–S211 remain (125 unaccepted steps).
+S087 stored verification receipts and their supporting material references as
+claims bound to an exact verification context, without reading any verified
+claim from receipt bytes. The owning and standard gates passed 217 and 1044
+executions, respectively. See the [S087 receipt report](reports/S087.md).
+
+There are 87 numbered local acceptances. S088–S211 remain (124 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

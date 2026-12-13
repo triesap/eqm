@@ -2,7 +2,7 @@
 
 use super::{StageError, StagedEvidenceObject, read_bounded, retains_name};
 use crate::storage::{StoreRootError, StoreRoots};
-use eqm_domain::{RawEvidenceObject, RawObjectDigest};
+use eqm_domain::{RawEvidenceObject, RawObjectDigest, Sha256Digest};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fsync, openat, statat};
 use rustix::io::Errno;
 use rustix::process::geteuid;
@@ -135,6 +135,16 @@ pub(in crate::storage) fn read_installed_original(
     digest: RawObjectDigest,
     length: NonZeroUsize,
 ) -> Result<RawEvidenceObject, InstallError> {
+    read_installed_original_named(store, digest.as_digest(), length)
+}
+
+/// Reads an installed original whose stored name is the given digest. The
+/// returned object's own digest must equal that name.
+pub(in crate::storage) fn read_installed_original_named(
+    store: &StoreRoots,
+    digest: Sha256Digest,
+    length: NonZeroUsize,
+) -> Result<RawEvidenceObject, InstallError> {
     store.publication_parents().map_err(InstallError::Store)?;
     let name = digest.to_string();
     let file = open_existing(store.objects(), &name)?;
@@ -143,7 +153,7 @@ pub(in crate::storage) fn read_installed_original(
         store.objects().metadata().map_err(InstallError::Io)?.dev(),
     )?;
     let original = read_existing(&file, length)?;
-    if original.digest() != digest {
+    if original.digest().as_digest() != digest {
         return Err(InstallError::Collision);
     }
     store.publication_parents().map_err(InstallError::Store)?;
