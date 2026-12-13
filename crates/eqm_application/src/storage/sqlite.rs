@@ -58,11 +58,21 @@ mod snapshots;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use snapshots::{EvidenceSnapshot, SnapshotError, SnapshotReference, read_evidence_snapshot};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod queries;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use queries::{CoordinateQuery, LocatedReference, QueryError, query_evidence};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 
 /// The current local index version, independent of evidence and result schemas.
-pub const EVIDENCE_INDEX_VERSION: i32 = 4;
+pub const EVIDENCE_INDEX_VERSION: i32 = 5;
 
 // Keep each statement exact. Reopen checks it against SQLite's stored shape,
 // including constraints, before handing the connection to index operations.
@@ -441,6 +451,51 @@ fn objects(version: i32) -> Option<Vec<(&'static str, &'static str, &'static str
     FOREIGN KEY (binding_digest, verifier_digest, receipt_digest)
         REFERENCES verification_receipts(binding_digest, verifier_digest, raw_digest)
 ) STRICT, WITHOUT ROWID",
+            ),
+        ]),
+        5 => Some(vec![
+            (
+                "table",
+                "evidence_coordinates",
+                "CREATE TABLE evidence_coordinates (
+    attempt_id INTEGER NOT NULL,
+    raw_digest BLOB NOT NULL CHECK (length(raw_digest) = 32),
+    specification_digest BLOB NOT NULL CHECK (length(specification_digest) = 32),
+    policy_digest BLOB NOT NULL CHECK (length(policy_digest) = 32),
+    PRIMARY KEY (attempt_id, raw_digest),
+    FOREIGN KEY (attempt_id, raw_digest)
+        REFERENCES committed_evidence(attempt_id, raw_digest)
+) STRICT, WITHOUT ROWID",
+            ),
+            (
+                "index",
+                "evidence_coordinates_by_specification",
+                "CREATE INDEX evidence_coordinates_by_specification
+ON evidence_coordinates (specification_digest, attempt_id, raw_digest)",
+            ),
+            (
+                "index",
+                "evidence_coordinates_by_policy",
+                "CREATE INDEX evidence_coordinates_by_policy
+ON evidence_coordinates (policy_digest, attempt_id, raw_digest)",
+            ),
+            (
+                "index",
+                "execution_attempts_by_campaign",
+                "CREATE INDEX execution_attempts_by_campaign
+ON execution_attempts (campaign, id)",
+            ),
+            (
+                "index",
+                "execution_attempts_by_attempt",
+                "CREATE INDEX execution_attempts_by_attempt
+ON execution_attempts (attempt, id)",
+            ),
+            (
+                "index",
+                "execution_attempts_by_subject",
+                "CREATE INDEX execution_attempts_by_subject
+ON execution_attempts (subject, id)",
             ),
         ]),
         _ => None,
@@ -844,6 +899,38 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         assert_eq!((supporting, receipts, material), (1, 0, 0));
+        assert_eq!(
+            header(&index.connection)?,
+            (APPLICATION_ID, EVIDENCE_INDEX_VERSION)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn version_four_receipt_survives_additive_coordinate_upgrade() -> Result<(), Box<dyn Error>> {
+        let old = Connection::open_in_memory()?;
+        old.pragma_update(None, "application_id", APPLICATION_ID)?;
+        old.pragma_update(None, "user_version", 4)?;
+        for (_, _, create) in all_objects(4).ok_or("version 4")? {
+            old.execute_batch(create)?;
+        }
+        let digest = [4_u8; 32];
+        old.execute(
+            "INSERT INTO main.raw_objects VALUES (?1, 5)",
+            [digest.as_slice()],
+        )?;
+        old.execute(
+            "INSERT INTO main.verification_receipts VALUES (?1, ?1, ?1)",
+            [digest.as_slice()],
+        )?;
+        let index = SqliteEvidenceIndex::initialize(old)?;
+        let (receipts, coordinates): (i64, i64) = index.connection.query_row(
+            "SELECT (SELECT count(*) FROM main.verification_receipts),
+                    (SELECT count(*) FROM main.evidence_coordinates)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((receipts, coordinates), (1, 0));
         assert_eq!(
             header(&index.connection)?,
             (APPLICATION_ID, EVIDENCE_INDEX_VERSION)

@@ -219,7 +219,14 @@ generation and validated each installed original before returning an owned
 snapshot. The owning and standard gates passed 221 and 1048 executions,
 respectively. See the [S088 snapshot report](reports/S088.md).
 
-There are 88 numbered local acceptances. S089–S211 remain (123 unaccepted steps).
+S089 recorded each committed reference's specification and selected-policy
+digests and
+answered exact coordinate queries from keys and indexes without opening an
+evidence file, equal to a full scan on a synthetic history with conflicts.
+The owning and standard gates passed 227 and 1054 executions,
+respectively. See the [S089 coordinate query report](reports/S089.md).
+
+There are 89 numbered local acceptances. S090–S211 remain (122 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

@@ -784,6 +784,28 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S089 allocation:** Add an index version 5 relation that records, for
+each committed reference, the typed evidence-specification digest and the
+typed selected-policy digest, which covers the profile selection, of its
+admitted result. Add indexes by specification, by policy, and on the lineage by
+campaign, by attempt and by canonical subject. Publication derives both
+identities from the admitted result and records them in the transaction that
+commits the reference; a later delivery of the same reference must state the
+same coordinates, and a reference committed without coordinates is not
+completed by a replay: index rebuild owns that. A coordinate query applies
+optional exact conditions on canonical subject bytes, specification digest,
+policy digest, campaign and attempt. Only present conditions enter the
+statement, each as an equality on a stored key or indexed column, so SQLite
+seeks instead of testing every reference; a test checks the query plan of each
+single-condition query. The query opens no evidence file, returns references
+in attempt and original order and reports for each whether its attempt also
+holds a contradicting normalized assertion. Because that flag describes a
+whole attempt, every reference in every matching reference's attempt must
+resolve to its original mapping; otherwise the whole query fails as incomplete
+metadata. A reference
+published before this version cannot match a specification or policy condition
+and reports absent coordinates rather than a guess.
+
 **DEV-035 S088 allocation:** Read all committed evidence references in one
 deferred transaction, in attempt and original order, within an explicit
 reference bound. Derive the snapshot generation inside that transaction as the

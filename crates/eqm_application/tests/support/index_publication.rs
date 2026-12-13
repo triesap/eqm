@@ -1,8 +1,8 @@
 //! Actual v2 admission through object-first index publication.
 
 use eqm_application::storage::sqlite::{
-    CampaignHistoryError, ImportDelivery, IndexPublicationError, RunState, SnapshotError,
-    StoreEvidenceIndex, read_evidence_snapshot,
+    CampaignHistoryError, CoordinateQuery, ImportDelivery, IndexPublicationError, RunState,
+    SnapshotError, StoreEvidenceIndex, query_evidence, read_evidence_snapshot,
 };
 use eqm_application::{
     admit_evidence_bytes,
@@ -12,7 +12,7 @@ use eqm_application::{
     },
 };
 use eqm_domain::EvidenceKind;
-use eqm_protocol::{EvidencePayloadV2Dto, WireUint};
+use eqm_protocol::{EvidencePayloadV2Dto, WireUint, canonical_evidence_subject_v2};
 use rusqlite::{Connection, params};
 use std::error::Error;
 use std::fs::{self, File};
@@ -454,6 +454,30 @@ fn published_originals_form_consistent_snapshot_generations() -> Result<(), Box<
             .bytes(),
         admission.raw_bytes()
     );
+    // Publication records the result's typed specification and selected
+    // policy, and the indexed query finds the reference by them without an
+    // original read.
+    let subject = canonical_evidence_subject_v2(admission.result().subject())?;
+    let coordinates = CoordinateQuery {
+        subject: Some(&subject),
+        specification: Some(admission.evidence_spec_digest().as_digest()),
+        policy: Some(admission.policy_digest().as_digest()),
+        ..Default::default()
+    };
+    let found = query_evidence(&mut writer, &coordinates)?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].raw(), admission.raw_identity().as_digest());
+    assert_eq!(found[0].specification(), coordinates.specification);
+    assert_eq!(found[0].policy(), coordinates.policy);
+    assert!(!found[0].conflicted());
+    let by_policy = query_evidence(
+        &mut writer,
+        &CoordinateQuery {
+            policy: coordinates.policy,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(by_policy, found);
     let installed_path = root
         .join(".eqm/store/objects")
         .join(installed.digest().to_string());

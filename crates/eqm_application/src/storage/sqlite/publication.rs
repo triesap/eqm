@@ -2,9 +2,12 @@
 
 use super::{IndexSchemaError, SqliteEvidenceIndex, verify_schema};
 use crate::storage::{InstallError, InstalledEvidenceObject, StoreRootError, StoreRoots};
-use eqm_domain::{EvidenceLineage, RawObjectDigest, SemanticEvidenceDigest};
+use eqm_domain::{EvidenceLineage, RawObjectDigest, SemanticEvidenceDigest, Sha256Digest};
 use eqm_protocol::{AdmittedEvidenceV2, V2DtoError, canonical_evidence_subject_v2};
-use rusqlite::{Connection, DEFAULT_NAME, FileControl, OpenFlags, TransactionBehavior, params};
+use rusqlite::{
+    Connection, DEFAULT_NAME, FileControl, OpenFlags, OptionalExtension, TransactionBehavior,
+    params,
+};
 use rustix::fd::OwnedFd;
 use rustix::fs::{
     AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, flock, fstat, openat, statat,
@@ -35,6 +38,9 @@ pub enum IndexPublicationError {
     ForeignOriginal,
     /// The index holds incompatible metadata for the same original.
     MetadataConflict,
+    /// A committed reference has no recorded coordinates and was not
+    /// created by this delivery.
+    MissingCoordinates,
     /// A committed reference of the exact attempt lacks its original mapping.
     IncompleteReference,
     /// Index schema or connection configuration failed its validation.
@@ -71,6 +77,9 @@ impl Display for IndexPublicationError {
             }
             Self::Subject(error) => {
                 write!(formatter, "evidence subject cannot be encoded: {error}")
+            }
+            Self::MissingCoordinates => {
+                formatter.write_str("committed reference has no recorded coordinates")
             }
             Self::Io(error) => write!(formatter, "evidence index filesystem check failed: {error}"),
         }
@@ -180,12 +189,15 @@ impl<'a> StoreEvidenceIndex<'a> {
         }
         let subject = canonical_evidence_subject_v2(admitted.result().subject())
             .map_err(IndexPublicationError::Subject)?;
+        let (specification, policy) = result_coordinates(admitted);
         let reference = ImportReference {
             raw: original.digest(),
             semantic: admitted.semantic_identity(),
             byte_length: installed.byte_len().get() as i64,
             subject: &subject,
             lineage: admitted.lineage(),
+            specification,
+            policy,
         };
         let store = self.store;
         let database = &self.database;
@@ -363,6 +375,18 @@ struct ImportReference<'a> {
     byte_length: i64,
     subject: &'a [u8],
     lineage: &'a EvidenceLineage,
+    specification: Sha256Digest,
+    policy: Sha256Digest,
+}
+
+/// Exact coordinate identities of one admitted result: its typed evidence
+/// specification and its typed selected policy, which covers the profile
+/// selection. Both are the identities admission already established.
+pub(super) fn result_coordinates(admitted: &AdmittedEvidenceV2) -> (Sha256Digest, Sha256Digest) {
+    (
+        admitted.evidence_spec_digest().as_digest(),
+        admitted.policy_digest().as_digest(),
+    )
 }
 
 pub(super) fn record_raw_object(
@@ -458,6 +482,37 @@ fn insert_reference(
          ON CONFLICT(attempt_id, raw_digest) DO NOTHING",
         params![attempt_id, raw],
     )?;
+    // One exact reference carries one exact specification and selected
+    // policy. A replay must state the same coordinates as its first delivery,
+    // and a reference committed before coordinates were recorded is not
+    // completed by a replay: rebuild owns that.
+    let coordinates = params![
+        attempt_id,
+        raw,
+        reference.specification.as_bytes().as_slice(),
+        reference.policy.as_bytes().as_slice()
+    ];
+    let recorded: Option<bool> = transaction
+        .query_row(
+            "SELECT specification_digest = ?3 AND policy_digest = ?4
+               FROM main.evidence_coordinates WHERE attempt_id = ?1 AND raw_digest = ?2",
+            coordinates,
+            |row| row.get(0),
+        )
+        .optional()?;
+    match recorded {
+        Some(true) => {}
+        Some(false) => return Err(IndexPublicationError::MetadataConflict),
+        None if inserted == 0 => return Err(IndexPublicationError::MissingCoordinates),
+        None => {
+            transaction.execute(
+                "INSERT INTO main.evidence_coordinates
+                     (attempt_id, raw_digest, specification_digest, policy_digest)
+                 VALUES (?1, ?2, ?3, ?4)",
+                coordinates,
+            )?;
+        }
+    }
     let (has_alternate, attempt_conflicted) = transaction.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM main.committed_evidence AS ref
@@ -567,6 +622,91 @@ mod tests {
     }
 
     #[test]
+    fn coordinates_are_recorded_once_and_never_completed_by_a_replay() -> Result<(), Box<dyn Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+        let bytes = b"original bytes";
+        let path = root.join("input");
+        fs::write(&path, bytes)?;
+        let limit = NonZeroUsize::new(bytes.len()).ok_or("fixture size")?;
+        let staged = stage_evidence_object(&store, &File::open(&path)?, limit)?;
+        let installed = install_staged_evidence_object(&staged)?;
+        let mut writer = StoreEvidenceIndex::open(&store)?;
+        let lineage = EvidenceLineage::from_parts(EvidenceLineageParts {
+            plan: Some(PlanId::new("fixture.plan")?),
+            campaign: Some(CampaignId::new("fixture.campaign")?),
+            run: Some(RunId::new("fixture.run")?),
+            logical_case: Some(LogicalCaseId::new("fixture.case")?),
+            attempt: Some(AttemptId::new("fixture.attempt")?),
+        })?;
+        let mut reference = ImportReference {
+            raw: installed.digest(),
+            semantic: SemanticEvidenceDigest::hash_content(b"schema fixture assertion"),
+            byte_length: installed.byte_len().get() as i64,
+            subject: b"schema fixture subject",
+            lineage: &lineage,
+            specification: Sha256Digest::hash_content(b"specification fixture"),
+            policy: Sha256Digest::hash_content(b"policy"),
+        };
+        let insert = |writer: &mut StoreEvidenceIndex<'_>, reference: &ImportReference<'_>| {
+            let transaction = writer
+                .index
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            verify_schema(&transaction).map_err(IndexPublicationError::Schema)?;
+            let receipt = insert_reference(&transaction, reference)?;
+            transaction.commit().map_err(IndexPublicationError::from)?;
+            Ok::<_, IndexPublicationError>(receipt)
+        };
+        assert_eq!(
+            insert(&mut writer, &reference)?.delivery,
+            ImportDelivery::NewAssertion
+        );
+        assert_eq!(
+            insert(&mut writer, &reference)?.delivery,
+            ImportDelivery::ExactReplay
+        );
+        let coordinates = |connection: &Connection| -> rusqlite::Result<i64> {
+            connection.query_row(
+                "SELECT count(*) FROM main.evidence_coordinates WHERE attempt_id = (
+                     SELECT id FROM main.execution_attempts WHERE run = 'fixture.run')",
+                [],
+                |row| row.get(0),
+            )
+        };
+        assert_eq!(coordinates(&writer.index.connection)?, 1);
+        // A replay that states other coordinates changes nothing.
+        reference.policy = Sha256Digest::hash_content(b"other policy");
+        assert!(matches!(
+            insert(&mut writer, &reference),
+            Err(IndexPublicationError::MetadataConflict)
+        ));
+        reference.policy = Sha256Digest::hash_content(b"policy");
+        // A reference committed before coordinates were recorded is not
+        // completed by a replay.
+        writer
+            .index
+            .connection
+            .pragma_update(None, "foreign_keys", false)?;
+        writer
+            .index
+            .connection
+            .execute("DELETE FROM main.evidence_coordinates", [])?;
+        writer
+            .index
+            .connection
+            .pragma_update(None, "foreign_keys", true)?;
+        assert!(matches!(
+            insert(&mut writer, &reference),
+            Err(IndexPublicationError::MissingCoordinates)
+        ));
+        assert_eq!(coordinates(&writer.index.connection)?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn interruption_before_commit_leaves_only_an_unindexed_original() -> Result<(), Box<dyn Error>>
     {
         let directory = tempfile::tempdir()?;
@@ -592,6 +732,8 @@ mod tests {
             byte_length: installed.byte_len().get() as i64,
             subject: b"schema fixture subject",
             lineage: &lineage,
+            specification: Sha256Digest::hash_content(b"specification fixture"),
+            policy: Sha256Digest::hash_content(b"policy"),
         };
         let observer = Connection::open(store.index_directory()?.join(DATABASE_NAME))?;
         let transaction = writer
