@@ -784,6 +784,20 @@ join because the ordering source changes. These contribute to RA04/RA05/RA07;
 whole regression and complete-evaluator acceptance remain open, with mandatory
 independent whole-universe/reference-evaluator review before S077.
 
+**DEV-035 S084 allocation:** Keep the v1 index tables. The committed
+attempt/raw key makes exact delivery idempotent. Classify a new raw original
+as a new assertion or an alternate original of an already committed semantic
+assertion for the exact attempt. Independently report whether that attempt
+has more than one semantic assertion. Preserve all such committed references
+and derive the conflict from those durable rows within the publication
+transaction, including on replay after reopen. A committed reference of that
+attempt without a resolvable original mapping rejects the publication
+instead of deriving its delivery and conflict state. Leave snapshot reads to
+their owning step. Remove the invocation-local CI run guard. The existing delegated
+result verifier checks each result independently and carries the immutable run
+as provenance. Persistent v2 import uses exact admitted subject and five-part
+lineage. Retain byte and signature checks and confer no additional trust.
+
 **DEV-035 S083 allocation:** Bind the native writer to the selected store's
 private index file. Coordinate exclusive first creation through the retained
 directory descriptor. Open SQLite without creation or symlink following,

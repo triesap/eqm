@@ -1,6 +1,6 @@
 //! Actual v2 admission through object-first index publication.
 
-use eqm_application::storage::sqlite::{IndexPublicationError, StoreEvidenceIndex};
+use eqm_application::storage::sqlite::{ImportDelivery, IndexPublicationError, StoreEvidenceIndex};
 use eqm_application::{
     admit_evidence_bytes,
     storage::{
@@ -9,7 +9,8 @@ use eqm_application::{
     },
 };
 use eqm_domain::EvidenceKind;
-use rusqlite::Connection;
+use eqm_protocol::{EvidencePayloadV2Dto, WireUint};
+use rusqlite::{Connection, params};
 use std::error::Error;
 use std::fs::{self, File};
 use std::num::NonZeroUsize;
@@ -88,12 +89,37 @@ fn committed_index_exposes_only_matching_installed_originals_in_its_store()
     let receipt = writer.commit_original(&installed, &first)?;
     assert_eq!(receipt.raw(), first.raw_identity());
     assert_eq!(receipt.semantic(), first.semantic_identity());
+    assert_eq!(receipt.delivery(), ImportDelivery::NewAssertion);
+    assert!(!receipt.attempt_conflicted());
     let reopened_store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
     let alternate = stage_input(&reopened_store, &input, other.raw_bytes())?;
     let alternate_installed = install_staged_evidence_object(&alternate)?;
     let receipt = writer.commit_original(&alternate_installed, &other)?;
     assert_eq!(receipt.raw(), other.raw_identity());
+    assert_eq!(receipt.delivery(), ImportDelivery::AlternateOriginal);
+    assert!(!receipt.attempt_conflicted());
     drop(writer);
+
+    let replay_store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+    let replay_input = root.join("replayed-encodings");
+    let mut replayed = Vec::new();
+    for admission in [&first, &other] {
+        let staged = stage_input(&replay_store, &replay_input, admission.raw_bytes())?;
+        let installed = install_staged_evidence_object(&staged)?;
+        assert!(
+            !installed.created(),
+            "replay must find the published original"
+        );
+        let mut writer = StoreEvidenceIndex::open(&replay_store)?;
+        let result = writer.commit_original(&installed, admission)?;
+        assert_eq!(result.raw(), admission.raw_identity());
+        assert_eq!(result.semantic(), admission.semantic_identity());
+        assert_eq!(result.delivery(), ImportDelivery::ExactReplay);
+        assert!(!result.attempt_conflicted());
+        replayed.push(installed);
+    }
+    assert_eq!(replayed[0].read_original()?.bytes(), first.raw_bytes());
+    assert_eq!(replayed[1].read_original()?.bytes(), other.raw_bytes());
 
     let reopened = Connection::open(index_path(&root))?;
     let totals: (i64, i64, i64) = reopened.query_row(
@@ -109,6 +135,183 @@ fn committed_index_exposes_only_matching_installed_originals_in_its_store()
         other.raw_bytes()
     );
     Ok(())
+}
+
+#[test]
+fn exact_replay_and_attempt_conflict_survive_reopen() -> Result<(), Box<dyn Error>> {
+    let kind = EvidenceKind::Test;
+    let fixture = super::kind_fixture(kind)?;
+    let session = super::session_for(fixture.path())?;
+    let (mut value, expected) = super::record_for_kind(&super::projections(&session)?, kind)?;
+    let passed = super::seal(value.clone())?;
+    let EvidencePayloadV2Dto::Test { execution } = &mut value.payload else {
+        return Err("expected test execution".into());
+    };
+    execution.attempts[0].outcome = "failed".to_owned();
+    execution.counts.passed = WireUint::new(0);
+    execution.counts.failed = WireUint::new(1);
+    let failed = super::seal(value)?;
+    let lineage = super::lineage()?;
+    let execution = super::execution()?;
+    let first = admit_evidence_bytes(passed.raw_bytes(), &lineage, &execution, &expected)?;
+    let conflict = admit_evidence_bytes(failed.raw_bytes(), &lineage, &execution, &expected)?;
+    assert_ne!(first.semantic_identity(), conflict.semantic_identity());
+
+    let root = fixture.path().canonicalize()?;
+    let input = root.join("replayed-original");
+    {
+        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+        let staged = stage_input(&store, &input, first.raw_bytes())?;
+        let installed = install_staged_evidence_object(&staged)?;
+        let mut writer = StoreEvidenceIndex::open(&store)?;
+        let result = writer.commit_original(&installed, &first)?;
+        assert_eq!(result.delivery(), ImportDelivery::NewAssertion);
+        assert!(!result.attempt_conflicted());
+    }
+    {
+        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+        let staged = stage_input(&store, &input, first.raw_bytes())?;
+        let installed = install_staged_evidence_object(&staged)?;
+        let mut writer = StoreEvidenceIndex::open(&store)?;
+        let result = writer.commit_original(&installed, &first)?;
+        assert_eq!(result.delivery(), ImportDelivery::ExactReplay);
+        assert!(!result.attempt_conflicted());
+
+        let staged = stage_input(&store, &input, conflict.raw_bytes())?;
+        let installed = install_staged_evidence_object(&staged)?;
+        let result = writer.commit_original(&installed, &conflict)?;
+        assert_eq!(result.delivery(), ImportDelivery::NewAssertion);
+        assert!(result.attempt_conflicted());
+    }
+    let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+    let staged = stage_input(&store, &input, first.raw_bytes())?;
+    let installed = install_staged_evidence_object(&staged)?;
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    let result = writer.commit_original(&installed, &first)?;
+    assert_eq!(result.delivery(), ImportDelivery::ExactReplay);
+    assert!(result.attempt_conflicted());
+    drop(writer);
+
+    let reopened = Connection::open(index_path(&root))?;
+    let totals: (i64, i64, i64) = reopened.query_row(
+        "SELECT count(*), count(DISTINCT attempt_id), count(DISTINCT semantic_digest)
+         FROM main.committed_evidence JOIN main.evidence_originals USING (raw_digest)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(totals, (2, 1, 2));
+    Ok(())
+}
+
+#[test]
+fn unresolvable_committed_reference_of_the_attempt_rejects_replay() -> Result<(), Box<dyn Error>> {
+    let kind = EvidenceKind::Test;
+    let fixture = super::kind_fixture(kind)?;
+    let session = super::session_for(fixture.path())?;
+    let (mut value, expected) = super::record_for_kind(&super::projections(&session)?, kind)?;
+    let passed = super::seal(value.clone())?;
+    let EvidencePayloadV2Dto::Test { execution } = &mut value.payload else {
+        return Err("expected test execution".into());
+    };
+    execution.attempts[0].outcome = "failed".to_owned();
+    execution.counts.passed = WireUint::new(0);
+    execution.counts.failed = WireUint::new(1);
+    let failed = super::seal(value)?;
+    let lineage = super::lineage()?;
+    let execution = super::execution()?;
+    let first = admit_evidence_bytes(passed.raw_bytes(), &lineage, &execution, &expected)?;
+    let conflict = admit_evidence_bytes(failed.raw_bytes(), &lineage, &execution, &expected)?;
+
+    let root = fixture.path().canonicalize()?;
+    let input = root.join("unresolvable-original");
+    let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+    let mut first_installed = None;
+    {
+        let mut writer = StoreEvidenceIndex::open(&store)?;
+        for admission in [&first, &conflict] {
+            let staged = stage_input(&store, &input, admission.raw_bytes())?;
+            let installed = install_staged_evidence_object(&staged)?;
+            let result = writer.commit_original(&installed, admission)?;
+            let is_first = admission.semantic_identity() == first.semantic_identity();
+            assert_eq!(result.attempt_conflicted(), !is_first);
+            if is_first {
+                first_installed = Some(installed);
+            }
+        }
+    }
+    let first_installed = first_installed.ok_or("first original was not installed")?;
+
+    // An external writer with foreign-key enforcement disabled removes the
+    // mapping of the conflicting original, leaving a committed reference that
+    // cannot be resolved to an exact original.
+    let external = Connection::open(index_path(&root))?;
+    external.pragma_update(None, "foreign_keys", false)?;
+    let conflict_raw = conflict.raw_identity().as_digest().as_bytes().to_vec();
+    let removed = external.execute(
+        "DELETE FROM main.evidence_originals WHERE raw_digest = ?1",
+        [&conflict_raw],
+    )?;
+    assert_eq!(removed, 1);
+    drop(external);
+
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    assert_eq!(writer_reopen_counts(&root)?, (2, 1));
+    assert!(matches!(
+        writer.commit_original(&first_installed, &first),
+        Err(IndexPublicationError::IncompleteReference)
+    ));
+    drop(writer);
+    assert_eq!(writer_reopen_counts(&root)?, (2, 1));
+
+    // Restore the conflicting mapping alone. With every reference resolvable
+    // again, the replay is exact and still reports the recorded conflict.
+    let conflict_semantic = conflict.semantic_identity().as_digest().as_bytes().to_vec();
+    let external = Connection::open(index_path(&root))?;
+    external.pragma_update(None, "foreign_keys", false)?;
+    external.execute(
+        "INSERT INTO main.evidence_originals (raw_digest, semantic_digest) VALUES (?1, ?2)",
+        params![&conflict_raw, &conflict_semantic],
+    )?;
+    drop(external);
+
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    let result = writer.commit_original(&first_installed, &first)?;
+    assert_eq!(result.delivery(), ImportDelivery::ExactReplay);
+    assert!(result.attempt_conflicted());
+    drop(writer);
+    assert_eq!(writer_reopen_counts(&root)?, (2, 2));
+
+    // Losing only the replayed original's own mapping must reject rather than
+    // let the replay recreate the mapping and report exact delivery.
+    let first_raw = first.raw_identity().as_digest().as_bytes().to_vec();
+    let external = Connection::open(index_path(&root))?;
+    external.pragma_update(None, "foreign_keys", false)?;
+    let removed = external.execute(
+        "DELETE FROM main.evidence_originals WHERE raw_digest = ?1",
+        [&first_raw],
+    )?;
+    assert_eq!(removed, 1);
+    drop(external);
+
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    assert!(matches!(
+        writer.commit_original(&first_installed, &first),
+        Err(IndexPublicationError::IncompleteReference)
+    ));
+    drop(writer);
+    assert_eq!(writer_reopen_counts(&root)?, (2, 1));
+    Ok(())
+}
+
+fn writer_reopen_counts(root: &Path) -> Result<(i64, i64), Box<dyn Error>> {
+    let connection = Connection::open(index_path(root))?;
+    let counts = connection.query_row(
+        "SELECT (SELECT count(*) FROM main.committed_evidence),
+         (SELECT count(*) FROM main.evidence_originals)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(counts)
 }
 
 #[test]

@@ -35,6 +35,8 @@ pub enum IndexPublicationError {
     ForeignOriginal,
     /// The index holds incompatible metadata for the same original.
     MetadataConflict,
+    /// A committed reference of the exact attempt lacks its original mapping.
+    IncompleteReference,
     /// Index schema or connection configuration failed its validation.
     Schema(IndexSchemaError),
     /// The exact admission subject could not be encoded.
@@ -60,6 +62,9 @@ impl Display for IndexPublicationError {
             }
             Self::MetadataConflict => {
                 formatter.write_str("stored original identity has conflicting metadata")
+            }
+            Self::IncompleteReference => {
+                formatter.write_str("committed reference of the attempt lacks its original")
             }
             Self::Schema(error) => {
                 write!(formatter, "evidence index rejected the reference: {error}")
@@ -91,11 +96,24 @@ impl From<rusqlite::Error> for IndexPublicationError {
     }
 }
 
-/// Identities made visible together by a committed local index transaction.
+/// How the exact attempt had previously recorded the delivered assertion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportDelivery {
+    /// The attempt had no reference to this semantic assertion.
+    NewAssertion,
+    /// The same semantic assertion already had a different raw original.
+    AlternateOriginal,
+    /// The attempt already referenced this exact original.
+    ExactReplay,
+}
+
+/// Identities and attempt state observed in a committed local index transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommittedEvidenceReference {
     raw: RawObjectDigest,
     semantic: SemanticEvidenceDigest,
+    delivery: ImportDelivery,
+    attempt_conflicted: bool,
 }
 
 impl CommittedEvidenceReference {
@@ -109,6 +127,18 @@ impl CommittedEvidenceReference {
     #[must_use]
     pub const fn semantic(&self) -> SemanticEvidenceDigest {
         self.semantic
+    }
+
+    /// Delivery classification within this exact attempt.
+    #[must_use]
+    pub const fn delivery(&self) -> ImportDelivery {
+        self.delivery
+    }
+
+    /// Whether multiple semantic assertions are committed for this attempt.
+    #[must_use]
+    pub const fn attempt_conflicted(&self) -> bool {
+        self.attempt_conflicted
     }
 }
 
@@ -356,20 +386,6 @@ fn insert_reference(
         "INSERT INTO main.semantic_objects VALUES (?1) ON CONFLICT(digest) DO NOTHING",
         [semantic],
     )?;
-    transaction.execute(
-        "INSERT INTO main.evidence_originals VALUES (?1, ?2)
-         ON CONFLICT(raw_digest) DO NOTHING",
-        params![raw, semantic],
-    )?;
-    let mapping_matches: bool = transaction.query_row(
-        "SELECT semantic_digest = ?2 FROM main.evidence_originals WHERE raw_digest = ?1",
-        params![raw, semantic],
-        |row| row.get(0),
-    )?;
-    if !mapping_matches {
-        return Err(IndexPublicationError::MetadataConflict);
-    }
-
     let plan = reference.lineage.plan().as_str();
     let campaign = reference.lineage.campaign().as_str();
     let run = reference.lineage.run().as_str();
@@ -395,13 +411,67 @@ fn insert_reference(
         coordinate,
         |row| row.get(0),
     )?;
+    // Every reference already committed for this attempt must resolve to one
+    // exact original. No original mapping is written before this check, so a
+    // replay cannot silently repair an unresolved reference.
+    let (committed, resolvable) = transaction.query_row(
+        "SELECT (
+             SELECT count(*) FROM main.committed_evidence WHERE attempt_id = ?1
+         ), (
+             SELECT count(*) FROM main.committed_evidence AS ref
+             JOIN main.evidence_originals AS original USING (raw_digest)
+             WHERE ref.attempt_id = ?1
+         )",
+        [attempt_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    if committed != resolvable {
+        return Err(IndexPublicationError::IncompleteReference);
+    }
     transaction.execute(
-        "INSERT INTO main.committed_evidence (attempt_id, raw_digest) VALUES (?1, ?2)",
+        "INSERT INTO main.evidence_originals VALUES (?1, ?2)
+         ON CONFLICT(raw_digest) DO NOTHING",
+        params![raw, semantic],
+    )?;
+    let mapping_matches: bool = transaction.query_row(
+        "SELECT semantic_digest = ?2 FROM main.evidence_originals WHERE raw_digest = ?1",
+        params![raw, semantic],
+        |row| row.get(0),
+    )?;
+    if !mapping_matches {
+        return Err(IndexPublicationError::MetadataConflict);
+    }
+    let inserted = transaction.execute(
+        "INSERT INTO main.committed_evidence (attempt_id, raw_digest) VALUES (?1, ?2)
+         ON CONFLICT(attempt_id, raw_digest) DO NOTHING",
         params![attempt_id, raw],
     )?;
+    let (has_alternate, attempt_conflicted) = transaction.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM main.committed_evidence AS ref
+             JOIN main.evidence_originals AS original USING (raw_digest)
+             WHERE ref.attempt_id = ?1 AND original.semantic_digest = ?2
+                   AND ref.raw_digest <> ?3
+         ), EXISTS (
+             SELECT 1 FROM main.committed_evidence AS ref
+             JOIN main.evidence_originals AS original USING (raw_digest)
+             WHERE ref.attempt_id = ?1 AND original.semantic_digest <> ?2
+         )",
+        params![attempt_id, semantic, raw],
+        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+    )?;
+    let delivery = if inserted == 0 {
+        ImportDelivery::ExactReplay
+    } else if has_alternate {
+        ImportDelivery::AlternateOriginal
+    } else {
+        ImportDelivery::NewAssertion
+    };
     Ok(CommittedEvidenceReference {
         raw: reference.raw,
         semantic: reference.semantic,
+        delivery,
+        attempt_conflicted,
     })
 }
 

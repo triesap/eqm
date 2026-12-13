@@ -3,7 +3,7 @@
 use crate::persistence::{EvidenceWriteError, validate_evidence_result_bytes};
 use eqm_domain::{CiRunRef, ProducerRef, Sha256Digest, TrustLevel};
 use eqm_protocol::{EvidenceResultDto, EvidenceSubjectDto};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -57,12 +57,6 @@ pub struct CiImportAuthority {
     pub trusted_signers: BTreeSet<Box<str>>,
 }
 
-/// Invocation-scoped replay state.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct CiReplayGuard {
-    seen_runs: BTreeMap<CiRunRef, Sha256Digest>,
-}
-
 /// Validated delegated evidence and verified CI context.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CiDelegatedImport {
@@ -76,13 +70,15 @@ pub struct CiDelegatedImport {
     pub signature: VerifiedCiSignature,
 }
 
-/// Imports a delegated result without launching any process.
+/// Validates one delegated result without launching a process or writing state.
+///
+/// The CI run is provenance. The owning evidence store handles durable
+/// replay using the exact admitted subject and attempt.
 pub fn import_ci_delegated_result(
     bytes: &[u8],
     signature: &CiSignature,
     authority: &CiImportAuthority,
     verifier: &impl CiSignatureVerifier,
-    replay: &mut CiReplayGuard,
 ) -> Result<CiDelegatedImport, CiImportError> {
     validate_signature_metadata(signature)?;
     let (evidence, evidence_digest) =
@@ -104,12 +100,6 @@ pub fn import_ci_delegated_result(
     if verified.effective_trust < authority.minimum_trust {
         return Err(CiImportError::InsufficientTrust);
     }
-    if replay.seen_runs.contains_key(&authority.ci_run) {
-        return Err(CiImportError::Replay);
-    }
-    replay
-        .seen_runs
-        .insert(authority.ci_run.clone(), evidence_digest);
     Ok(CiDelegatedImport {
         evidence,
         evidence_digest,
@@ -153,8 +143,6 @@ pub enum CiImportError {
     UntrustedSigner,
     /// Effective verified trust was below policy.
     InsufficientTrust,
-    /// The immutable CI run was already imported.
-    Replay,
 }
 
 impl Display for CiImportError {
@@ -171,7 +159,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::error::Error;
 
-    fn evidence() -> Result<Vec<u8>, Box<dyn Error>> {
+    fn evidence(unit: &str) -> Result<Vec<u8>, Box<dyn Error>> {
         let mut value = json!({
             "schema": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/evidence-result.schema.json",
             "subject": {
@@ -183,8 +171,8 @@ mod tests {
                 "artifact_digest": null,
                 "target_configuration_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             },
-            "target": "web", "unit": "account.create",
-            "requirements": ["account.create#works"], "facets": ["behavior"],
+            "target": "web", "unit": unit,
+            "requirements": [format!("{unit}#works")], "facets": ["behavior"],
             "kind": "release_record",
             "evidence_spec_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
             "contract_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -249,35 +237,40 @@ mod tests {
     }
 
     #[test]
-    fn exact_verified_import_succeeds_once_without_execution() -> Result<(), Box<dyn Error>> {
-        let bytes = evidence()?;
+    fn one_run_can_supply_many_independently_checked_results() -> Result<(), Box<dyn Error>> {
+        let bytes = evidence("account.create")?;
         let (signature, authority) = inputs(&bytes)?;
         let verifier = Verifier {
             trust: TrustLevel::SignedCi,
             wrong_payload: false,
         };
-        let mut replay = CiReplayGuard::default();
-        let imported =
-            import_ci_delegated_result(&bytes, &signature, &authority, &verifier, &mut replay)?;
+        let imported = import_ci_delegated_result(&bytes, &signature, &authority, &verifier)?;
         assert_eq!(imported.ci_run, authority.ci_run);
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &verifier, &mut replay),
-            Err(CiImportError::Replay)
+            import_ci_delegated_result(&bytes, &signature, &authority, &verifier)?,
+            imported
         );
+        for unit in ["account.delete", "account.update", "account.recover"] {
+            let next = evidence(unit)?;
+            let imported_next =
+                import_ci_delegated_result(&next, &signature, &authority, &verifier)?;
+            assert_eq!(imported_next.ci_run, imported.ci_run);
+            assert_eq!(imported_next.evidence.unit, unit);
+            assert_ne!(imported_next.evidence_digest, imported.evidence_digest);
+        }
         Ok(())
     }
 
     #[test]
-    fn trust_subject_signature_and_replay_inputs_fail_closed() -> Result<(), Box<dyn Error>> {
-        let bytes = evidence()?;
+    fn trust_subject_and_signature_inputs_fail_closed() -> Result<(), Box<dyn Error>> {
+        let bytes = evidence("account.create")?;
         let (signature, mut authority) = inputs(&bytes)?;
-        let mut replay = CiReplayGuard::default();
         let low = Verifier {
             trust: TrustLevel::UntrustedLocal,
             wrong_payload: false,
         };
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &low, &mut replay),
+            import_ci_delegated_result(&bytes, &signature, &authority, &low),
             Err(CiImportError::InsufficientTrust)
         );
         let wrong = Verifier {
@@ -285,7 +278,7 @@ mod tests {
             wrong_payload: true,
         };
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &wrong, &mut replay),
+            import_ci_delegated_result(&bytes, &signature, &authority, &wrong),
             Err(CiImportError::SignaturePayloadMismatch)
         );
         authority.subject.scope = eqm_protocol::ScopeSubjectDto::Target {
@@ -296,7 +289,7 @@ mod tests {
             wrong_payload: false,
         };
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &valid, &mut replay),
+            import_ci_delegated_result(&bytes, &signature, &authority, &valid),
             Err(CiImportError::SubjectMismatch)
         );
         Ok(())
@@ -304,30 +297,29 @@ mod tests {
 
     #[test]
     fn unsupported_signature_profiles_fail_before_verifier() -> Result<(), Box<dyn Error>> {
-        let bytes = evidence()?;
+        let bytes = evidence("account.create")?;
         let (mut signature, authority) = inputs(&bytes)?;
         let verifier = Verifier {
             trust: TrustLevel::SignedCi,
             wrong_payload: false,
         };
-        let mut replay = CiReplayGuard::default();
 
         signature.algorithm = "rsa-pss".into();
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &verifier, &mut replay),
+            import_ci_delegated_result(&bytes, &signature, &authority, &verifier),
             Err(CiImportError::InvalidSignatureMetadata)
         );
         signature.algorithm = ED25519_ALGORITHM.into();
         signature.key_id = "ci-key".into();
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &verifier, &mut replay),
+            import_ci_delegated_result(&bytes, &signature, &authority, &verifier),
             Err(CiImportError::InvalidSignatureMetadata)
         );
         signature.key_id =
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
         signature.signature.pop();
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &verifier, &mut replay),
+            import_ci_delegated_result(&bytes, &signature, &authority, &verifier),
             Err(CiImportError::InvalidSignatureMetadata)
         );
         Ok(())

@@ -16,8 +16,8 @@ mod substitution;
 
 pub use adapter::{AdapterExecutionAuthority, AdapterInvocationError, invoke_adapter};
 pub use ci::{
-    CiDelegatedImport, CiImportAuthority, CiImportError, CiReplayGuard, CiSignature,
-    CiSignatureVerifier, VerifiedCiSignature, import_ci_delegated_result,
+    CiDelegatedImport, CiImportAuthority, CiImportError, CiSignature, CiSignatureVerifier,
+    VerifiedCiSignature, import_ci_delegated_result,
 };
 pub use container::{
     ContainerAuthority, ContainerError, ContainerPlan, prepare_container_execution,

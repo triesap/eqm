@@ -190,7 +190,15 @@ Owning and standard checks passed 369 and 1021 executions, respectively.
 Linux cross-compilation and native execution were unverified for this step.
 See the [S083 atomic publication report](reports/S083.md).
 
-There are 83 numbered local acceptances. S084–S211 remain (128 unaccepted steps).
+S084 made exact delivery idempotent per attempt and original, kept alternate
+encodings as separate originals of one semantic assertion, derived same-attempt
+conflicts from durable rows on every delivery and rejected unresolvable
+committed references. One CI run can supply independently checked results.
+Owning and standard checks passed 245 and 1023 executions, respectively.
+Linux cross-compilation and native execution were unverified for this step.
+See the [S084 replay report](reports/S084.md).
+
+There are 84 numbered local acceptances. S085–S211 remain (127 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,
