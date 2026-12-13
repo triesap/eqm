@@ -845,6 +845,23 @@ metadata only after excluding live pins and rechecking the validated index
 version. Archive references have no lease expiry. Leave
 physical reclamation and retention classes to S093.
 
+**DEV-035 S093 allocation:** Require an explicitly selected raw digest or exact
+evidence-staging basename, an owner-supplied retention class and rule, a
+single canonical time, and explicit scan and byte bounds. Staging is
+temporary work only. Reclamation requires the existing native/durable
+lease guard and validates exact names, ownership, age, and raw byte identity.
+Every existing index reference, including archives and original mappings,
+keeps the object reachable. Recheck the recorded index generation under the
+writer lock before moving the candidate without replacement into a private
+reclamation name. Preserve reclassified or competing files. Bound combined
+index reachability and foreign-key scan work. Remove only unreferenced raw
+metadata. Preserve and report detached bytes after a failed update for
+authorized recovery. Free authorized payloads through the validated descriptor
+after confirming the single-link file state, and record the resulting empty
+marker. Coordination covers the supported store owner and native lease
+participants.
+The operation has no default policy or automatic invocation.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its

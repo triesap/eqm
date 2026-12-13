@@ -171,7 +171,7 @@ fn committed_originals(
     Ok(originals)
 }
 
-fn is_staging_name(name: &[u8], prefix: &[u8], index: bool) -> bool {
+pub(super) fn is_staging_name(name: &[u8], prefix: &[u8], index: bool) -> bool {
     let Some(rest) = name.strip_prefix(prefix) else {
         return false;
     };

@@ -244,7 +244,12 @@ The owning and standard gates passed 259 and 1086 executions, respectively,
 followed by independent source and evidence acceptance. See the
 [S092 lease report](reports/S092.md).
 
-There are 92 numbered local acceptances. S093–S211 remain (119 unaccepted steps).
+S093 qualified explicit class and age rules, lease and reference checks,
+and descriptor-bound reclaim in disposable storage. The owning and standard
+gates passed 264 and 1091 executions, respectively, followed by independent
+source and evidence acceptance. See the [S093 retention report](reports/S093.md).
+
+There are 93 numbered local acceptances. S094–S211 remain (118 unaccepted steps).
 
 All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
 issue closure follows from allocated checkpoints. Extended/Linux/live product,

@@ -347,6 +347,14 @@ impl<'a> StoreEvidenceIndex<'a> {
         policy: LeasePolicy,
     ) -> Result<StoreReclamationGuard<'a>, LeaseError> {
         let _deadline = self.deadline.start(self.busy_budget().duration());
+        self.reclamation_guard(now, policy)
+    }
+
+    pub(super) fn reclamation_guard(
+        &mut self,
+        now: UtcInstant,
+        policy: LeasePolicy,
+    ) -> Result<StoreReclamationGuard<'a>, LeaseError> {
         let guard =
             StoreReclamationGuard::acquire(self.store).map_err(LeaseError::PublicationPin)?;
         if self

@@ -105,6 +105,19 @@ mod leases;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use leases::{LeaseError, LeaseId, LeaseKind, LeasePolicy, LiveStorageLease, RecoveredLease};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod garbage;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use garbage::{
+    ReclamationError, ReclamationOutcome, ReclamationRequest, ReclamationTarget, RetentionClass,
+    RetentionPolicy, RetentionRule,
+};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 
