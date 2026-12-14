@@ -20,6 +20,8 @@ Retain original exact bytes and signature material. Migration creates new record
 
 Migrations execute under exclusive coordination with safe interruption/recovery and backups appropriate to the selected storage guarantees. Version checks prevent incompatible concurrent writers. Test upgrade, interruption, reopen, rollback or restore, and unavailable older/newer readers. Schema migration does not silently destroy immutable objects/receipts or release archives. Retention cleanup is a separate authorized lifecycle.
 
+A native writer opens an empty or current index. An older owned version requires explicit preparation under store and index-owner exclusion. The preparation produces a logical recovery point in the current rebuild format and retains the exact source version for admission. Its rows preserve the selected source generation and original references. The operator keeps that recovery point, its independently recorded digest, and the associated originals in protected custody before committing the additive migration. Restore reconstructs the logical index into an admitted empty current destination from the preserved point.
+
 ## Distribution
 
 Exact dependencies and toolchain pins remain justified and locked. Audit the actual linked SQLite and cryptographic implementation and the included native libraries. Keep generated artifacts out of source except intentional generated schemas/approved bindings. Preserve reproducible distribution verification, checksums, SPDX/SBOM inputs and provenance. Local unsigned distribution is not publication/signing authorization.
@@ -30,7 +32,7 @@ Native/sidecar consumers negotiate compatibility and fail explicitly when unsupp
 
 ADR-0012 resolves the direction in Q03: incompatible changes use an explicit new namespace; preserve signed originals, reject unsupported versions and avoid implicit fallback readers. S006 still determines exact namespace/URI spelling, numeric/time/null/set representations and the consumer transition from inspected evidence. No known external consumer obligation may be silently discarded; document a newly discovered conflict before exposure. Wire/evaluator/database/optional-ABI versions remain independent.
 
-The approved initial EQM execution/storage host targets are macOS arm64 and Linux x86_64. They are verification obligations, not completed host certifications. Product participant OS/SDK/cohort promises remain separate unresolved facts. No N/N-1 cohort or Windows support is inferred.
+macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate. DEV-036 governs native qualification. Product participant OS, SDK and cohort evidence remains with its owning steps.
 
 ## DEV-002 implementation ownership
 

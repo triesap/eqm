@@ -38,7 +38,7 @@ Use adversarial fake workers and disposable fixture roots: inherited environment
 
 ## Approved lifecycle and host closure
 
-Initial EQM host targets are macOS arm64 and Linux x86_64 (ADR-0012). Product mobile/desktop targets are separately discovered. Unsupported hosts reject guarantees they cannot provide; Windows support is not implied. Native tests on each declared host remain required before claiming support.
+macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate. DEV-036 governs native qualification. Unsupported hosts reject guarantees they cannot provide.
 
 RA11 extends whole-invocation supervision explicitly to stdin: establish deadline/cancellation and cleanup ownership before request delivery, handle backpressure concurrently with output, and retain child ownership on broken pipes. Child exit does not end input/output/descendant cleanup supervision. Test all lifecycle stages, not only retained output size.
 

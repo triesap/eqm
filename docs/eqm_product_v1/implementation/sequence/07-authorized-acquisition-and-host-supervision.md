@@ -550,7 +550,7 @@ Implement supported Windows process ownership.
 Avoid claiming tree termination from Child.kill alone.
 
 ### 3. Exact scope of code changes
-After Q02/Q13, implement safe reviewed Windows Job Object ownership and kill-on-close/cancellation behavior, with explicit configuration for unsupported nested host cases.
+Record the DEV-036 unsupported-Windows disposition and verify fail-closed capability admission. Any future Windows activation owns reviewed Job Object ownership, kill-on-close, cancellation and nested-host handling.
 
 ### 4. Files/modules likely involved
 - `crates/eqm_runner/src/`
@@ -559,7 +559,7 @@ After Q02/Q13, implement safe reviewed Windows Job Object ownership and kill-on-
 - `Cargo.lock`
 
 ### 5. Unit tests or integration tests required
-Windows-native descendant/pipe/cancel/exit tests and target compilation pass; do not substitute Linux-only tests for this gate.
+Under DEV-036, record Windows as unsupported for initial release and verify fail-closed capability admission. Future Windows support requires native descendant, pipe, cancellation and exit tests and target compilation.
 
 ### 6. Verification commands
 ```sh

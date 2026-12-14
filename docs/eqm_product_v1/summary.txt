@@ -393,7 +393,7 @@ Retain the modular Rust architecture, 64 requirements/acceptance cases, F01–F2
 - Policy strengthening preserves the protected obligation universe and relevant per-facet constraints. Raising a minimum-level selection floor can weaken scope.
 - Fragment requirements inherit the stronger source-fragment/destination-journey default. An absent risk inherits that value; an explicit lower value rejects. Validate after expansion and close unchecked finalized/prepared construction.
 - Use an explicit new wire namespace for incompatible changes, preserve signed originals and reject unsupported versions. Do not reuse existing v1 identities or introduce implicit legacy readers. S006 chooses exact namespace/URI spelling and documents the transition after inspecting consumers and generators; newly discovered conflicting external obligations require an explicit disposition, not another request to approve the already accepted direction.
-- Initial EQM execution/storage host target matrix: macOS arm64 and Linux x86_64. Windows is outside this initial promised matrix and must reject unsupported guarantees; adding Windows requires explicit scope and native evidence. Product desktop/mobile OS/SDK/device matrices are separate Q01/Q02 inputs. Host approval is a requirement to verify, not a claim that either lane already passed.
+- The September 26 approval originally included macOS arm64 and Linux x86_64. DEV-036 supersedes that matrix. macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate. Product desktop/mobile OS and SDK evidence remains under Q01/Q02.
 - Preserve canonical UTC nanosecond time and exact freshness arithmetic; explicit policy supplies age and skew. S006 finalizes integer ranges/decimal-string treatment, exact canonical time forms, null/absence, set/sequence and digest-domain vectors. No hidden five-minute skew or invented production policy values.
 - Keep engineering ownership of exact API names, minimal reuse of existing command grammar, audited dependency/runtime selection and justified implementation boundaries. Prefer safe APIs; pure domain/engine remain unsafe-free.
 - Initial deployment remains developer/CI tooling. Native embedding N001–N016 stays inactive. Release enforcement remains shadow/unconfigured until required evidence and separate activation authority exist.
@@ -435,6 +435,17 @@ FILE: implementation/COMMIT_SEQUENCE.md
 ========================================================================================
 
 # Commit-by-commit implementation sequence — eqm_product_v1
+
+## DEV-036 — Initial macOS arm64 host matrix
+
+The owner approved the revised host matrix on 2026-12-14. macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.
+Apply this scope to Q02, all supported-host step and cycle gates, and final
+release qualification. Keep Linux code and tests on the current branch.
+Product repositories, devices and SDKs retain their separate evidence gates.
+S108 takes its documented unsupported-Windows outcome and verifies fail-closed
+capability admission at that step. Preserve implementation order and independent review.
+S095 uses the verified native Mac migration receipts for the exact candidate.
+See [the deviation record](DEVIATIONS.md#dev-036--initial-macos-arm64-host-matrix).
 
 ## Commit convention — inferred from the existing repository
 
@@ -5447,7 +5458,7 @@ Implement supported Windows process ownership.
 Avoid claiming tree termination from Child.kill alone.
 
 ### 3. Exact scope of code changes
-After Q02/Q13, implement safe reviewed Windows Job Object ownership and kill-on-close/cancellation behavior, with explicit configuration for unsupported nested host cases.
+Record the DEV-036 unsupported-Windows disposition and verify fail-closed capability admission. Any future Windows activation owns reviewed Job Object ownership, kill-on-close, cancellation and nested-host handling.
 
 ### 4. Files/modules likely involved
 - `crates/eqm_runner/src/`
@@ -5456,7 +5467,7 @@ After Q02/Q13, implement safe reviewed Windows Job Object ownership and kill-on-
 - `Cargo.lock`
 
 ### 5. Unit tests or integration tests required
-Windows-native descendant/pipe/cancel/exit tests and target compilation pass; do not substitute Linux-only tests for this gate.
+Under DEV-036, record Windows as unsupported for initial release and verify fail-closed capability admission. Future Windows support requires native descendant, pipe, cancellation and exit tests and target compilation.
 
 ### 6. Verification commands
 ```sh
@@ -10371,6 +10382,12 @@ Deviation ID/date/author; affected step and requirement IDs; actual HEAD; precis
 
 Missing product repositories/hosts/credentials are explicit gates, not proof that requirements are obsolete. Optional-native steps remain unactivated outside the mandatory sequence unless approved; that is a declared scope boundary rather than a silent skip.
 
+## DEV-036 — Initial macOS arm64 host matrix
+
+Owner approval on 2026-12-14 supersedes the original Q02 host matrix in ADR-0012 and the host scope in ADR-0014. Reviewed predecessor is `e457b2854a5d1b6516b8f64f1b1ccc0a23863dd5`. macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.
+
+Apply the revised matrix to S095, S096 and the subsequent host, cycle and release gates. S108 records its supported-scope disposition at the original ordinal. Preserve all step and acceptance IDs, independent reviews, product matrices and historical receipts. The S095 report records the matching Mac evidence. The [governing decision](COMMIT_SEQUENCE.md#dev-036--initial-macos-arm64-host-matrix) controls continuation.
+
 ## DEV-001 — Validate expanded risk before complete preparation
 
 **Date/author:** 2026-09-26, implementation planning agent. **Status:** owner-approved plan amendment; implementation pending. **Affected step:** S049; S004/S006 record/freeze the contract, S057/S076 provide later regression contributions. **Requirements:** R14, R23, R50 plus S049 completeness requirements. **Acceptance:** AC014, AC023, AC050 and mapped completeness cases. **Finding:** RA05/RA06.
@@ -10413,11 +10430,11 @@ The new eqm_application crate initially owns application authority/storage/trust
 
 **Kind:** Owner decision. **Status:** direction_approved_evidence_pending.
 
-**Approved direction:** Initial EQM execution/storage targets are macOS arm64 and Linux x86_64; Windows is outside the initial support promise. Product targets are separate.
+**Approved direction:** macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.
 
 **Remaining inputs:** Native host evidence plus actual product OS/architecture/SDK/device/JVM-native matrix.
 
-**Resolution:** Initial EQM execution/storage targets are macOS arm64 and Linux x86_64; Windows is outside the initial support promise. Product targets are separate. Record concrete evidence at the owning step; do not re-request settled direction.
+**Resolution:** [DEV-036](COMMIT_SEQUENCE.md#dev-036--initial-macos-arm64-host-matrix) records the owner decision of 2026-12-14. Record native macOS arm64 evidence and the separate product matrix at their owning steps.
 
 **Safe behavior:** Do not claim unsupported execution/storage/native readiness; portable contracts remain implementable.
 
@@ -11428,7 +11445,7 @@ All AC001–AC064 and RA01–RA21 remain not_run. Local refactor verification an
 
 The complete follow-up static review covered 132 Rust files plus supporting source/spec assets at the pinned HEAD. Prior baseline cargo xtask check passed 258 tests; metadata/help also passed. No refactor acceptance is inferred from that result. Extended verify, actual product/native/crypto and operational lanes remain unrun. Package validation establishes only document/machine-ledger consistency and integrity; see PACKAGE_VALIDATION.json for the recorded package check.
 
-The initial EQM execution/storage target matrix is owner-approved macOS arm64 and Linux x86_64; actual native verification is outstanding. Product repository/task/business/cohort inputs and real operator authority/limits/CI/owners still need discovery or configuration at the owning gates. Code, local verification, platform evidence and operational activation remain separate completion states.
+DEV-036 sets the approved macOS arm64 workstation as the sole initial EQM host for support, qualification and release. Product and operational inputs retain their own evidence gates. See the governing plan and live status for current verification.
 
 ========================================================================================
 FILE: implementation/STEP_INDEX.md
@@ -12609,6 +12626,8 @@ Inspect the staged diff for unrelated edits, trust bypasses, hidden effects, new
 
 ## Final gate
 
+DEV-036 sets macOS arm64 on the approved workstation as the mandatory EQM host for native and distribution verification. Run the applicable release candidate lanes on that host. Qualify the separate product matrix at its owning steps.
+
 All mandatory acceptance cases need executable evidence on their declared matrix. `cargo xtask check`, `cargo xtask verify`, applicable doc/feature/native/product/migration/crypto/distribution lanes and package traceability must pass. Independently review shadow release decisions. Operational authority requires separate explicit owner activation; never publish/deploy as a verification side effect.
 
 ## Handoff artifact validation
@@ -13249,6 +13268,8 @@ FILE: runbooks/RELEASE_OPERATIONS.md
 # Shadow rollout, release authorization and rollback
 
 ## Before enforcement
+
+DEV-036 sets macOS arm64 on the approved workstation as the initial EQM support and release host. Qualify the product and device matrix at its owning steps.
 
 Record exact protected expectations, evaluator artifact/configuration, required target/provider/scenario scope, supported mixed-version cohorts, signer/verifier authority, exact artifact identities, destination/channel, validity and allowed deviation policy. Run the final supported-host/native/product/security/crypto/storage gates. Assign accountable reviewers/operators.
 
@@ -14234,7 +14255,7 @@ Native/sidecar consumers negotiate compatibility and fail explicitly when unsupp
 
 ADR-0012 resolves the direction in Q03: incompatible changes use an explicit new namespace; preserve signed originals, reject unsupported versions and avoid implicit fallback readers. S006 still determines exact namespace/URI spelling, numeric/time/null/set representations and the consumer transition from inspected evidence. No known external consumer obligation may be silently discarded; document a newly discovered conflict before exposure. Wire/evaluator/database/optional-ABI versions remain independent.
 
-The approved initial EQM execution/storage host targets are macOS arm64 and Linux x86_64. They are verification obligations, not completed host certifications. Product participant OS/SDK/cohort promises remain separate unresolved facts. No N/N-1 cohort or Windows support is inferred.
+macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate. DEV-036 governs native qualification. Product participant OS, SDK and cohort evidence remains with its owning steps.
 
 ========================================================================================
 FILE: specs/DATA_MODEL.md
@@ -14466,7 +14487,7 @@ Use adversarial fake workers and disposable fixture roots: inherited environment
 
 ## Approved lifecycle and host closure
 
-Initial EQM host targets are macOS arm64 and Linux x86_64 (ADR-0012). Product mobile/desktop targets are separately discovered. Unsupported hosts reject guarantees they cannot provide; Windows support is not implied. Native tests on each declared host remain required before claiming support.
+macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate. DEV-036 governs native qualification. Unsupported hosts reject guarantees they cannot provide.
 
 RA11 extends whole-invocation supervision explicitly to stdin: establish deadline/cancellation and cleanup ownership before request delivery, handle backpressure concurrently with output, and retain child ownership on broken pipes. Child exit does not end input/output/descendant cleanup supervision. Test all lifecycle stages, not only retained output size.
 
@@ -21531,14 +21552,14 @@ FILE: implementation/steps.json
     {
       "title": "Implement supported Windows process ownership",
       "purpose": "Avoid claiming tree termination from Child.kill alone.",
-      "scope": "After Q02/Q13, implement safe reviewed Windows Job Object ownership and kill-on-close/cancellation behavior, with explicit configuration for unsupported nested host cases.",
+      "scope": "Record the DEV-036 unsupported-Windows disposition and verify fail-closed capability admission. Any future Windows activation owns reviewed Job Object ownership, kill-on-close, cancellation and nested-host handling.",
       "files": [
         "crates/eqm_runner/src/",
         "crates/eqm_runner/tests/security.rs",
         "Cargo.toml",
         "Cargo.lock"
       ],
-      "tests": "Windows-native descendant/pipe/cancel/exit tests and target compilation pass; do not substitute Linux-only tests for this gate.",
+      "tests": "Under DEV-036, record Windows as unsupported for initial release and verify fail-closed capability admission. Future Windows support requires native descendant, pipe, cancellation and exit tests and target compilation.",
       "expected": "Windows support is implemented and evidenced, or recorded unsupported by an approved support-matrix decision.",
       "commit_message": "feat: supervise supported windows worker trees",
       "requirements": [
@@ -35040,10 +35061,10 @@ FILE: implementation/open_questions.json
     "title": "Supported hosts and native matrix",
     "kind": "Owner decision",
     "gap": "Native host evidence plus actual product OS/architecture/SDK/device/JVM-native matrix.",
-    "resolution": "Initial EQM execution/storage targets are macOS arm64 and Linux x86_64; Windows is outside the initial support promise. Product targets are separate. Record concrete evidence at the owning step; do not re-request settled direction.",
+    "resolution": "DEV-036 records the owner decision of 2026-12-14. Record native macOS arm64 evidence and the separate product matrix at their owning steps.",
     "safe_behavior": "Do not claim unsupported execution/storage/native readiness; portable contracts remain implementable.",
     "status": "direction_approved_evidence_pending",
-    "approved_direction": "Initial EQM execution/storage targets are macOS arm64 and Linux x86_64; Windows is outside the initial support promise. Product targets are separate.",
+    "approved_direction": "macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.",
     "remaining_inputs": "Native host evidence plus actual product OS/architecture/SDK/device/JVM-native matrix.",
     "approval_reference": "decisions/ADR-0012-approved-review-closure.md"
   },

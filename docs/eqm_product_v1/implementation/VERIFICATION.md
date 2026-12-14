@@ -68,6 +68,8 @@ Inspect the staged diff for unrelated edits, trust bypasses, hidden effects, new
 
 ## Final gate
 
+DEV-036 sets macOS arm64 on the approved workstation as the mandatory EQM host for native and distribution verification. Run the applicable release candidate lanes on that host. Qualify the separate product matrix at its owning steps.
+
 All mandatory acceptance cases need executable evidence on their declared matrix. `cargo xtask check`, `cargo xtask verify`, applicable doc/feature/native/product/migration/crypto/distribution lanes and package traceability must pass. Independently review shadow release decisions. Operational authority requires separate explicit owner activation; never publish/deploy as a verification side effect.
 
 ## Handoff artifact validation

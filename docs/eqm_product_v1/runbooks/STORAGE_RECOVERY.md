@@ -30,6 +30,8 @@ Compare the recovered identities, campaign history, conflict records and availab
 
 Acquire the documented exclusive migration coordination and preserve a tested backup/restore point. Reject incompatible writers. Exercise interruption/reopen and rollback/restore before production use. Keep wire/evaluator/DB versions distinct; never rewrite original signed evidence as an undocumented migration. If an older evaluator is required for historical replay, report that explicitly.
 
+Use `prepare_index_migration` with the selected store, its exact older index version and explicit rebuild limits. While the preparation holds the store and index-owner locks, preserve `recovery_point()` in protected custody and independently confirm its digest. Pass that digest to `commit` on the preparation. Release an abandoned preparation by dropping it. After an interruption, reopen and verify which complete schema is present before retrying. To restore from the retained point, use the rebuild procedure above with an admitted empty current index and the original objects.
+
 ## Evidence of recovery
 
 Record exact store/evaluator versions, affected object IDs, actions, commands actually used, checksum/integrity comparisons, tests, outstanding missing objects and current-acceptance impact. Resume write/GC/promotion only after appropriate owner approval. The supported native-host durability and crash-injection suite must cover the mechanism actually used.

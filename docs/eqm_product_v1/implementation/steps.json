@@ -6543,14 +6543,14 @@
     {
       "title": "Implement supported Windows process ownership",
       "purpose": "Avoid claiming tree termination from Child.kill alone.",
-      "scope": "After Q02/Q13, implement safe reviewed Windows Job Object ownership and kill-on-close/cancellation behavior, with explicit configuration for unsupported nested host cases.",
+      "scope": "Record the DEV-036 unsupported-Windows disposition and verify fail-closed capability admission. Any future Windows activation owns reviewed Job Object ownership, kill-on-close, cancellation and nested-host handling.",
       "files": [
         "crates/eqm_runner/src/",
         "crates/eqm_runner/tests/security.rs",
         "Cargo.toml",
         "Cargo.lock"
       ],
-      "tests": "Windows-native descendant/pipe/cancel/exit tests and target compilation pass; do not substitute Linux-only tests for this gate.",
+      "tests": "Under DEV-036, record Windows as unsupported for initial release and verify fail-closed capability admission. Future Windows support requires native descendant, pipe, cancellation and exit tests and target compilation.",
       "expected": "Windows support is implemented and evidenced, or recorded unsupported by an approved support-matrix decision.",
       "commit_message": "feat: supervise supported windows worker trees",
       "requirements": [

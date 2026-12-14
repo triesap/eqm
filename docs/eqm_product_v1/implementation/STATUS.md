@@ -255,11 +255,15 @@ references and recovered missing pre-v5 coordinates. The owning and standard
 gates passed 269 and 1096 executions, respectively, followed by independent
 source and evidence acceptance. See the [S094 rebuild report](reports/S094.md).
 
-There are 94 numbered local acceptances. S095–S211 remain (117 unaccepted steps).
+S095 implemented explicit migration and restore. The macOS arm64 owning and
+standard gates passed 273 and 1100 executions, respectively, and independent
+local evidence review passed. DEV-036 sets the approved macOS arm64 workstation
+as the sole initial EQM host. See the [S095 migration report](reports/S095.md).
 
-All original 64 R/AC, 21 RA and Q01–Q15 remain unchanged. No whole acceptance or
-issue closure follows from allocated checkpoints. Extended/Linux/live product,
-crypto, host, packaging/signing and operational readiness remain unverified.
-No current owner-only software blocker or human release-test milestone.
+There are 95 numbered local acceptances. S096–S211 remain (116 unaccepted steps).
+
+The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
+Extended verification, live product, cryptographic, host, packaging, signing
+and operational readiness remain with their owning gates.
 No push, publication, deployment or signing is authorized.
 See [manual-review report](reports/S065.md), [retry-history report](reports/S064.md), [count-constraint report](reports/S063.md), [logical observation report](reports/S062.md), [complete eligibility report](reports/S061.md), [normalization report](reports/S060.md), [checked conversion report](reports/S059.md), [complete query report](reports/S058.md), [real derivation report](reports/S057.md), [inventory supporting-facts report](reports/S056.md), [structural-observation report](reports/S055.md), [obligation-identity report](reports/S054.md), [expected-selection report](reports/S053.md) and [scope report](reports/S052.md) and [plan](COMMIT_SEQUENCE.md).

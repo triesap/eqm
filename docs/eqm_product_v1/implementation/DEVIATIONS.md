@@ -10,6 +10,12 @@ Deviation ID/date/author; affected step and requirement IDs; actual HEAD; precis
 
 Missing product repositories/hosts/credentials are explicit gates, not proof that requirements are obsolete. Optional-native steps remain unactivated outside the mandatory sequence unless approved; that is a declared scope boundary rather than a silent skip.
 
+## DEV-036 — Initial macOS arm64 host matrix
+
+Owner approval on 2026-12-14 supersedes the original Q02 host matrix in ADR-0012 and the host scope in ADR-0014. Reviewed predecessor is `e457b2854a5d1b6516b8f64f1b1ccc0a23863dd5`. macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.
+
+Apply the revised matrix to S095, S096 and the subsequent host, cycle and release gates. S108 records its supported-scope disposition at the original ordinal. Preserve all step and acceptance IDs, independent reviews, product matrices and historical receipts. The S095 report records the matching Mac evidence. The [governing decision](COMMIT_SEQUENCE.md#dev-036--initial-macos-arm64-host-matrix) controls continuation.
+
 ## DEV-001 — Validate expanded risk before complete preparation
 
 **Date/author:** 2026-09-26, implementation planning agent. **Status:** owner-approved plan amendment; implementation pending. **Affected step:** S049; S004/S006 record/freeze the contract, S057/S076 provide later regression contributions. **Requirements:** R14, R23, R50 plus S049 completeness requirements. **Acceptance:** AC014, AC023, AC050 and mapped completeness cases. **Finding:** RA05/RA06.

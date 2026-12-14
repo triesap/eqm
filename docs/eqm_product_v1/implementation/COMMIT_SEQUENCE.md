@@ -1,5 +1,16 @@
 # Commit-by-commit implementation sequence — eqm_product_v1
 
+## DEV-036 — Initial macOS arm64 host matrix
+
+The owner approved the revised host matrix on 2026-12-14. macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.
+Apply this scope to Q02, all supported-host step and cycle gates, and final
+release qualification. Keep Linux code and tests on the current branch.
+Product repositories, devices and SDKs retain their separate evidence gates.
+S108 takes its documented unsupported-Windows outcome and verifies fail-closed
+capability admission at that step. Preserve implementation order and independent review.
+S095 uses the verified native Mac migration receipts for the exact candidate.
+See [the deviation record](DEVIATIONS.md#dev-036--initial-macos-arm64-host-matrix).
+
 ## DEV-035 — Codex takeover and independent release-matcher review
 
 Codex now owns implementation, tests, planning and engineering decisions within
@@ -878,6 +889,23 @@ verification and archive reference relationships as recorded. Receipt bytes
 remain original inputs to separate replay and trust verification. A manifest
 only describes its captured generation. Required native durability and
 operator policy gates remain separate.
+
+**DEV-035 S095 allocation:** Native writer admission requires explicit
+migration for an older owned schema. Prepare the selected source version
+under the native store and index-owner locks. Use exact additive schema
+relations to project its metadata into an S094 recovery point, with later
+relations empty. Validate all its originals before handing the recovery
+point to the operator for protected custody. Start the immediate migration
+transaction only when the caller supplies the independently retained digest.
+Recheck the database generation and original states before committing the
+existing additive transition. Dropping the preparation or failing before
+commit leaves the older database usable for another explicit attempt. The
+validated recovery point supports restoration to an empty current index
+with the original objects and receipt bytes. Test the v5-to-v6 transition,
+interruption, competing and incompatible writers, reopen, and restore in a
+disposable store. Measure the opener's shared admission and lock-wait budget
+with a controlled clock and a real SQLite lock. Native platform qualification
+retains its declared matrix.
 
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
@@ -9358,7 +9386,7 @@ Implement supported Windows process ownership.
 Avoid claiming tree termination from Child.kill alone.
 
 ### 3. Exact scope of code changes
-After Q02/Q13, implement safe reviewed Windows Job Object ownership and kill-on-close/cancellation behavior, with explicit configuration for unsupported nested host cases.
+Record the DEV-036 unsupported-Windows disposition and verify fail-closed capability admission. Any future Windows activation owns reviewed Job Object ownership, kill-on-close, cancellation and nested-host handling.
 
 ### 4. Files/modules likely involved
 - `crates/eqm_runner/src/`
@@ -9367,7 +9395,7 @@ After Q02/Q13, implement safe reviewed Windows Job Object ownership and kill-on-
 - `Cargo.lock`
 
 ### 5. Unit tests or integration tests required
-Windows-native descendant/pipe/cancel/exit tests and target compilation pass; do not substitute Linux-only tests for this gate.
+Under DEV-036, record Windows as unsupported for initial release and verify fail-closed capability admission. Future Windows support requires native descendant, pipe, cancellation and exit tests and target compilation.
 
 ### 6. Verification commands
 ```sh

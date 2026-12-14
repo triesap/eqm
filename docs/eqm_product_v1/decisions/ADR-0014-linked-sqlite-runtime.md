@@ -40,8 +40,8 @@ verified macOS linkage, scoped audit and pre-existing workspace findings.
 Use local storage for a database and its WAL and shared-memory files. Require
 WAL mode, `synchronous=FULL` and `foreign_keys=ON`. Request full filesystem
 synchronization on macOS through `fullfsync=ON`, and use the native SQLite VFS
-sync path on Linux. Qualify actual filesystems and file and directory durability
-on macOS arm64 and Linux x86_64 before recording host acceptance. [SQLite WAL](https://sqlite.org/wal.html) · [SQLite PRAGMA documentation](https://www.sqlite.org/pragma.html)
+sync path on Linux. DEV-036 requires file and directory durability qualification
+on the approved macOS arm64 workstation. [SQLite WAL](https://sqlite.org/wal.html) · [SQLite PRAGMA documentation](https://www.sqlite.org/pragma.html)
 
 Use short `BEGIN IMMEDIATE` writer transactions and short consistent read
 snapshots. Use an explicit per-operation busy budget with a one-second local

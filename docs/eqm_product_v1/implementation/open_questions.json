@@ -16,10 +16,10 @@
     "title": "Supported hosts and native matrix",
     "kind": "Owner decision",
     "gap": "Native host evidence plus actual product OS/architecture/SDK/device/JVM-native matrix.",
-    "resolution": "Initial EQM execution/storage targets are macOS arm64 and Linux x86_64; Windows is outside the initial support promise. Product targets are separate. Record concrete evidence at the owning step; do not re-request settled direction.",
+    "resolution": "DEV-036 records the owner decision of 2026-12-14. Record native macOS arm64 evidence and the separate product matrix at their owning steps.",
     "safe_behavior": "Do not claim unsupported execution/storage/native readiness; portable contracts remain implementable.",
     "status": "direction_approved_evidence_pending",
-    "approved_direction": "Initial EQM execution/storage targets are macOS arm64 and Linux x86_64; Windows is outside the initial support promise. Product targets are separate.",
+    "approved_direction": "macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.",
     "remaining_inputs": "Native host evidence plus actual product OS/architecture/SDK/device/JVM-native matrix.",
     "approval_reference": "decisions/ADR-0012-approved-review-closure.md"
   },

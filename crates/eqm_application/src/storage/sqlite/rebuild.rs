@@ -5,7 +5,7 @@ use super::leases::EpochMark;
 use super::publication::check_current_database;
 use super::{
     EVIDENCE_INDEX_VERSION, IndexPublicationError, SqliteEvidenceIndex, StoreEvidenceIndex,
-    verify_schema,
+    all_objects, verify_schema,
 };
 use crate::storage::objects::{read_installed_original_observed, same_original_state};
 use crate::storage::retention::{PublicationPin, StoreReclamationGuard};
@@ -127,6 +127,7 @@ impl From<FromSqlError> for IndexRebuildError {
 type RebuildResult<T> = Result<T, IndexRebuildError>;
 
 struct Table {
+    name: &'static str,
     select: &'static str,
     insert: &'static str,
     populated: &'static str,
@@ -136,6 +137,7 @@ struct Table {
 macro_rules! table {
     ($name:literal, $columns:literal, $order:literal, $bind:literal, $fields:literal) => {
         Table {
+            name: $name,
             select: concat!(
                 "SELECT ",
                 $columns,
@@ -208,12 +210,30 @@ fn byte_limit(limits: IndexRebuildLimits) -> usize {
 // Fixed relation order, each row preceded by 1 and each relation ended by 0.
 // Values are signed big-endian i64 or u32-length-prefixed byte sequences.
 fn encode(connection: &Connection, limits: IndexRebuildLimits) -> RebuildResult<Vec<u8>> {
+    encode_version_projection(connection, EVIDENCE_INDEX_VERSION, limits)
+}
+
+/// Encodes the source schema in the current logical recovery format. Relations
+/// introduced after the admitted source version are encoded as empty.
+pub(super) fn encode_version_projection(
+    connection: &Connection,
+    source_version: i32,
+    limits: IndexRebuildLimits,
+) -> RebuildResult<Vec<u8>> {
+    let objects = all_objects(source_version).ok_or(IndexRebuildError::InvalidManifest)?;
     let limit = byte_limit(limits);
     let mut bytes = Vec::new();
     append(&mut bytes, FORMAT, limit)?;
     append(&mut bytes, &FORMAT_INDEX_VERSION.to_be_bytes(), limit)?;
     let mut remaining = limits.rows.get();
     for table in TABLES {
+        if !objects
+            .iter()
+            .any(|(kind, name, _)| *kind == "table" && *name == table.name)
+        {
+            append(&mut bytes, &[0], limit)?;
+            continue;
+        }
         let mut statement = connection.prepare(table.select)?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
@@ -550,6 +570,36 @@ fn replay_rows(
     Ok(())
 }
 
+pub(super) struct CapturedRecoveryPoint {
+    pub(super) manifest: RawEvidenceObject,
+    originals: BTreeMap<String, OriginalState>,
+}
+
+impl CapturedRecoveryPoint {
+    pub(super) fn check_original_states(&self, store: &StoreRoots) -> RebuildResult<()> {
+        check_original_states(store, &self.originals)
+    }
+}
+
+pub(super) fn validate_recovery_point(
+    store: &StoreRoots,
+    bytes: Vec<u8>,
+    limits: IndexRebuildLimits,
+) -> RebuildResult<CapturedRecoveryPoint> {
+    let originals = validate_originals(store, &bytes, limits)?;
+    missing_coordinates(&bytes, limits, &originals.evidence)?;
+    // Prove that the bounded generation can be replayed with the real schema.
+    let mut scratch = SqliteEvidenceIndex::initialize(Connection::open_in_memory()?)
+        .map_err(IndexPublicationError::from)?;
+    let scratch_rows = scratch.connection.transaction()?;
+    replay_rows(&scratch_rows, &bytes, limits)?;
+    let manifest = RawEvidenceObject::new(bytes).map_err(|_| IndexRebuildError::LimitExceeded)?;
+    Ok(CapturedRecoveryPoint {
+        manifest,
+        originals: originals.states,
+    })
+}
+
 impl StoreEvidenceIndex<'_> {
     /// Captures one committed index generation and validates its retained originals.
     ///
@@ -571,20 +621,11 @@ impl StoreEvidenceIndex<'_> {
         verify_schema(&snapshot).map_err(IndexPublicationError::from)?;
         let bytes = encode(&snapshot, limits)?;
         snapshot.commit()?;
-        let originals = validate_originals(self.store, &bytes, limits)?;
-        missing_coordinates(&bytes, limits, &originals.evidence)?;
-        // Prove the bounded generation can be replayed with the real schema
-        // before returning a recovery point. The scratch index is memory-only.
-        let mut scratch = SqliteEvidenceIndex::initialize(Connection::open_in_memory()?)
-            .map_err(IndexPublicationError::from)?;
-        let scratch_rows = scratch.connection.transaction()?;
-        replay_rows(&scratch_rows, &bytes, limits)?;
+        let recovery = validate_recovery_point(self.store, bytes, limits)?;
         check_current_database(self.store, &self.database, &self.index.connection)?;
-        check_original_states(self.store, &originals.states)?;
-        let manifest =
-            RawEvidenceObject::new(bytes).map_err(|_| IndexRebuildError::LimitExceeded)?;
+        recovery.check_original_states(self.store)?;
         drop(pin);
-        Ok(manifest)
+        Ok(recovery.manifest)
     }
 
     /// Reconstructs an empty admitted index from a protected, exact recovery point.

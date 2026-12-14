@@ -9,6 +9,8 @@
 use rusqlite::Connection;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -313,7 +315,30 @@ fn pause(attempts: i32, deadline: Instant, now: Instant) -> Duration {
 /// instead lets an operation wait only until the one deadline it was given
 /// when it began, so no operation can spend several budgets in sequence.
 #[derive(Clone, Default)]
-pub(super) struct OperationDeadline(Arc<AtomicI64>);
+pub(super) struct OperationDeadline {
+    nanos: Arc<AtomicI64>,
+    #[cfg(test)]
+    clock: Option<TestClock>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestClock {
+    origin: Instant,
+    elapsed: Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+impl TestClock {
+    fn now(&self) -> Instant {
+        self.origin + Duration::from_nanos(self.elapsed.load(Ordering::Relaxed))
+    }
+
+    fn advance(&self, duration: Duration) {
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        self.elapsed.fetch_add(nanos, Ordering::Relaxed);
+    }
+}
 
 /// Process start, from which deadlines are counted.
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -330,6 +355,16 @@ fn decode(nanos: i64) -> Instant {
 impl OperationDeadline {
     /// Installs the handler on the owner's connection.
     pub(super) fn install(&self, connection: &mut Connection) -> rusqlite::Result<()> {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            let time = clock.clone();
+            let sleeper = clock.clone();
+            return self.install_with_clock(
+                connection,
+                move || time.now(),
+                move |pause| sleeper.advance(pause),
+            );
+        }
         self.install_with_clock(connection, Instant::now, std::thread::sleep)
     }
 
@@ -339,7 +374,7 @@ impl OperationDeadline {
         now: impl Fn() -> Instant + Send + 'static,
         mut wait: impl FnMut(Duration) + Send + 'static,
     ) -> rusqlite::Result<()> {
-        let checked = Arc::clone(&self.0);
+        let checked = Arc::clone(&self.nanos);
         connection.busy_handler(Some(move |attempts: i32| {
             let nanos = checked.load(Ordering::Relaxed);
             if nanos == 0 {
@@ -364,14 +399,16 @@ impl OperationDeadline {
     /// Starts one operation: every lock wait of this operation must end by
     /// `budget` from now.
     fn arm(&self, budget: Duration) {
-        self.0
-            .store(encode(Instant::now() + budget), Ordering::Relaxed);
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = self.clock.as_ref().map_or(now, TestClock::now);
+        self.nanos.store(encode(now + budget), Ordering::Relaxed);
     }
 
     /// Ends the operation, so a later lock wait outside an operation does not
     /// wait at all.
     fn disarm(&self) {
-        self.0.store(0, Ordering::Relaxed);
+        self.nanos.store(0, Ordering::Relaxed);
     }
 }
 
@@ -425,7 +462,6 @@ mod tests {
     use std::time::Instant;
 
     type BoxError = Box<dyn Error>;
-    use std::sync::atomic::AtomicU64;
 
     fn admitted() -> RuntimeFacts {
         RuntimeFacts {
@@ -559,7 +595,7 @@ mod tests {
         let deadline = OperationDeadline::default();
         let budget = Duration::from_millis(600);
         let guard = deadline.start(budget);
-        let origin = decode(deadline.0.load(Ordering::Relaxed)) - budget;
+        let origin = decode(deadline.nanos.load(Ordering::Relaxed)) - budget;
         let elapsed = Arc::new(AtomicU64::new(0));
         let clock = Arc::clone(&elapsed);
         let sleeper = Arc::clone(&elapsed);
@@ -632,9 +668,16 @@ mod tests {
         let blocker = Connection::open(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         blocker.execute_batch("CREATE TABLE seed (value INTEGER); BEGIN EXCLUSIVE")?;
-        let started = Instant::now();
-        let result = StoreEvidenceIndex::open_with_identity(&store, || {
-            std::thread::sleep(Duration::from_millis(400));
+        let clock = TestClock {
+            origin: *EPOCH.get_or_init(Instant::now),
+            elapsed: Arc::default(),
+        };
+        let deadline = OperationDeadline {
+            clock: Some(clock.clone()),
+            ..Default::default()
+        };
+        let result = StoreEvidenceIndex::open_with_deadline(&store, deadline, || {
+            clock.advance(Duration::from_millis(400));
             Ok((
                 LINKED_SQLITE_VERSION.into(),
                 LINKED_SQLITE_SOURCE_ID.into(),
@@ -642,13 +685,8 @@ mod tests {
                 false,
             ))
         });
-        let elapsed = started.elapsed();
         assert!(matches!(result, Err(IndexPublicationError::Busy)));
-        assert!(
-            (BUSY_CEILING - Duration::from_millis(100)..BUSY_CEILING + Duration::from_millis(250))
-                .contains(&elapsed),
-            "opener waited {elapsed:?}"
-        );
+        assert_eq!(clock.now().duration_since(clock.origin), BUSY_CEILING);
         blocker.execute_batch("ROLLBACK")?;
         Ok(())
     }

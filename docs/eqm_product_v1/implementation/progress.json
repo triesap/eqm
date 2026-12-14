@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S095",
+ "next_step": "S096",
  "implementation": "in_progress",
- "local_verification": "S094_allocated_accepted_Rust1.99_owning269_standard1089workspace_plus7endtoend;94_numbered_accepted;whole_MVP_incomplete",
+ "local_verification": "S095_allocated_accepted_DEV036_macOS_arm64_Rust1.99_owning273_standard1093workspace_plus7endtoend;95_numbered_accepted;whole_MVP_incomplete",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2425,7 +2425,7 @@
   {
    "id": "S094",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "e457b2854a5d1b6516b8f64f1b1ccc0a23863dd5",
    "report": "implementation/reports/S094.md",
    "verification": [
     "cargo fmt --all --check",
@@ -2444,11 +2444,23 @@
   },
   {
    "id": "S095",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S095.md",
+   "verification": [
+    "macOS arm64 cargo fmt --all --check",
+    "macOS arm64 cargo check --workspace --all-targets --locked",
+    "macOS arm64 cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "macOS arm64 cargo test --locked -p eqm_application --lib storage::",
+    "macOS arm64 cargo test --locked -p eqm_application --test admission_provenance v5_evidence_coordinates_match_after_migration_and_restore",
+    "macOS arm64 cargo test --all-targets --locked -p eqm_application",
+    "macOS arm64 cargo xtask check",
+    "independent source and macOS arm64 evidence review",
+    "package structure and git diff --check"
+   ],
+   "baseline_exceptions": [],
+   "implementation_status": "implemented",
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S096",
@@ -3711,7 +3723,7 @@
   "limits": "Approval settles recommended direction; it does not supply undisclosed product repositories, business policies, operational identities or access. Optional embedding remains inactive; publication/deployment and live enforcement remain separately authorized."
  },
  "next_cycle": "EQM-P06",
- "active_step": "S095",
+ "active_step": "S096",
  "cycles": [
   {
    "id": "EQM-P01",
@@ -3773,10 +3785,10 @@
    "first_step": "S077",
    "last_step": "S096",
    "status": "in_progress",
-   "completed_steps": 18,
+   "completed_steps": 19,
    "total_steps": 20,
-   "accepted_steps": 18,
-   "next_step": "S095"
+   "accepted_steps": 19,
+   "next_step": "S096"
   },
   {
    "id": "EQM-P07",

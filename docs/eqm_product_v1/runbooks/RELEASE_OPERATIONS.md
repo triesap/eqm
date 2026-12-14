@@ -2,6 +2,8 @@
 
 ## Before enforcement
 
+DEV-036 sets macOS arm64 on the approved workstation as the initial EQM support and release host. Qualify the product and device matrix at its owning steps.
+
 Record exact protected expectations, evaluator artifact/configuration, required target/provider/scenario scope, supported mixed-version cohorts, signer/verifier authority, exact artifact identities, destination/channel, validity and allowed deviation policy. Run the final supported-host/native/product/security/crypto/storage gates. Assign accountable reviewers/operators.
 
 Use shadow mode first. Compare EQM decisions with independently reviewed expected outcomes for representative passing and deliberately failing cases, including deleted requirements, wrong subjects, missing end-to-end evidence, failed manual review, duplicate attempts, expiry, unverifiable runtime facts and unauthorized waivers. Investigate discrepancies; do not adjust expectations merely to match the code.

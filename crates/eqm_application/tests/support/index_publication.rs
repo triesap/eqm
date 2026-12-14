@@ -24,6 +24,17 @@ fn index_path(root: &Path) -> std::path::PathBuf {
     root.join(".eqm/store/index/evidence.sqlite3")
 }
 
+fn remove_fixture_index(root: &Path) -> std::io::Result<()> {
+    let index = index_path(root);
+    for name in ["evidence.sqlite3-shm", "evidence.sqlite3-wal"] {
+        let sidecar = index.with_file_name(name);
+        if sidecar.try_exists()? {
+            fs::remove_file(sidecar)?;
+        }
+    }
+    fs::remove_file(index)
+}
+
 fn stage_input<'a>(
     store: &'a eqm_application::storage::StoreRoots,
     input: &Path,
@@ -626,15 +637,7 @@ fn retained_recovery_point_rebuilds_a_deleted_fixture_index() -> Result<(), Box<
     assert!(writer.checkpoint(CheckpointMode::Truncate)?.complete());
     drop(writer);
 
-    for path in [
-        index.with_file_name("evidence.sqlite3-shm"),
-        index.with_file_name("evidence.sqlite3-wal"),
-    ] {
-        if path.try_exists()? {
-            fs::remove_file(path)?;
-        }
-    }
-    fs::remove_file(index)?;
+    remove_fixture_index(&root)?;
 
     let bytes = fs::read(durable_fixture)?;
     let mut writer = StoreEvidenceIndex::open(&store)?;
@@ -719,5 +722,82 @@ fn retained_recovery_point_rebuilds_a_deleted_fixture_index() -> Result<(), Box<
         writer.rebuild_from_manifest(&bytes, manifest.digest(), limits),
         Err(IndexRebuildError::DestinationNotEmpty)
     ));
+    Ok(())
+}
+
+#[test]
+fn v5_evidence_coordinates_match_after_migration_and_restore() -> Result<(), Box<dyn Error>> {
+    use eqm_application::storage::sqlite::{
+        CheckpointMode, IndexRebuildLimits, prepare_index_migration,
+    };
+
+    let fixture = super::kind_fixture(EvidenceKind::Test)?;
+    let session = super::session_for(fixture.path())?;
+    let (value, expected) =
+        super::record_for_kind(&super::projections(&session)?, EvidenceKind::Test)?;
+    let sealed = super::seal(value)?;
+    let admitted = admit_evidence_bytes(
+        sealed.raw_bytes(),
+        &super::lineage()?,
+        &super::execution()?,
+        &expected,
+    )?;
+    let root = fixture.path().canonicalize()?;
+    let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    {
+        let staged = stage_input(&store, &root.join("assertion"), admitted.raw_bytes())?;
+        let installed = install_staged_evidence_object(&staged)?;
+        writer.commit_original(&installed, &admitted)?;
+    }
+    let coordinates = CoordinateQuery {
+        specification: Some(admitted.evidence_spec_digest().as_digest()),
+        policy: Some(admitted.policy_digest().as_digest()),
+        ..Default::default()
+    };
+    let exact_reference = query_evidence(&mut writer, &coordinates)?;
+    assert_eq!(exact_reference.len(), 1);
+    assert_eq!(
+        exact_reference[0].raw(),
+        admitted.raw_identity().as_digest()
+    );
+    drop(writer);
+    let fixture_database = Connection::open(index_path(&root))?;
+    fixture_database.execute_batch(
+        "BEGIN IMMEDIATE;
+         DROP TABLE main.storage_leases;
+         DROP TABLE main.archive_originals;
+         PRAGMA main.user_version = 5;
+         COMMIT;",
+    )?;
+    drop(fixture_database);
+
+    let bound = NonZeroUsize::new(200_000).ok_or("fixture limit")?;
+    let limits = IndexRebuildLimits {
+        rows: bound,
+        original_bytes: bound,
+        manifest_bytes: bound,
+        directory_entries: bound,
+    };
+    let prepared = prepare_index_migration(&store, 5, limits)?;
+    let recovery = prepared.recovery_point().clone();
+    prepared.commit(recovery.digest())?;
+    let mut migrated = StoreEvidenceIndex::open(&store)?;
+    assert_eq!(
+        query_evidence(&mut migrated, &coordinates)?,
+        exact_reference
+    );
+    assert_eq!(migrated.capture_rebuild_manifest(limits)?, recovery);
+    assert!(migrated.checkpoint(CheckpointMode::Truncate)?.complete());
+    drop(migrated);
+
+    remove_fixture_index(&root)?;
+    let mut restored = StoreEvidenceIndex::open(&store)?;
+    restored.rebuild_from_manifest(recovery.bytes(), recovery.digest(), limits)?;
+    assert_eq!(
+        query_evidence(&mut restored, &coordinates)?,
+        exact_reference
+    );
+    assert_eq!(restored.capture_rebuild_manifest(limits)?, recovery);
     Ok(())
 }

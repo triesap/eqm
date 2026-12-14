@@ -24,11 +24,11 @@ The new eqm_application crate initially owns application authority/storage/trust
 
 **Kind:** Owner decision. **Status:** direction_approved_evidence_pending.
 
-**Approved direction:** Initial EQM execution/storage targets are macOS arm64 and Linux x86_64; Windows is outside the initial support promise. Product targets are separate.
+**Approved direction:** macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.
 
 **Remaining inputs:** Native host evidence plus actual product OS/architecture/SDK/device/JVM-native matrix.
 
-**Resolution:** Initial EQM execution/storage targets are macOS arm64 and Linux x86_64; Windows is outside the initial support promise. Product targets are separate. Record concrete evidence at the owning step; do not re-request settled direction.
+**Resolution:** [DEV-036](COMMIT_SEQUENCE.md#dev-036--initial-macos-arm64-host-matrix) records the owner decision of 2026-12-14. Record native macOS arm64 evidence and the separate product matrix at their owning steps.
 
 **Safe behavior:** Do not claim unsupported execution/storage/native readiness; portable contracts remain implementable.
 

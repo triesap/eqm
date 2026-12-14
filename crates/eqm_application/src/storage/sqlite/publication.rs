@@ -262,6 +262,7 @@ impl<'a> StoreEvidenceIndex<'a> {
     /// The generated filename is opened without URI processing or symlink
     /// following. The connection uses full synchronization. WAL policy and
     /// actual worker isolation are verified through separate host gates.
+    /// Older owned schema versions require [`super::prepare_index_migration`].
     pub fn open(store: &'a StoreRoots) -> Result<Self, IndexPublicationError> {
         Self::open_with_identity(store, || {
             Ok(linked_identity(&Connection::open_in_memory()?)?)
@@ -272,7 +273,14 @@ impl<'a> StoreEvidenceIndex<'a> {
         store: &'a StoreRoots,
         read_identity: impl FnOnce() -> Result<(String, String, bool, bool), IndexPublicationError>,
     ) -> Result<Self, IndexPublicationError> {
-        let deadline = OperationDeadline::default();
+        Self::open_with_deadline(store, OperationDeadline::default(), read_identity)
+    }
+
+    pub(super) fn open_with_deadline(
+        store: &'a StoreRoots,
+        deadline: OperationDeadline,
+        read_identity: impl FnOnce() -> Result<(String, String, bool, bool), IndexPublicationError>,
+    ) -> Result<Self, IndexPublicationError> {
         let _active = deadline.start(BusyBudget::ceiling().duration());
         // The linked library is process-wide. Probe it without opening or
         // creating any file in the store, even when WAL frames are pending.
@@ -349,13 +357,27 @@ impl<'a> StoreEvidenceIndex<'a> {
     }
 }
 
-struct PreparedDatabase<'a> {
-    store: &'a StoreRoots,
-    database: Stat,
+pub(super) struct PreparedDatabase<'a> {
+    pub(super) store: &'a StoreRoots,
+    pub(super) database: Stat,
     lock: IndexDirectoryLock,
 }
 
 impl<'a> PreparedDatabase<'a> {
+    pub(super) fn prepare_existing(
+        store: &'a StoreRoots,
+    ) -> Result<Option<Self>, IndexPublicationError> {
+        let lock = Self::lock_index(store)?;
+        let Some(database) = inspect_entries(store)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            store,
+            database,
+            lock,
+        }))
+    }
+
     fn prepare(
         store: &'a StoreRoots,
         deadline: &OperationDeadline,
@@ -507,7 +529,10 @@ impl<'a> PreparedDatabase<'a> {
         self,
         deadline: OperationDeadline,
     ) -> Result<StoreEvidenceIndex<'a>, IndexPublicationError> {
-        let index = self.open_index(&deadline)?;
+        let connection = self.open_connection(&deadline)?;
+        let index =
+            SqliteEvidenceIndex::initialize(connection).map_err(IndexPublicationError::from)?;
+        check_current_database(self.store, &self.database, &index.connection)?;
         Ok(StoreEvidenceIndex {
             store: self.store,
             database: self.database,
@@ -519,10 +544,10 @@ impl<'a> PreparedDatabase<'a> {
         })
     }
 
-    fn open_index(
+    pub(super) fn open_connection(
         &self,
         deadline: &OperationDeadline,
-    ) -> Result<SqliteEvidenceIndex, IndexPublicationError> {
+    ) -> Result<Connection, IndexPublicationError> {
         let store = self.store;
         let directory = store
             .index_directory()
@@ -568,13 +593,11 @@ impl<'a> PreparedDatabase<'a> {
         #[cfg(target_os = "macos")]
         connection.pragma_update(None, "fullfsync", true)?;
         connection.pragma_update(None, "wal_autocheckpoint", 0)?;
+        connection.pragma_update(None, "ignore_check_constraints", false)?;
         // The runtime and the journal mode are admitted before the schema is
         // read or changed, so an unsupported index is left exactly as it was.
         admit_runtime(&RuntimeFacts::read(&connection)?).map_err(IndexPublicationError::Runtime)?;
-        let index =
-            SqliteEvidenceIndex::initialize(connection).map_err(IndexPublicationError::from)?;
-        check_current_database(store, &self.database, &index.connection)?;
-        Ok(index)
+        Ok(connection)
     }
 
     fn disable_checkpoint_on_close(connection: &Connection) -> Result<(), IndexPublicationError> {

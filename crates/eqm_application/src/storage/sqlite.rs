@@ -128,6 +128,16 @@ mod rebuild;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use rebuild::{IndexRebuildError, IndexRebuildLimits};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod migration;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use migration::{IndexMigrationError, PreparedIndexMigration, prepare_index_migration};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 
@@ -607,6 +617,8 @@ pub enum IndexSchemaError {
     UnmanagedDatabase,
     /// The application metadata names a version this writer cannot handle.
     UnsupportedVersion(i32),
+    /// An older owned index requires an explicit protected migration.
+    MigrationRequired(i32),
     /// The actual schema disagrees with the declared version.
     SchemaMismatch,
     /// The connection did not enable foreign key enforcement.
@@ -626,6 +638,12 @@ impl Display for IndexSchemaError {
             Self::UnmanagedDatabase => formatter.write_str("unmarked index database is not empty"),
             Self::UnsupportedVersion(version) => {
                 write!(formatter, "unsupported evidence index version {version}")
+            }
+            Self::MigrationRequired(version) => {
+                write!(
+                    formatter,
+                    "evidence index version {version} requires explicit migration"
+                )
             }
             Self::SchemaMismatch => {
                 formatter.write_str("evidence index schema does not match its version")
@@ -667,6 +685,7 @@ impl SqliteEvidenceIndex {
     ///
     /// The caller chooses and opens the destination. Initialization acquires
     /// an immediate transaction before inspecting or changing schema metadata.
+    /// An older owned schema requires the explicit native migration workflow.
     pub fn initialize(mut connection: Connection) -> Result<Self, IndexSchemaError> {
         if !connection.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)? {
             return Err(IndexSchemaError::ForeignKeysDisabled);
@@ -692,7 +711,11 @@ impl SqliteEvidenceIndex {
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
             transaction.pragma_update(None, "user_version", EVIDENCE_INDEX_VERSION)?;
         } else if application == APPLICATION_ID && version != EVIDENCE_INDEX_VERSION {
-            upgrade(&transaction, version)?;
+            if !(1..EVIDENCE_INDEX_VERSION).contains(&version) {
+                return Err(IndexSchemaError::UnsupportedVersion(version));
+            }
+            verify_version(&transaction, version)?;
+            return Err(IndexSchemaError::MigrationRequired(version));
         }
         verify_schema(&transaction)?;
         transaction.commit()?;
@@ -737,6 +760,11 @@ fn verify_connection(connection: &Connection) -> Result<(), IndexSchemaError> {
 /// Each existing level is verified against its own exact tables before the
 /// next level is created. A version outside the supported range or a schema
 /// that disagrees with its declared version leaves the index unchanged.
+#[cfg(any(
+    test,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 fn upgrade(connection: &Connection, from: i32) -> Result<(), IndexSchemaError> {
     if !(1..=EVIDENCE_INDEX_VERSION).contains(&from) {
         return Err(IndexSchemaError::UnsupportedVersion(from));
@@ -818,6 +846,17 @@ mod tests {
         );
     }
 
+    fn upgrade_fixture(
+        mut connection: Connection,
+    ) -> Result<SqliteEvidenceIndex, IndexSchemaError> {
+        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (_, version) = header(&transaction)?;
+        upgrade(&transaction, version)?;
+        transaction.commit()?;
+        SqliteEvidenceIndex::initialize(connection)
+    }
+
     fn version_one_index(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
         let old = Connection::open(path)?;
         for (_, create) in V1_TABLES {
@@ -845,7 +884,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("upgrade.sqlite3");
         version_one_index(&path)?;
-        let index = SqliteEvidenceIndex::initialize(Connection::open(&path)?)?;
+        let index = upgrade_fixture(Connection::open(&path)?)?;
         let connection = &index.connection;
         assert_eq!(
             header(connection)?,
@@ -946,7 +985,7 @@ mod tests {
             "INSERT INTO main.campaign_runs VALUES ('fixture.plan', 'fixture.campaign', 'fixture.run')",
             [],
         )?;
-        let index = SqliteEvidenceIndex::initialize(old)?;
+        let index = upgrade_fixture(old)?;
         let (runs, originals): (i64, i64) = index.connection.query_row(
             "SELECT (SELECT count(*) FROM main.campaign_runs WHERE run = 'fixture.run'),
                     (SELECT count(*) FROM main.supporting_originals)",
@@ -979,7 +1018,7 @@ mod tests {
             "INSERT INTO main.supporting_originals VALUES (1, ?1, ?1, ?1)",
             [digest.as_slice()],
         )?;
-        let index = SqliteEvidenceIndex::initialize(old)?;
+        let index = upgrade_fixture(old)?;
         let (supporting, receipts, material): (i64, i64, i64) = index.connection.query_row(
             "SELECT (SELECT count(*) FROM main.supporting_originals),
                     (SELECT count(*) FROM main.verification_receipts),
@@ -1012,7 +1051,7 @@ mod tests {
             "INSERT INTO main.verification_receipts VALUES (?1, ?1, ?1)",
             [digest.as_slice()],
         )?;
-        let index = SqliteEvidenceIndex::initialize(old)?;
+        let index = upgrade_fixture(old)?;
         let (receipts, coordinates): (i64, i64) = index.connection.query_row(
             "SELECT (SELECT count(*) FROM main.verification_receipts),
                     (SELECT count(*) FROM main.evidence_coordinates)",
@@ -1043,7 +1082,7 @@ mod tests {
              INSERT INTO committed_evidence VALUES (1, zeroblob(32));
              INSERT INTO evidence_coordinates VALUES (1, zeroblob(32), zeroblob(32), zeroblob(32));",
         )?;
-        let index = SqliteEvidenceIndex::initialize(old)?;
+        let index = upgrade_fixture(old)?;
         let counts: (i64, i64, i64) = index.connection.query_row(
             "SELECT (SELECT count(*) FROM evidence_coordinates),
                     (SELECT count(*) FROM storage_leases),
