@@ -132,9 +132,7 @@ pub fn preview_invocation(
     )
     .map_err(invalid)?;
     substitute_argv(input.runner, &bindings).map_err(invalid)?;
-    let path =
-        exact_path(&root, executable).ok_or(AcquisitionPreviewError::UnresolvedExecutable)?;
-    let executable_digest = digest_executable(&root, executable, &path, remaining_bytes)?;
+    let executable_digest = digest_executable(&root, executable, remaining_bytes)?;
     let expected_cases = match input.selector {
         EvidenceSelector::Test { test_id, .. } => vec![test_id.as_str().to_owned()],
         _ => Vec::new(),
@@ -229,143 +227,24 @@ fn unused_output(root: &Path, relative: &str) -> bool {
     false
 }
 
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-))]
 fn digest_executable(
     root: &Path,
     relative: &str,
-    path: &Path,
     remaining_bytes: &mut usize,
 ) -> Result<Sha256Digest, AcquisitionPreviewError> {
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat};
-    use std::fs::File;
-    use std::os::unix::fs::MetadataExt;
+    use eqm_manifest::confined::{ConfinedFile, ConfinedReadError};
 
-    let invalid = |_| AcquisitionPreviewError::UnresolvedExecutable;
-    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut directory = open(root, directory_flags, Mode::empty()).map_err(invalid)?;
-    let mut components = relative.split('/').peekable();
-    let name = loop {
-        let component = components
-            .next()
-            .ok_or(AcquisitionPreviewError::UnresolvedExecutable)?;
-        if components.peek().is_none() {
-            break component;
-        }
-        directory =
-            openat(&directory, component, directory_flags, Mode::empty()).map_err(invalid)?;
+    let resolve_error = |error| match error {
+        ConfinedReadError::TooLarge => AcquisitionPreviewError::ExecutableTooLarge,
+        ConfinedReadError::UnsupportedHost => AcquisitionPreviewError::UnsupportedHost,
+        _ => AcquisitionPreviewError::UnresolvedExecutable,
     };
-    let entry = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(invalid)?;
-    if FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile {
+    let file = ConfinedFile::open(root, Path::new(relative)).map_err(resolve_error)?;
+    if !file.is_executable() {
         return Err(AcquisitionPreviewError::UnresolvedExecutable);
     }
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = File::from(openat(&directory, name, flags, Mode::empty()).map_err(invalid)?);
-    let opened = fstat(&file).map_err(invalid)?;
-    let before = file
-        .metadata()
-        .map_err(|_| AcquisitionPreviewError::UnresolvedExecutable)?;
-    if !before.is_file()
-        || before.mode() & 0o111 == 0
-        || opened.st_dev != entry.st_dev
-        || opened.st_ino != entry.st_ino
-    {
-        return Err(AcquisitionPreviewError::UnresolvedExecutable);
-    }
-    let bytes = read_executable_snapshot(&file, before.len(), remaining_bytes)?;
-    let after = file
-        .metadata()
-        .map_err(|_| AcquisitionPreviewError::UnresolvedExecutable)?;
-    let named_entry =
-        fs::symlink_metadata(path).map_err(|_| AcquisitionPreviewError::UnresolvedExecutable)?;
-    if !named_entry.is_file()
-        || named_entry.dev() != after.dev()
-        || named_entry.ino() != after.ino()
-        || named_entry.ctime() != after.ctime()
-        || named_entry.ctime_nsec() != after.ctime_nsec()
-        || before.mode() != after.mode()
-        || before.len() != after.len()
-        || after.len() != bytes.len() as u64
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-        || path.canonicalize().ok().as_deref() != Some(path)
-    {
-        return Err(AcquisitionPreviewError::UnresolvedExecutable);
-    }
+    let bytes = file
+        .read(eqm_domain::MAX_RAW_EVIDENCE_BYTES, remaining_bytes)
+        .map_err(resolve_error)?;
     Ok(Sha256Digest::hash_content(&bytes))
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-))]
-fn read_executable_snapshot(
-    file: &fs::File,
-    expected_bytes: u64,
-    remaining_bytes: &mut usize,
-) -> Result<Vec<u8>, AcquisitionPreviewError> {
-    use std::io::Read;
-
-    let limit = (*remaining_bytes).min(eqm_domain::MAX_RAW_EVIDENCE_BYTES);
-    if expected_bytes > limit as u64 {
-        return Err(AcquisitionPreviewError::ExecutableTooLarge);
-    }
-    let mut bytes = Vec::new();
-    let read = file.take(expected_bytes).read_to_end(&mut bytes);
-    *remaining_bytes -= bytes.len();
-    read.map_err(|_| AcquisitionPreviewError::UnresolvedExecutable)?;
-    if bytes.len() as u64 != expected_bytes
-        || file
-            .metadata()
-            .map_err(|_| AcquisitionPreviewError::UnresolvedExecutable)?
-            .len()
-            != expected_bytes
-    {
-        return Err(AcquisitionPreviewError::UnresolvedExecutable);
-    }
-    Ok(bytes)
-}
-
-#[cfg(not(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-)))]
-fn digest_executable(
-    _: &Path,
-    _: &str,
-    _: &Path,
-    _: &mut usize,
-) -> Result<Sha256Digest, AcquisitionPreviewError> {
-    Err(AcquisitionPreviewError::UnsupportedHost)
-}
-
-#[cfg(all(
-    test,
-    any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    )
-))]
-mod tests {
-    use super::*;
-    use std::io::{Seek, Write};
-
-    #[test]
-    fn growth_at_the_ceiling_spends_only_the_remaining_budget() -> Result<(), Box<dyn Error>> {
-        let mut file = tempfile::tempfile()?;
-        file.write_all(b"byte")?;
-        let expected = file.metadata()?.len();
-        let mut remaining = 4;
-        file.write_all(b"s")?;
-        file.rewind()?;
-        assert_eq!(
-            read_executable_snapshot(&file, expected, &mut remaining),
-            Err(AcquisitionPreviewError::UnresolvedExecutable)
-        );
-        assert_eq!(remaining, 0);
-        assert_eq!(file.stream_position()?, expected);
-        Ok(())
-    }
 }

@@ -91,8 +91,14 @@ pub fn execute_local_process(
     let result_parent = confined_existing(result_parent, &workspace)?;
     let program = match runner.program() {
         ResolvedProgram::Repository { path, digest } => {
-            let program = confined_existing(&workspace.join(path.as_str()), &workspace)?;
-            let bytes = fs::read(&program).map_err(|_| LocalExecutionError::ProgramUnavailable)?;
+            let program = workspace.join(path.as_str());
+            confined_existing(&program, &workspace)?;
+            let bytes = eqm_manifest::confined::read_confined(
+                &workspace,
+                Path::new(path.as_str()),
+                eqm_domain::MAX_RAW_EVIDENCE_BYTES,
+            )
+            .map_err(|_| LocalExecutionError::ProgramUnavailable)?;
             if Sha256Digest::hash_content(&bytes) != *digest {
                 return Err(LocalExecutionError::ProgramDigestMismatch);
             }

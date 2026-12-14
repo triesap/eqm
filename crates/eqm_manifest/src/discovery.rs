@@ -167,21 +167,25 @@ fn walk(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), D
     if directory != root && directory.join(".git").exists() {
         return Ok(());
     }
-    let mut entries: Vec<_> = fs::read_dir(directory)
-        .map_err(|_| DiscoveryError::Filesystem)?
-        .collect::<Result<_, _>>()
-        .map_err(|_| DiscoveryError::Filesystem)?;
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        let name = entry.file_name();
+    let relative = directory
+        .strip_prefix(root)
+        .map_err(|_| DiscoveryError::OutsideRepository)?;
+    let mut entries =
+        crate::confined::list_confined(root, relative, crate::confined::MAX_INGRESS_ENTRIES)
+            .map_err(|_| DiscoveryError::Filesystem)?;
+    entries.sort_unstable();
+    for name in entries {
         if name == ".git" || name == ".eqm" {
             continue;
         }
-        let file_type = entry.file_type().map_err(|_| DiscoveryError::Filesystem)?;
+        let path = directory.join(name);
+        let file_type = fs::symlink_metadata(&path)
+            .map_err(|_| DiscoveryError::Filesystem)?
+            .file_type();
         if file_type.is_dir() {
-            walk(root, &entry.path(), files)?;
+            walk(root, &path, files)?;
         } else if file_type.is_file() || file_type.is_symlink() {
-            files.push(entry.path());
+            files.push(path);
         }
     }
     Ok(())

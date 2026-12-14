@@ -1,0 +1,504 @@
+//! A bounded regular-file snapshot opened below a canonical root.
+
+use std::error::Error;
+use std::ffi::OsString;
+use std::fmt::{self, Display, Formatter};
+use std::io;
+use std::path::Path;
+
+/// Existing aggregate byte ceiling used for local document batches.
+pub const MAX_INGRESS_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Existing document-count ceiling used for local directory discovery.
+pub const MAX_INGRESS_ENTRIES: usize = 10_000;
+
+/// Why a confined file could not be opened or read.
+#[derive(Debug)]
+pub enum ConfinedReadError {
+    /// The root or relative name is not usable for confined lookup.
+    InvalidPath,
+    /// A path component is a symbolic link.
+    Symlink,
+    /// A path component has an unexpected filesystem type.
+    WrongType,
+    /// The snapshot's length exceeds its caller's budget.
+    TooLarge,
+    /// The directory has more entries than the caller may enumerate.
+    TooManyEntries,
+    /// The file or its location changed after it was opened.
+    Changed,
+    /// This build has no supported native handle implementation.
+    UnsupportedHost,
+    /// The filesystem operation failed.
+    Io(io::Error),
+}
+
+impl Display for ConfinedReadError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath => f.write_str("invalid confined path"),
+            Self::Symlink => f.write_str("symbolic link in confined path"),
+            Self::WrongType => f.write_str("unexpected confined filesystem entry type"),
+            Self::TooLarge => f.write_str("confined file exceeds its read budget"),
+            Self::TooManyEntries => f.write_str("confined directory exceeds its entry limit"),
+            Self::Changed => f.write_str("confined file changed after open"),
+            Self::UnsupportedHost => f.write_str("native confined reads are unavailable"),
+            Self::Io(error) => Display::fmt(error, f),
+        }
+    }
+}
+
+impl Error for ConfinedReadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// A named regular file opened by walking directory handles without symlinks.
+pub struct ConfinedFile {
+    #[cfg(unix)]
+    native: native::Opened,
+}
+
+impl ConfinedFile {
+    /// Opens a regular file below an absolute canonical root without reading it.
+    pub fn open(root: &Path, relative: &Path) -> Result<Self, ConfinedReadError> {
+        #[cfg(unix)]
+        {
+            native::Opened::open(root, relative).map(|native| Self { native })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (root, relative);
+            Err(ConfinedReadError::UnsupportedHost)
+        }
+    }
+
+    /// Returns whether the opened inode has an executable mode bit.
+    #[must_use]
+    pub fn is_executable(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.native.is_executable()
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
+    /// Returns the file length observed on the originally opened handle.
+    #[must_use]
+    pub fn byte_len(&self) -> u64 {
+        #[cfg(unix)]
+        {
+            self.native.byte_len()
+        }
+        #[cfg(not(unix))]
+        0
+    }
+
+    /// Reads the exact observed length and verifies that the named file stayed fixed.
+    /// The admitted length is debited even when the snapshot changes during reading.
+    pub fn read(
+        self,
+        file_limit: usize,
+        remaining_bytes: &mut usize,
+    ) -> Result<Vec<u8>, ConfinedReadError> {
+        #[cfg(unix)]
+        {
+            self.native.read(file_limit, remaining_bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file_limit, remaining_bytes);
+            Err(ConfinedReadError::UnsupportedHost)
+        }
+    }
+}
+
+/// Reads one file under a single inclusive byte ceiling.
+pub fn read_confined(
+    root: &Path,
+    relative: &Path,
+    limit: usize,
+) -> Result<Vec<u8>, ConfinedReadError> {
+    let mut remaining = limit;
+    ConfinedFile::open(root, relative)?.read(limit, &mut remaining)
+}
+
+/// Lists names from one opened directory below a canonical root, without
+/// following links or silently truncating the returned names.
+pub fn list_confined(
+    root: &Path,
+    relative: &Path,
+    limit: usize,
+) -> Result<Vec<OsString>, ConfinedReadError> {
+    #[cfg(unix)]
+    {
+        native::list(root, relative, limit)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, relative, limit);
+        Err(ConfinedReadError::UnsupportedHost)
+    }
+}
+
+#[cfg(unix)]
+mod native {
+    use super::*;
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, open, openat, statat};
+    use rustix::io::Errno;
+    use std::ffi::OsStr;
+    use std::fs::{self, File};
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, PathBuf};
+
+    const DIRECTORY: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+    const INPUT: OFlags = OFlags::RDONLY
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::NONBLOCK)
+        .union(OFlags::NOCTTY)
+        .union(OFlags::CLOEXEC);
+
+    pub(super) struct Opened {
+        path: PathBuf,
+        file: File,
+        before: Stat,
+    }
+
+    impl Opened {
+        pub(super) fn open(root: &Path, relative: &Path) -> Result<Self, ConfinedReadError> {
+            let path = checked_path(root, relative)?;
+            let (parent, name) = parent_handle(&path)?;
+            let named = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_error)?;
+            require_type(&named, FileType::RegularFile)?;
+            let file =
+                File::from(openat(&parent, name, INPUT, Mode::empty()).map_err(after_inspection)?);
+            let before = fstat(&file).map_err(io_error)?;
+            require_type(&before, FileType::RegularFile)?;
+            if !same_snapshot(&before, &named)
+                || fs::canonicalize(&path).ok().as_ref() != Some(&path)
+            {
+                return Err(ConfinedReadError::Changed);
+            }
+            Ok(Self { path, file, before })
+        }
+
+        pub(super) fn is_executable(&self) -> bool {
+            self.before.st_mode & 0o111 != 0
+        }
+
+        pub(super) fn byte_len(&self) -> u64 {
+            self.before.st_size as u64
+        }
+
+        pub(super) fn read(
+            self,
+            file_limit: usize,
+            remaining_bytes: &mut usize,
+        ) -> Result<Vec<u8>, ConfinedReadError> {
+            let length =
+                usize::try_from(self.before.st_size).map_err(|_| ConfinedReadError::TooLarge)?;
+            if length > file_limit.min(*remaining_bytes) {
+                return Err(ConfinedReadError::TooLarge);
+            }
+            *remaining_bytes -= length;
+            let mut bytes = vec![0; length];
+            (&self.file).read_exact(&mut bytes).map_err(|error| {
+                if error.kind() == io::ErrorKind::UnexpectedEof {
+                    ConfinedReadError::Changed
+                } else {
+                    ConfinedReadError::Io(error)
+                }
+            })?;
+            let after = fstat(&self.file).map_err(io_error)?;
+            let (parent, name) =
+                parent_handle(&self.path).map_err(|_| ConfinedReadError::Changed)?;
+            let named = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| ConfinedReadError::Changed)?;
+            if !same_snapshot(&after, &self.before)
+                || !same_snapshot(&after, &named)
+                || fs::canonicalize(&self.path).ok().as_ref() != Some(&self.path)
+            {
+                return Err(ConfinedReadError::Changed);
+            }
+            Ok(bytes)
+        }
+    }
+
+    pub(super) fn list(
+        root: &Path,
+        relative: &Path,
+        limit: usize,
+    ) -> Result<Vec<OsString>, ConfinedReadError> {
+        let path = if relative.as_os_str().is_empty() && root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            checked_path(root, relative)?
+        };
+        let directory = directory_handle(&path)?;
+        if fs::canonicalize(&path).ok().as_ref() != Some(&path) {
+            return Err(ConfinedReadError::Changed);
+        }
+        let before = fstat(&directory).map_err(io_error)?;
+        let mut names = Vec::new();
+        for entry in Dir::read_from(&directory).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            if names.len() == limit {
+                return Err(ConfinedReadError::TooManyEntries);
+            }
+            names.push(OsStr::from_bytes(name).to_os_string());
+        }
+        let current = directory_handle(&path).map_err(|_| ConfinedReadError::Changed)?;
+        if !same_snapshot(&before, &fstat(&current).map_err(io_error)?) {
+            return Err(ConfinedReadError::Changed);
+        }
+        Ok(names)
+    }
+
+    fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf, ConfinedReadError> {
+        if root.is_absolute()
+            && relative.file_name().is_some()
+            && relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            Ok(root.join(relative))
+        } else {
+            Err(ConfinedReadError::InvalidPath)
+        }
+    }
+
+    fn parent_handle(path: &Path) -> Result<(File, &OsStr), ConfinedReadError> {
+        let name = path.file_name().ok_or(ConfinedReadError::InvalidPath)?;
+        let parent = path.parent().ok_or(ConfinedReadError::InvalidPath)?;
+        Ok((directory_handle(parent)?, name))
+    }
+
+    fn directory_handle(path: &Path) -> Result<File, ConfinedReadError> {
+        let mut parts = path.components();
+        if parts.next() != Some(Component::RootDir) {
+            return Err(ConfinedReadError::InvalidPath);
+        }
+        let mut directory = File::from(open("/", DIRECTORY, Mode::empty()).map_err(io_error)?);
+        for part in parts {
+            let Component::Normal(name) = part else {
+                return Err(ConfinedReadError::InvalidPath);
+            };
+            let named = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_error)?;
+            require_type(&named, FileType::Directory)?;
+            directory = open_inspected_directory(&directory, name, &named)?;
+        }
+        Ok(directory)
+    }
+
+    fn open_inspected_directory(
+        parent: &File,
+        name: &OsStr,
+        named: &Stat,
+    ) -> Result<File, ConfinedReadError> {
+        let directory =
+            File::from(openat(parent, name, DIRECTORY, Mode::empty()).map_err(after_inspection)?);
+        let opened = fstat(&directory).map_err(io_error)?;
+        if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino) {
+            return Err(ConfinedReadError::Changed);
+        }
+        Ok(directory)
+    }
+
+    fn require_type(metadata: &Stat, required: FileType) -> Result<(), ConfinedReadError> {
+        let kind = FileType::from_raw_mode(metadata.st_mode);
+        if kind == required {
+            Ok(())
+        } else if kind == FileType::Symlink {
+            Err(ConfinedReadError::Symlink)
+        } else {
+            Err(ConfinedReadError::WrongType)
+        }
+    }
+
+    fn same_snapshot(left: &Stat, right: &Stat) -> bool {
+        left.st_dev == right.st_dev
+            && left.st_ino == right.st_ino
+            && left.st_mode == right.st_mode
+            && left.st_size == right.st_size
+            && left.st_mtime == right.st_mtime
+            && left.st_mtime_nsec == right.st_mtime_nsec
+            && left.st_ctime == right.st_ctime
+            && left.st_ctime_nsec == right.st_ctime_nsec
+    }
+
+    fn io_error(error: Errno) -> ConfinedReadError {
+        if error == Errno::LOOP {
+            ConfinedReadError::Symlink
+        } else {
+            ConfinedReadError::Io(error.into())
+        }
+    }
+
+    fn after_inspection(error: Errno) -> ConfinedReadError {
+        match error {
+            Errno::NOENT | Errno::NOTDIR | Errno::LOOP => ConfinedReadError::Changed,
+            _ => io_error(error),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn confined_directory_removed_after_inspection_is_not_absence() -> Result<(), Box<dyn Error>>
+        {
+            let temporary = tempfile::tempdir()?;
+            let root = temporary.path().canonicalize()?;
+            fs::create_dir(root.join("entry"))?;
+            let parent = directory_handle(&root)?;
+            let name = OsStr::new("entry");
+            let inspected = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            fs::remove_dir(root.join(name))?;
+            assert!(matches!(
+                open_inspected_directory(&parent, name, &inspected),
+                Err(ConfinedReadError::Changed)
+            ));
+            assert!(
+                matches!(list(&root, Path::new(name), 1), Err(ConfinedReadError::Io(error)) if error.kind() == io::ErrorKind::NotFound)
+            );
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn refuses_symlink_ancestors_and_nonregular_inputs() -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        fs::create_dir(root.join("actual"))?;
+        fs::write(root.join("actual/item"), b"test")?;
+        symlink(root.join("actual"), root.join("alias"))?;
+        assert!(matches!(
+            read_confined(&root, Path::new("alias/item"), 4),
+            Err(ConfinedReadError::Symlink)
+        ));
+        assert!(matches!(
+            read_confined(&root, Path::new("actual"), 4),
+            Err(ConfinedReadError::WrongType)
+        ));
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(root.join("pipe"))
+            .status()?;
+        assert!(fifo.success());
+        assert!(matches!(
+            read_confined(&root, Path::new("pipe"), 4),
+            Err(ConfinedReadError::WrongType)
+        ));
+        assert!(matches!(
+            read_confined(Path::new("/dev"), Path::new("null"), 4),
+            Err(ConfinedReadError::WrongType)
+        ));
+        assert!(matches!(
+            read_confined(&root, Path::new("../item"), 4),
+            Err(ConfinedReadError::InvalidPath)
+        ));
+        assert_eq!(read_confined(&root, Path::new("actual/item"), 4)?, b"test");
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_oversized_files_before_spending_the_read_budget() -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let path = Path::new("large");
+        File::create(root.join(path))?.set_len(1024 * 1024 * 1024)?;
+        let mut budget = 64;
+        assert!(matches!(
+            ConfinedFile::open(&root, path)?.read(32, &mut budget),
+            Err(ConfinedReadError::TooLarge)
+        ));
+        assert_eq!(budget, 64);
+        Ok(())
+    }
+
+    #[test]
+    fn confines_directory_discovery_and_aggregate_reads() -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        fs::create_dir(root.join("real"))?;
+        for (name, body) in [("first", b"some"), ("second", b"else")] {
+            fs::write(root.join("real").join(name), body)?;
+        }
+        symlink(root.join("real"), root.join("alias"))?;
+        assert!(matches!(
+            list_confined(&root, Path::new("alias/subdirectory"), 2),
+            Err(ConfinedReadError::Symlink)
+        ));
+        assert!(
+            matches!(list_confined(&root, Path::new("missing"), 2), Err(ConfinedReadError::Io(error)) if error.kind() == io::ErrorKind::NotFound)
+        );
+        assert!(matches!(
+            list_confined(&root, Path::new("real"), 1),
+            Err(ConfinedReadError::TooManyEntries)
+        ));
+        let mut names = list_confined(&root, Path::new("real"), 2)?;
+        names.sort_unstable();
+        assert_eq!(names, [OsString::from("first"), OsString::from("second")]);
+
+        let mut budget = 6;
+        assert_eq!(
+            ConfinedFile::open(&root, Path::new("real/first"))?.read(4, &mut budget)?,
+            b"some"
+        );
+        assert!(matches!(
+            ConfinedFile::open(&root, Path::new("real/second"))?.read(4, &mut budget),
+            Err(ConfinedReadError::TooLarge)
+        ));
+        assert_eq!(budget, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_replaced_location_and_growth_on_an_open_handle() -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let path = Path::new("parent/file");
+        fs::create_dir(root.join("parent"))?;
+        fs::write(root.join(path), b"some")?;
+        let original = ConfinedFile::open(&root, path)?;
+        fs::rename(root.join("parent"), root.join("parked"))?;
+        fs::create_dir(root.join("parent"))?;
+        fs::write(root.join(path), b"else")?;
+        assert!(matches!(
+            original.read(4, &mut 4),
+            Err(ConfinedReadError::Changed)
+        ));
+
+        let original = ConfinedFile::open(&root, path)?;
+        let mut file = fs::OpenOptions::new().append(true).open(root.join(path))?;
+        file.write_all(b"!")?;
+        let mut budget = 4;
+        assert!(matches!(
+            original.read(4, &mut budget),
+            Err(ConfinedReadError::Changed)
+        ));
+        assert_eq!(budget, 0);
+        Ok(())
+    }
+}

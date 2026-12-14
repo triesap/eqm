@@ -18,7 +18,6 @@ use eqm_protocol::{
 use eqm_runner::{InventoryExposureInput, InventoryObservation, validate_inventory_claim};
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -149,20 +148,23 @@ fn load_inventory(
     path: &str,
     target: &TargetId,
 ) -> Result<LoadedInventory, Box<dyn Error>> {
+    use eqm_manifest::confined::{ConfinedReadError, read_confined};
+
     let relative = RepoPath::new(path)?;
-    let candidate = session.repository_root().join(relative.as_str());
-    let metadata = fs::symlink_metadata(&candidate)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err("inventory must be a regular repository file".into());
-    }
-    let absolute = candidate.canonicalize()?;
-    if !absolute.starts_with(session.repository_root().canonicalize()?) {
-        return Err("inventory escaped repository confinement".into());
-    }
-    let bytes = fs::read(absolute)?;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err("inventory exceeds the protocol bound".into());
-    }
+    let bytes = read_confined(
+        session.repository_root(),
+        std::path::Path::new(relative.as_str()),
+        eqm_domain::MAX_RAW_EVIDENCE_BYTES,
+    )
+    .map_err(|error| -> Box<dyn Error> {
+        match error {
+            ConfinedReadError::Symlink | ConfinedReadError::WrongType => {
+                "inventory must be a regular repository file".into()
+            }
+            ConfinedReadError::TooLarge => "inventory exceeds the protocol bound".into(),
+            _ => error.into(),
+        }
+    })?;
     let inventory = InventoryDto::from_json(&bytes)?;
     let adapter = inventory.adapter.parse()?;
     let digest = inventory.adapter_digest.parse()?;
@@ -322,6 +324,7 @@ fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>
 mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
+    use std::fs;
 
     #[test]
     fn declarations_reconcile_without_implicit_discovery() -> Result<(), Box<dyn Error>> {

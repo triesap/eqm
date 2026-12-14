@@ -63,11 +63,11 @@ pub fn select_workspace_config(
         {
             return Err(ConfigError::SymlinkConfig);
         }
-        let canonical = fs::canonicalize(candidate).map_err(|_| ConfigError::ConfigUnavailable)?;
+        let canonical = fs::canonicalize(&candidate).map_err(|_| ConfigError::ConfigUnavailable)?;
         if !canonical.starts_with(&repository_root) {
             return Err(ConfigError::OutsideRepository);
         }
-        canonical
+        candidate
     } else {
         let mut configs = Vec::new();
         find_configs(&repository_root, &repository_root, &mut configs)?;
@@ -82,7 +82,18 @@ pub fn select_workspace_config(
         .map_err(|_| ConfigError::OutsideRepository)?;
     let source = SourceName::new(relative.to_string_lossy().replace('\\', "/"))
         .map_err(|_| ConfigError::InvalidSourceName)?;
-    let bytes = fs::read(&config_path).map_err(|_| ConfigError::ConfigUnavailable)?;
+    let bytes = crate::confined::read_confined(
+        &repository_root,
+        relative,
+        crate::parse::MAX_DOCUMENT_BYTES,
+    )
+    .map_err(|error| match error {
+        crate::confined::ConfinedReadError::Symlink => ConfigError::SymlinkConfig,
+        crate::confined::ConfinedReadError::TooLarge => {
+            ConfigError::Parse(crate::parse::ParseError::DocumentTooLarge)
+        }
+        _ => ConfigError::ConfigUnavailable,
+    })?;
     let parsed = parse_toml(source, &bytes).map_err(ConfigError::Parse)?;
     let probe: SchemaProbe =
         toml::from_str(parsed.text()).map_err(|_| ConfigError::InvalidConfig)?;
@@ -150,25 +161,29 @@ fn find_configs(
     if directory != root && directory.join(".git").exists() {
         return Ok(());
     }
-    let mut entries: Vec<_> = fs::read_dir(directory)
-        .map_err(|_| ConfigError::Discovery)?
-        .collect::<Result<_, _>>()
-        .map_err(|_| ConfigError::Discovery)?;
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        let name = entry.file_name();
+    let relative = directory
+        .strip_prefix(root)
+        .map_err(|_| ConfigError::OutsideRepository)?;
+    let mut entries =
+        crate::confined::list_confined(root, relative, crate::confined::MAX_INGRESS_ENTRIES)
+            .map_err(|_| ConfigError::Discovery)?;
+    entries.sort_unstable();
+    for name in entries {
         if name == ".git" || name == ".eqm" {
             continue;
         }
-        let file_type = entry.file_type().map_err(|_| ConfigError::Discovery)?;
+        let path = directory.join(&name);
+        let file_type = fs::symlink_metadata(&path)
+            .map_err(|_| ConfigError::Discovery)?
+            .file_type();
         if file_type.is_symlink() {
             if name == "eqm.toml" {
                 return Err(ConfigError::SymlinkConfig);
             }
         } else if file_type.is_dir() {
-            find_configs(root, &entry.path(), configs)?;
+            find_configs(root, &path, configs)?;
         } else if file_type.is_file() && name == "eqm.toml" {
-            configs.push(fs::canonicalize(entry.path()).map_err(|_| ConfigError::Discovery)?);
+            configs.push(path);
         }
     }
     Ok(())
@@ -282,6 +297,47 @@ waiver_sources = ["eqm/waivers/**/*.toml"]
         assert!(matches!(
             select_workspace_config(repository.path(), None),
             Err(ConfigError::MultipleConfigs)
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_config_rejects_aliased_parents_and_oversized_input() -> Result<(), Box<dyn Error>> {
+        let repository = repository()?;
+        let root = repository.path();
+        fs::create_dir(root.join("real"))?;
+        fs::write(root.join("real/config.toml"), CONFIG)?;
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias"))?;
+        assert!(matches!(
+            select_workspace_config(root, Some(&RepoPath::new("alias/config.toml")?)),
+            Err(ConfigError::SymlinkConfig)
+        ));
+        fs::File::create(root.join("eqm.toml"))?
+            .set_len(crate::parse::MAX_DOCUMENT_BYTES as u64 + 1)?;
+        assert!(matches!(
+            select_workspace_config(root, None),
+            Err(ConfigError::Parse(
+                crate::parse::ParseError::DocumentTooLarge
+            ))
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_config_keeps_the_discovered_name_for_the_read() -> Result<(), Box<dyn Error>> {
+        let repository = repository()?;
+        let root = repository.path().canonicalize()?;
+        let mut paths = Vec::new();
+        find_configs(&root, &root, &mut paths)?;
+        assert_eq!(paths, [root.join("eqm.toml")]);
+        fs::rename(&paths[0], root.join("replacement.toml"))?;
+        std::os::unix::fs::symlink(root.join("replacement.toml"), &paths[0])?;
+        let relative = paths[0].strip_prefix(&root)?;
+        assert!(matches!(
+            crate::confined::read_confined(&root, relative, crate::parse::MAX_DOCUMENT_BYTES),
+            Err(crate::confined::ConfinedReadError::Symlink)
         ));
         Ok(())
     }

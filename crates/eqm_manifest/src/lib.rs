@@ -4,6 +4,8 @@
 
 mod canonical;
 mod config;
+/// Bounded read handles for regular files beneath an approved directory.
+pub mod confined;
 mod conversion;
 mod discovery;
 /// Strict source data-transfer objects for authored manifests.
@@ -13,6 +15,9 @@ mod loader;
 mod lockfile;
 mod parse;
 mod validation;
+
+/// Inclusive byte ceiling for one authored manifest or workspace lock.
+pub const MAX_AUTHORED_DOCUMENT_BYTES: usize = parse::MAX_DOCUMENT_BYTES;
 
 pub use canonical::{
     CanonicalBindingV2, CanonicalComparisonContextV2, CanonicalContractV2, CanonicalEvidenceSpecV2,

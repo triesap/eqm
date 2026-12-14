@@ -22,6 +22,9 @@ toml_edit.workspace = true
 tempfile.workspace = true
 unicode-normalization.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [lints]
 workspace = true
 

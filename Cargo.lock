@@ -273,6 +273,7 @@ dependencies = [
  "eqm_domain",
  "globset",
  "jsonschema",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
@@ -315,6 +316,7 @@ version = "0.1.0"
 dependencies = [
  "eqm_domain",
  "eqm_engine",
+ "eqm_manifest",
  "eqm_protocol",
  "serde_json",
  "serde_json_canonicalizer",

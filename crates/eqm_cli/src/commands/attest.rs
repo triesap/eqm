@@ -14,7 +14,6 @@ use eqm_protocol::{
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -37,10 +36,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     if paths.is_empty() {
         return Err("attestation requires at least one validated evidence result".into());
     }
-    let evidence = paths
-        .iter()
-        .map(|path| read_evidence(&session, path))
-        .collect::<Result<Vec<_>, _>>()?;
+    let evidence = read_evidence_set(&session, &paths)?;
     let evaluation_subject = common_subject(&evidence)?;
     validate_subject_binding(&session, &evaluation_subject)?;
     let evidence_digests = evidence
@@ -168,15 +164,11 @@ pub(super) fn evidence_paths(
     requested: &BTreeSet<String>,
 ) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let mut paths = if requested.is_empty() {
-        let root = session.repository_root().join(".eqm/results");
-        match fs::read_dir(root) {
-            Ok(entries) => entries
-                .map(|entry| entry.map(|value| value.path()))
-                .collect::<Result<Vec<_>, _>>()?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
-        }
+        optional_input_paths(session, Path::new(".eqm/results"))?
     } else {
+        if requested.len() > eqm_manifest::confined::MAX_INGRESS_ENTRIES {
+            return Err("evidence selection exceeds the entry limit".into());
+        }
         requested
             .iter()
             .map(|value| {
@@ -200,20 +192,62 @@ pub(super) fn evidence_paths(
     Ok(paths)
 }
 
-pub(super) fn read_evidence(
+pub(super) fn optional_input_paths(
+    session: &PreparedSession,
+    relative: &Path,
+) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    use eqm_manifest::confined::{ConfinedReadError, MAX_INGRESS_ENTRIES, list_confined};
+
+    let root = session.repository_root();
+    let mut names = match list_confined(root, relative, MAX_INGRESS_ENTRIES) {
+        Ok(names) => names,
+        Err(ConfinedReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    names.sort_unstable();
+    let directory = root.join(relative);
+    Ok(names.into_iter().map(|name| directory.join(name)).collect())
+}
+
+pub(super) fn read_evidence_set(
+    session: &PreparedSession,
+    paths: &[PathBuf],
+) -> Result<Vec<EvidenceResultDto>, Box<dyn Error>> {
+    let mut remaining = eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES;
+    paths
+        .iter()
+        .map(|path| read_evidence(session, path, &mut remaining))
+        .collect()
+}
+
+fn read_evidence(
     session: &PreparedSession,
     path: &Path,
+    remaining: &mut usize,
 ) -> Result<EvidenceResultDto, Box<dyn Error>> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 16 * 1024 * 1024
-    {
-        return Err("evidence must be a bounded regular file".into());
+    use eqm_manifest::confined::{ConfinedFile, ConfinedReadError};
+
+    let root = session.repository_root();
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "evidence escaped repository confinement")?;
+    let bounded_error = |error| -> Box<dyn Error> {
+        match error {
+            ConfinedReadError::Symlink
+            | ConfinedReadError::WrongType
+            | ConfinedReadError::TooLarge => "evidence must be a bounded regular file".into(),
+            _ => error.into(),
+        }
+    };
+    let file = ConfinedFile::open(root, relative).map_err(bounded_error)?;
+    if file.byte_len() > *remaining as u64 {
+        return Err("evidence batch exceeds the aggregate byte limit".into());
     }
-    let canonical = path.canonicalize()?;
-    if !canonical.starts_with(session.repository_root().canonicalize()?) {
-        return Err("evidence escaped repository confinement".into());
-    }
-    let bytes = fs::read(canonical)?;
+    let bytes = file
+        .read(eqm_domain::MAX_RAW_EVIDENCE_BYTES, remaining)
+        .map_err(bounded_error)?;
     let value = EvidenceResultDto::from_json(&bytes)?;
     let mut canonical_value: Value = serde_json::from_slice(&bytes)?;
     let object = canonical_value.as_object_mut().ok_or("evidence object")?;
@@ -365,17 +399,45 @@ mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
     use serde_json::json;
+    use std::fs;
 
     #[test]
     fn result_digest_validation_rejects_tampering() -> Result<(), Box<dyn Error>> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("result.json");
-        fs::write(&path, b"{}")?;
         let repository = crate::test_support::example_repository()?;
         let session_root = repository.path();
         let request = SessionRequest::new(Default::default(), crate::cli::CommandName::Attest);
         let session = prepare(&request, session_root)?;
-        assert!(read_evidence(&session, &path).is_err());
+        let path = session.repository_root().join("result.json");
+        fs::write(&path, b"{}")?;
+        let error = read_evidence(&session, &path, &mut 1)
+            .err()
+            .ok_or("attestation read beyond the aggregate budget")?;
+        assert_eq!(
+            error.to_string(),
+            "evidence batch exceeds the aggregate byte limit"
+        );
+        assert!(read_evidence_set(&session, &[path]).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_discovery_distinguishes_absence_from_an_unsafe_directory()
+    -> Result<(), Box<dyn Error>> {
+        let repository = crate::test_support::example_repository()?;
+        let request = SessionRequest::new(Default::default(), crate::cli::CommandName::Attest);
+        let session = prepare(&request, repository.path())?;
+        assert!(evidence_paths(&session, &BTreeSet::new())?.is_empty());
+        let foreign = tempfile::tempdir()?;
+        fs::create_dir(foreign.path().join("results"))?;
+        std::os::unix::fs::symlink(foreign.path(), session.repository_root().join(".eqm"))?;
+        let error = evidence_paths(&session, &BTreeSet::new())
+            .err()
+            .ok_or("symlinked discovery ancestor accepted")?;
+        assert!(matches!(
+            error.downcast_ref::<eqm_manifest::confined::ConfinedReadError>(),
+            Some(eqm_manifest::confined::ConfinedReadError::Symlink)
+        ));
         Ok(())
     }
 

@@ -282,7 +282,12 @@ inputs in reviewed order. The owning and standard gates passed 325 and 1106
 executions, respectively, followed by independent acceptance.
 See the [S099 approval report](reports/S099.md).
 
-There are 99 numbered local acceptances. S100–S211 remain (112 unaccepted steps).
+S100 centralized bounded native file reads and directory discovery. The
+owning and standard gates passed 512 and 1117 executions, respectively,
+and independent source and evidence review passed.
+See the [S100 confined access report](reports/S100.md).
+
+There are 100 numbered local acceptances. S101–S211 remain (111 unaccepted steps).
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

@@ -26,6 +26,18 @@ struct PlannedFile {
 
 /// Formats explicit paths or every authored workspace TOML document.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_with_budget(
+        parsed,
+        start,
+        eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES,
+    )
+}
+
+fn execute_with_budget(
+    parsed: ParsedCli,
+    start: &Path,
+    mut remaining_bytes: usize,
+) -> Result<CommandExecution, Box<dyn Error>> {
     let check_only = flag(&parsed, "--check");
     let dry_run = flag(&parsed, "--dry-run");
     if check_only && dry_run {
@@ -39,17 +51,44 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         .transpose()?;
     let config = select_workspace_config(start, explicit.as_ref())?;
     let paths = selected_paths(&parsed, &config)?;
+    if paths.len() > eqm_manifest::confined::MAX_INGRESS_ENTRIES {
+        return Err("format selection exceeds the entry limit".into());
+    }
     let mut plan = Vec::new();
     for relative in paths {
         let absolute = config.repository_root().join(relative.as_str());
         reject_symlink_components(config.repository_root(), &absolute)?;
-        let metadata = fs::metadata(&absolute)?;
-        if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
-            return Err("format input must be a bounded regular file".into());
+        let file = eqm_manifest::confined::ConfinedFile::open(
+            config.repository_root(),
+            Path::new(relative.as_str()),
+        )
+        .map_err(|error| -> Box<dyn Error> {
+            match error {
+                eqm_manifest::confined::ConfinedReadError::TooLarge
+                | eqm_manifest::confined::ConfinedReadError::WrongType => {
+                    "format input must be a bounded regular file".into()
+                }
+                _ => error.into(),
+            }
+        })?;
+        if file.byte_len() > remaining_bytes as u64 {
+            return Err("format batch exceeds the aggregate byte limit".into());
         }
-        let original = fs::read(&absolute)?;
+        let original = file
+            .read(eqm_domain::MAX_RAW_EVIDENCE_BYTES, &mut remaining_bytes)
+            .map_err(|error| -> Box<dyn Error> {
+                match error {
+                    eqm_manifest::confined::ConfinedReadError::TooLarge => {
+                        "format input must be a bounded regular file".into()
+                    }
+                    _ => error.into(),
+                }
+            })?;
         let source = std::str::from_utf8(&original)?;
         let formatted = format_manifest(source)?.into_bytes();
+        remaining_bytes = remaining_bytes
+            .checked_sub(formatted.len())
+            .ok_or("format batch exceeds the aggregate byte limit")?;
         plan.push(PlannedFile {
             relative,
             absolute,
@@ -234,6 +273,31 @@ mod tests {
                 options,
             },
         }
+    }
+
+    #[test]
+    fn aggregate_overflow_leaves_all_format_inputs_unchanged() -> Result<(), Box<dyn Error>> {
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        let original = "key=1\n\n";
+        let formatted = format_manifest(original)?;
+        assert_ne!(original, formatted);
+        for name in ["first.toml", "second.toml"] {
+            fs::write(root.join(name), original)?;
+        }
+        let mut command = parsed(false, false);
+        command.command.operands = vec!["first.toml".into(), "second.toml".into()];
+        let error = execute_with_budget(command, root, original.len() + formatted.len())
+            .err()
+            .ok_or("formatter accepted an overflowing batch")?;
+        assert_eq!(
+            error.to_string(),
+            "format batch exceeds the aggregate byte limit"
+        );
+        for name in ["first.toml", "second.toml"] {
+            assert_eq!(fs::read_to_string(root.join(name))?, original);
+        }
+        Ok(())
     }
 
     #[test]

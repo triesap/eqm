@@ -10,8 +10,7 @@ use eqm_domain::{
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// One exact imported fragment lock entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,9 +76,16 @@ impl WorkspaceLock {
 pub fn load_lockfile(config: &WorkspaceConfig) -> Result<WorkspaceLock, LockError> {
     let relative = RepoPath::new(config.dto().lockfile.as_deref().unwrap_or("eqm.lock"))
         .map_err(|_| LockError::InvalidPath)?;
-    let path = config.repository_root().join(relative.as_str());
-    reject_symlink_components(config.repository_root(), &path)?;
-    let bytes = fs::read(&path).map_err(|_| LockError::Unavailable)?;
+    let bytes = crate::confined::read_confined(
+        config.repository_root(),
+        Path::new(relative.as_str()),
+        crate::parse::MAX_DOCUMENT_BYTES,
+    )
+    .map_err(|error| match error {
+        crate::confined::ConfinedReadError::Symlink => LockError::Symlink,
+        crate::confined::ConfinedReadError::TooLarge => LockError::InvalidToml,
+        _ => LockError::Unavailable,
+    })?;
     let parsed = parse_toml(
         SourceName::new(relative.as_str()).map_err(|_| LockError::InvalidPath)?,
         &bytes,
@@ -178,24 +184,6 @@ fn immutable_version(value: &str) -> bool {
         && !value.starts_with("refs/heads/")
 }
 
-fn reject_symlink_components(root: &Path, path: &Path) -> Result<(), LockError> {
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| LockError::InvalidPath)?;
-    let mut current = PathBuf::from(root);
-    for component in relative.components() {
-        current.push(component);
-        if fs::symlink_metadata(&current)
-            .map_err(|_| LockError::Unavailable)?
-            .file_type()
-            .is_symlink()
-        {
-            return Err(LockError::Symlink);
-        }
-    }
-    Ok(())
-}
-
 /// Strict lockfile loading failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LockError {
@@ -241,6 +229,7 @@ impl Error for LockError {}
 mod tests {
     use super::*;
     use crate::select_workspace_config;
+    use std::fs;
 
     const CONFIG: &str = r#"schema = "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/manifest/workspace.schema.json"
 contract_sources = ["eqm/contracts/**/*.toml"]
@@ -357,6 +346,16 @@ digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85
         )?;
         let config = select_workspace_config(repository.path(), None)?;
         assert_eq!(load_lockfile(&config), Err(LockError::Symlink));
+        Ok(())
+    }
+
+    #[test]
+    fn confined_lockfile_rejects_oversized_input() -> Result<(), Box<dyn Error>> {
+        let repository = repository(LOCK)?;
+        let config = select_workspace_config(repository.path(), None)?;
+        fs::File::create(repository.path().join("eqm.lock"))?
+            .set_len(crate::parse::MAX_DOCUMENT_BYTES as u64 + 1)?;
+        assert_eq!(load_lockfile(&config), Err(LockError::InvalidToml));
         Ok(())
     }
 }

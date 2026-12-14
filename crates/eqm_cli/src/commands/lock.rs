@@ -139,7 +139,11 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let lock_relative = RepoPath::new(config.dto().lockfile.as_deref().unwrap_or("eqm.lock"))?;
     let lock_path = config.repository_root().join(lock_relative.as_str());
     reject_symlink_components(config.repository_root(), &lock_path)?;
-    let original = fs::read(&lock_path)?;
+    let original = eqm_manifest::confined::read_confined(
+        config.repository_root(),
+        Path::new(lock_relative.as_str()),
+        eqm_manifest::MAX_AUTHORED_DOCUMENT_BYTES,
+    )?;
     let changed = original != rendered.as_bytes();
     let changes = changed
         .then(|| FileChangeDto {
@@ -233,13 +237,18 @@ fn immutable_version(value: &str) -> bool {
 }
 
 fn confined_program(root: &Path, path: &RepoPath) -> Result<Vec<u8>, Box<dyn Error>> {
-    let absolute = root.join(path.as_str());
-    reject_symlink_components(root, &absolute)?;
-    let metadata = fs::metadata(&absolute)?;
-    if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
-        return Err("adapter artifact must be a bounded regular file".into());
-    }
-    Ok(fs::read(absolute)?)
+    eqm_manifest::confined::read_confined(
+        root,
+        Path::new(path.as_str()),
+        eqm_runner::MAX_ADAPTER_EXECUTABLE_BYTES,
+    )
+    .map_err(|error| match error {
+        eqm_manifest::confined::ConfinedReadError::TooLarge
+        | eqm_manifest::confined::ConfinedReadError::WrongType => {
+            "adapter artifact must be a bounded regular file".into()
+        }
+        _ => error.into(),
+    })
 }
 
 fn render_lock<'a>(

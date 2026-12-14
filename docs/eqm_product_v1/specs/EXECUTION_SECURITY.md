@@ -20,6 +20,18 @@ Perform confinement through safe opened handles/capability boundaries where avai
 
 Enforce size before unbounded allocation. A result-file cap applies at read time, not only in a parser after fs::read. Bound existing collision files, imported evidence, attachments and logs. Validate digest and regular-file requirements after execution, do not assume a pre-created temp filename remained safe. Independently observe structural roles; never populate observed roles from authored declarations merely to make comparison pass.
 
+The shared regular-file reader walks directory handles without following
+links, reads at most the observed length within the caller's byte budget,
+and checks that the opened file and its name still identify the same snapshot.
+The initial native qualification is macOS arm64. The Unix implementation also
+serves optional Linux portability. Hosts without the native handle API reject
+these reads. The same boundary serves authored documents, workspace locks,
+runner and adapter executable inspection, evidence input and collisions,
+and release records. Evidence and runtime-facts directories are enumerated
+from no-follow handles. Local document batches use the existing 64 MiB byte
+ceiling and discovery uses the existing 10,000-entry ceiling. Configured
+application-wide budgets remain with S114.
+
 ## Environment and secrets
 
 Clear ambient environment; provide an operator-authorized host PATH and explicitly declared inputs, not a hardcoded Unix PATH on all systems. Resolve secret references through an explicit provider. Redact retained outputs and structured errors with bounded behavior, but do not claim redaction stops a malicious authorized process exfiltrating secrets. Avoid giving untrusted workers secrets at all. Logging, plans, reports and test fixtures must not include production credentials.

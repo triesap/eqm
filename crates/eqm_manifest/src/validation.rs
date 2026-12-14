@@ -13,11 +13,8 @@ use eqm_domain::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
-use std::fs;
 use std::path::Path;
 
-const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_DOCUMENTS: usize = 10_000;
 const MAX_DEPTH: usize = 64;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
 const MAX_CONTAINER_ENTRIES: usize = 100_000;
@@ -104,30 +101,44 @@ pub fn decode_sources(
     repository_root: &Path,
     sources: &[DiscoveredSource],
 ) -> Result<Vec<ValidatedDocument>, ValidationError> {
-    if sources.len() > MAX_DOCUMENTS {
+    if sources.len() > crate::confined::MAX_INGRESS_ENTRIES {
         return Err(ValidationError::new(
             ValidationErrorKind::TooManyDocuments,
             None,
         ));
     }
-    let mut total_bytes = 0_u64;
+    let Some(first) = sources.first() else {
+        return Ok(Vec::new());
+    };
+    let repository_root = repository_root
+        .canonicalize()
+        .map_err(|_| ValidationError::at(ValidationErrorKind::Filesystem, first.path()))?;
+    let mut remaining_bytes = crate::confined::MAX_INGRESS_BATCH_BYTES;
     let mut authorities = BTreeSet::new();
     let mut documents = Vec::with_capacity(sources.len());
     for source in sources {
-        let path = repository_root.join(source.path().as_str());
-        let metadata = fs::metadata(&path)
-            .map_err(|_| ValidationError::at(ValidationErrorKind::Filesystem, source.path()))?;
-        total_bytes = total_bytes.checked_add(metadata.len()).ok_or_else(|| {
-            ValidationError::at(ValidationErrorKind::TotalBytesExceeded, source.path())
-        })?;
-        if total_bytes > MAX_TOTAL_BYTES {
+        let file = crate::confined::ConfinedFile::open(
+            &repository_root,
+            Path::new(source.path().as_str()),
+        )
+        .map_err(|_| ValidationError::at(ValidationErrorKind::Filesystem, source.path()))?;
+        if file.byte_len() > remaining_bytes as u64 {
             return Err(ValidationError::at(
                 ValidationErrorKind::TotalBytesExceeded,
                 source.path(),
             ));
         }
-        let bytes = fs::read(path)
-            .map_err(|_| ValidationError::at(ValidationErrorKind::Filesystem, source.path()))?;
+        let bytes = file
+            .read(crate::parse::MAX_DOCUMENT_BYTES, &mut remaining_bytes)
+            .map_err(|error| {
+                let kind = match error {
+                    crate::confined::ConfinedReadError::TooLarge => {
+                        ValidationErrorKind::InvalidToml
+                    }
+                    _ => ValidationErrorKind::Filesystem,
+                };
+                ValidationError::at(kind, source.path())
+            })?;
         let source_name = SourceName::new(source.path().as_str()).map_err(|_| {
             ValidationError::at(ValidationErrorKind::InvalidSourceName, source.path())
         })?;
@@ -397,6 +408,7 @@ pub enum ValidationErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const CAPABILITY: &str = r#"schema = "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/manifest/capability.schema.json"
 id = "account.create"
@@ -423,6 +435,51 @@ owners = ["owner://team/accounts"]
             documents[0].document(),
             DocumentDto::Capability(_)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn confined_authored_reads_accept_a_relative_repository_root() -> Result<(), Box<dyn Error>> {
+        let root = Path::new("tests/fixtures/manifest/valid/minimal");
+        let documents = decode_sources(root, &[source("eqm/contracts/capability.toml")?])?;
+        assert_eq!(documents.len(), 1);
+        let manifest = crate::format_manifest_file(
+            root,
+            &RepoPath::new("eqm.toml")?,
+            crate::FormatMode::DryRun,
+        )?;
+        assert!(manifest.output.is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_source_rejects_replaced_parent_and_oversized_document() -> Result<(), Box<dyn Error>>
+    {
+        let repository = tempfile::tempdir()?;
+        let root = repository.path().canonicalize()?;
+        fs::create_dir(root.join("eqm"))?;
+        fs::write(root.join("eqm/capability.toml"), CAPABILITY)?;
+        let sources = [source("eqm/capability.toml")?];
+        assert_eq!(decode_sources(&root, &sources)?.len(), 1);
+        fs::File::create(root.join("eqm/capability.toml"))?
+            .set_len(crate::parse::MAX_DOCUMENT_BYTES as u64 + 1)?;
+        assert_eq!(
+            decode_sources(&root, &sources)
+                .err()
+                .map(|error| error.kind()),
+            Some(ValidationErrorKind::InvalidToml)
+        );
+
+        fs::rename(root.join("eqm"), root.join("other"))?;
+        fs::write(root.join("other/capability.toml"), CAPABILITY)?;
+        std::os::unix::fs::symlink(root.join("other"), root.join("eqm"))?;
+        assert_eq!(
+            decode_sources(&root, &sources)
+                .err()
+                .map(|error| error.kind()),
+            Some(ValidationErrorKind::Filesystem)
+        );
         Ok(())
     }
 

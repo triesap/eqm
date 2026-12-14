@@ -121,12 +121,17 @@ fn existing_outcome(
     bytes: &[u8],
     digest: Sha256Digest,
 ) -> Result<EvidenceWriteOutcome, EvidenceWriteError> {
-    let metadata =
-        fs::symlink_metadata(&destination).map_err(|_| EvidenceWriteError::UnsafeDestination)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(EvidenceWriteError::UnsafeDestination);
-    }
-    let existing = fs::read(&destination).map_err(|_| EvidenceWriteError::UnsafeDestination)?;
+    let parent = destination
+        .parent()
+        .ok_or(EvidenceWriteError::UnsafeDestination)?;
+    let name = destination
+        .file_name()
+        .ok_or(EvidenceWriteError::UnsafeDestination)?;
+    let existing = eqm_manifest::confined::read_confined(parent, Path::new(name), bytes.len())
+        .map_err(|error| match error {
+            eqm_manifest::confined::ConfinedReadError::TooLarge => EvidenceWriteError::Collision,
+            _ => EvidenceWriteError::UnsafeDestination,
+        })?;
     if existing != bytes {
         return Err(EvidenceWriteError::Collision);
     }

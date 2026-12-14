@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 const MAX_ADAPTER_STDERR: usize = 1024 * 1024;
 
+/// Established limit for an executable checked during adapter pinning and launch.
+pub const MAX_ADAPTER_EXECUTABLE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Trusted local executable and confinement authority for one locked adapter.
 #[derive(Clone, Debug)]
 pub struct AdapterExecutionAuthority {
@@ -53,20 +56,25 @@ pub fn invoke_adapter(
     if !target.starts_with(&repository) {
         return Err(AdapterInvocationError::Confinement);
     }
-    let executable = fs::canonicalize(&authority.executable)
-        .map_err(|_| AdapterInvocationError::ExecutableUnavailable)?;
-    let executable_metadata = fs::symlink_metadata(&authority.executable)
-        .map_err(|_| AdapterInvocationError::ExecutableUnavailable)?;
-    if executable_metadata.file_type().is_symlink() || !executable_metadata.is_file() {
-        return Err(AdapterInvocationError::ExecutableUnavailable);
-    }
-    let executable_bytes =
-        fs::read(&executable).map_err(|_| AdapterInvocationError::ExecutableUnavailable)?;
+    let parent = authority
+        .executable
+        .parent()
+        .ok_or(AdapterInvocationError::ExecutableUnavailable)?;
+    let name = authority
+        .executable
+        .file_name()
+        .ok_or(AdapterInvocationError::ExecutableUnavailable)?;
+    let executable_bytes = eqm_manifest::confined::read_confined(
+        parent,
+        Path::new(name),
+        MAX_ADAPTER_EXECUTABLE_BYTES,
+    )
+    .map_err(|_| AdapterInvocationError::ExecutableUnavailable)?;
     if Sha256Digest::hash_content(&executable_bytes) != definition.digest() {
         return Err(AdapterInvocationError::PinMismatch);
     }
 
-    let mut command = Command::new(executable);
+    let mut command = Command::new(&authority.executable);
     command
         .current_dir(target)
         .env_clear()

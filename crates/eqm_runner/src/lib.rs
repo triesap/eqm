@@ -14,7 +14,9 @@ mod reconciliation;
 mod resolution;
 mod substitution;
 
-pub use adapter::{AdapterExecutionAuthority, AdapterInvocationError, invoke_adapter};
+pub use adapter::{
+    AdapterExecutionAuthority, AdapterInvocationError, MAX_ADAPTER_EXECUTABLE_BYTES, invoke_adapter,
+};
 pub use ci::{
     CiDelegatedImport, CiImportAuthority, CiImportError, CiSignature, CiSignatureVerifier,
     VerifiedCiSignature, import_ci_delegated_result,

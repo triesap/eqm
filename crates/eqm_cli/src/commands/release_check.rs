@@ -22,7 +22,6 @@ use eqm_protocol::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::fs;
 use std::path::Path;
 #[cfg(test)]
 use std::process::Command;
@@ -312,35 +311,25 @@ fn read_release_record(
 ) -> Result<(ReleaseRecordDto, ReleaseRecord), Box<dyn Error>> {
     let relative = RepoPath::new(path)?;
     let absolute = session.repository_root().join(relative.as_str());
-    let bytes = confined_bytes(session, &absolute)?;
+    let mut remaining = eqm_protocol::MAX_RELEASE_RECORD_BYTES;
+    let bytes = confined_bytes(session, &absolute, &mut remaining)?;
     ReleaseRecordDto::decode(&bytes)
 }
 
 fn read_evidence_set(session: &PreparedSession) -> Result<Vec<EvidenceResultDto>, Box<dyn Error>> {
     let paths = attest::evidence_paths(session, &BTreeSet::new())?;
-    paths
-        .iter()
-        .map(|path| attest::read_evidence(session, path))
-        .collect()
+    attest::read_evidence_set(session, &paths)
 }
 
 fn read_runtime_facts(session: &PreparedSession) -> Result<Vec<RuntimeFactsDto>, Box<dyn Error>> {
-    let root = session.repository_root().join(".eqm/runtime-facts");
-    let metadata = match fs::symlink_metadata(&root) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err("runtime-facts root must be a confined directory".into());
-    }
-    let mut paths = fs::read_dir(&root)?
-        .map(|entry| entry.map(|value| value.path()))
-        .collect::<Result<Vec<_>, _>>()?;
-    paths.sort();
+    let paths = attest::optional_input_paths(session, Path::new(".eqm/runtime-facts"))?;
+    let mut remaining = eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES;
     paths
         .iter()
-        .map(|path| RuntimeFactsDto::from_json(&confined_bytes(session, path)?).map_err(Into::into))
+        .map(|path| {
+            RuntimeFactsDto::from_json(&confined_bytes(session, path, &mut remaining)?)
+                .map_err(Into::into)
+        })
         .collect()
 }
 
@@ -660,19 +649,31 @@ fn common_runtime_digest(evidence: &[&EvidenceResultDto]) -> Option<Sha256Digest
         .flatten()
 }
 
-fn confined_bytes(session: &PreparedSession, path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.len() > eqm_protocol::MAX_RELEASE_RECORD_BYTES as u64
-    {
-        return Err("input must be a bounded regular file".into());
+fn confined_bytes(
+    session: &PreparedSession,
+    path: &Path,
+    remaining: &mut usize,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    use eqm_manifest::confined::{ConfinedFile, ConfinedReadError};
+
+    let root = session.repository_root();
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "input escaped repository confinement")?;
+    let bounded_error = |error| -> Box<dyn Error> {
+        match error {
+            ConfinedReadError::Symlink
+            | ConfinedReadError::WrongType
+            | ConfinedReadError::TooLarge => "input must be a bounded regular file".into(),
+            _ => error.into(),
+        }
+    };
+    let file = ConfinedFile::open(root, relative).map_err(bounded_error)?;
+    if file.byte_len() > *remaining as u64 {
+        return Err("release input batch exceeds the aggregate byte limit".into());
     }
-    let canonical = path.canonicalize()?;
-    if !canonical.starts_with(session.repository_root().canonicalize()?) {
-        return Err("input escaped repository confinement".into());
-    }
-    Ok(fs::read(canonical)?)
+    file.read(eqm_protocol::MAX_RELEASE_RECORD_BYTES, remaining)
+        .map_err(bounded_error)
 }
 
 const fn gate(value: ReleaseGateStatus) -> &'static str {

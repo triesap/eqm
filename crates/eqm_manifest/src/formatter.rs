@@ -61,10 +61,18 @@ pub fn format_manifest_file(
     path: &RepoPath,
     mode: FormatMode,
 ) -> Result<FormatOutcome, FormatError> {
+    let repository_root = repository_root.canonicalize().map_err(FormatError::Io)?;
     let absolute = repository_root.join(path.as_str());
-    reject_symlink_components(repository_root, &absolute)?;
-    let original = fs::read_to_string(&absolute).map_err(FormatError::Io)?;
-    let formatted = format_manifest(&original)?;
+    reject_symlink_components(&repository_root, &absolute)?;
+    let original = crate::confined::read_confined(
+        &repository_root,
+        Path::new(path.as_str()),
+        eqm_domain::MAX_RAW_EVIDENCE_BYTES,
+    )
+    .map_err(|error| FormatError::Io(io::Error::other(error)))?;
+    let original = std::str::from_utf8(&original)
+        .map_err(|error| FormatError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+    let formatted = format_manifest(original)?;
     let changed = original != formatted;
     let written = changed && mode == FormatMode::Write;
     if written {

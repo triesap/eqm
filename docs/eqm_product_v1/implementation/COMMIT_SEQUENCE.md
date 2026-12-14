@@ -945,6 +945,13 @@ substitutions before launch. Use the approved output coordinates. Keep operator
 configuration, secret providers, immutable worker mounts and bounded result-file
 ingress at their existing owning steps.
 
+**DEV-036 S100 allocation:** Share native regular-file confinement between
+manifest, application and runner readers using the existing safe filesystem
+dependency. Validate directory and file identity through handles, enforce
+per-file and aggregate limits before reading, and reject renamed, replaced
+or grown snapshots. Reuse the boundary for lock and adapter pin input and
+existing evidence comparisons. S101 owns post-execution result ingestion.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its
