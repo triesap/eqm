@@ -287,7 +287,12 @@ owning and standard gates passed 512 and 1117 executions, respectively,
 and independent source and evidence review passed.
 See the [S100 confined access report](reports/S100.md).
 
-There are 100 numbered local acceptances. S101–S211 remain (111 unaccepted steps).
+S101 qualified bounded post-worker reads tied to the original staged result
+and approved selector. The owning and standard gates passed 412 and 1119
+executions, respectively, followed by independent acceptance.
+See the [S101 worker result report](reports/S101.md).
+
+There are 101 numbered local acceptances. S102–S211 remain (110 unaccepted steps).
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

@@ -99,6 +99,34 @@ impl ConfinedFile {
         0
     }
 
+    /// Checks that the opened name refers to an already owned file descriptor.
+    pub fn require_same_file(&self, owned: &std::fs::File) -> Result<(), ConfinedReadError> {
+        #[cfg(unix)]
+        {
+            self.native.require_same_file(owned)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = owned;
+            Err(ConfinedReadError::UnsupportedHost)
+        }
+    }
+
+    /// Retires a staging entry under a unique name in its confined directory.
+    /// Checks ownership before retirement and retains whatever the atomic move
+    /// captured. An unexpected inode stays under the retirement name for recovery.
+    pub fn retire_owned(self, owned: &std::fs::File) -> Result<(), ConfinedReadError> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.native.retire_owned(owned)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = owned;
+            Err(ConfinedReadError::UnsupportedHost)
+        }
+    }
+
     /// Reads the exact observed length and verifies that the named file stayed fixed.
     /// The admitted length is debited even when the snapshot changes during reading.
     pub fn read(
@@ -150,6 +178,8 @@ pub fn list_confined(
 mod native {
     use super::*;
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, open, openat, statat};
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use rustix::fs::{RenameFlags, renameat_with};
     use rustix::io::Errno;
     use std::ffi::OsStr;
     use std::fs::{self, File};
@@ -199,6 +229,26 @@ mod native {
             self.before.st_size as u64
         }
 
+        pub(super) fn require_same_file(&self, owned: &File) -> Result<(), ConfinedReadError> {
+            let pinned = fstat(owned).map_err(io_error)?;
+            if (self.before.st_dev, self.before.st_ino) != (pinned.st_dev, pinned.st_ino) {
+                return Err(ConfinedReadError::Changed);
+            }
+            Ok(())
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        pub(super) fn retire_owned(self, owned: &File) -> Result<(), ConfinedReadError> {
+            self.require_same_file(owned)?;
+            let (parent, name) = parent_handle(&self.path)?;
+            let named =
+                statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(after_inspection)?;
+            if !same_snapshot(&self.before, &named) {
+                return Err(ConfinedReadError::Changed);
+            }
+            retire_inspected_name(&parent, name, &self.before)
+        }
+
         pub(super) fn read(
             self,
             file_limit: usize,
@@ -231,6 +281,31 @@ mod native {
             }
             Ok(bytes)
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn retire_inspected_name(
+        parent: &File,
+        name: &OsStr,
+        before: &Stat,
+    ) -> Result<(), ConfinedReadError> {
+        let marker = format!("retired-result-{:x}", before.st_ino);
+        renameat_with(
+            parent,
+            name,
+            parent,
+            marker.as_str(),
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(after_inspection)?;
+        let moved = statat(parent, marker.as_str(), AtFlags::SYMLINK_NOFOLLOW);
+        if !moved.is_ok_and(|moved| {
+            (moved.st_dev, moved.st_ino) == (before.st_dev, before.st_ino)
+                && FileType::from_raw_mode(moved.st_mode) == FileType::RegularFile
+        }) {
+            return Err(ConfinedReadError::Changed);
+        }
+        Ok(())
     }
 
     pub(super) fn list(
@@ -357,6 +432,55 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[test]
+        fn result_retirement_preserves_a_replacement_after_the_last_check()
+        -> Result<(), Box<dyn Error>> {
+            use std::io::Write as _;
+
+            let temporary = tempfile::tempdir()?;
+            let root = temporary.path().canonicalize()?;
+            let name = OsStr::new("result.json");
+            let parent = directory_handle(&root)?;
+            let mut owned = File::create(root.join(name))?;
+            owned.write_all(b"owned worker bytes")?;
+            let before = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let retired = root.join(format!("retired-result-{:x}", before.st_ino));
+
+            fs::rename(root.join(name), root.join("original-owned"))?;
+            fs::write(root.join(name), b"foreign replacement")?;
+            assert!(matches!(
+                retire_inspected_name(&parent, name, &before),
+                Err(ConfinedReadError::Changed)
+            ));
+            assert_eq!(fs::read(&retired)?, b"foreign replacement");
+            assert_eq!(
+                fs::read(root.join("original-owned"))?,
+                b"owned worker bytes"
+            );
+            assert!(!root.join(name).exists());
+
+            fs::rename(root.join("original-owned"), root.join(name))?;
+            assert!(
+                matches!(ConfinedFile::open(&root, Path::new(name))?.retire_owned(&owned), Err(ConfinedReadError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists)
+            );
+            assert_eq!(fs::read(&retired)?, b"foreign replacement");
+            assert_eq!(fs::read(root.join(name))?, b"owned worker bytes");
+
+            fs::rename(&retired, root.join("retained-foreign"))?;
+            let hard_link = root.join("linked-result");
+            fs::hard_link(root.join(name), &hard_link)?;
+            ConfinedFile::open(&root, Path::new(name))?.retire_owned(&owned)?;
+            assert!(!root.join(name).exists());
+            assert_eq!(fs::read(retired)?, b"owned worker bytes");
+            assert_eq!(fs::read(hard_link)?, b"owned worker bytes");
+            assert_eq!(
+                fs::read(root.join("retained-foreign"))?,
+                b"foreign replacement"
+            );
+            Ok(())
+        }
 
         #[test]
         fn confined_directory_removed_after_inspection_is_not_absence() -> Result<(), Box<dyn Error>>

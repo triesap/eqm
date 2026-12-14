@@ -32,7 +32,10 @@ pub use inventory::{
     InventoryObservation, InventoryValidationError, validate_inventory_claim,
     validate_inventory_response,
 };
-pub use normalized::{NormalizedTestResult, TestResultReadError, read_test_result};
+pub use normalized::{
+    MAX_RESULT_BYTES, NormalizedTestResult, TestResultReadError, read_test_result,
+    read_test_result_for,
+};
 pub use persistence::{EvidenceWriteError, EvidenceWriteOutcome, persist_evidence_result};
 pub use reconciliation::{InventoryExposureInput, reconcile_inventory_exposure};
 pub use resolution::{

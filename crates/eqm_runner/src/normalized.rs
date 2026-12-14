@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
-const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+/// Inclusive byte ceiling for acquisition and decoding of a normalized result.
+pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 1_000;
 const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -43,11 +44,29 @@ impl NormalizedTestResult {
 
 /// Reads one complete current-schema normalized result under the fixed byte bound.
 pub fn read_test_result(bytes: &[u8]) -> Result<NormalizedTestResult, TestResultReadError> {
+    decode_test_result(bytes, None)
+}
+
+/// Reads a normalized result for the exact selector approved for this worker.
+pub fn read_test_result_for(
+    bytes: &[u8],
+    expected: &EvidenceSelector,
+) -> Result<NormalizedTestResult, TestResultReadError> {
+    decode_test_result(bytes, Some(expected))
+}
+
+fn decode_test_result(
+    bytes: &[u8],
+    expected: Option<&EvidenceSelector>,
+) -> Result<NormalizedTestResult, TestResultReadError> {
     if bytes.len() > MAX_RESULT_BYTES {
         return Err(TestResultReadError::TooLarge);
     }
     let dto = TestResultDto::from_json(bytes).map_err(TestResultReadError::Protocol)?;
     let selector = convert_selector(dto.selector)?;
+    if expected.is_some_and(|expected| expected != &selector) {
+        return Err(TestResultReadError::SelectorMismatch);
+    }
     let attempts = dto
         .attempts
         .into_iter()
@@ -192,6 +211,8 @@ pub enum TestResultReadError {
     Protocol(EvidenceDtoError),
     /// Selector did not satisfy its typed domain grammar.
     InvalidSelector,
+    /// The returned selector differs from the approved invocation selector.
+    SelectorMismatch,
     /// Attempts, messages, numbering, outcomes, or time windows were invalid.
     InvalidAttempt,
     /// Count totals were inconsistent.
@@ -208,7 +229,10 @@ pub enum TestResultReadError {
 
 impl Display for TestResultReadError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
+        match self {
+            Self::SelectorMismatch => formatter.write_str("runner result selector mismatch"),
+            _ => write!(formatter, "{self:?}"),
+        }
     }
 }
 

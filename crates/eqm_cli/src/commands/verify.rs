@@ -11,20 +11,22 @@ use eqm_application::acquisition_preview::{
 };
 use eqm_application::host_execution::{HostExecutionError, LocalHostPolicy};
 use eqm_domain::{AttemptAggregate, EvidenceKind, Sha256Digest, TrustLevel, UtcInstant};
+use eqm_manifest::confined::{ConfinedFile, ConfinedReadError};
 use eqm_protocol::{
     AcquisitionPreviewDto, AttachmentDto, CommandIdentity, EvaluationModeDto, EvidencePayloadDto,
     EvidenceResultDto, EvidenceSelectorDto, FacetStatusDto, InvocationContextDto,
     PlanResolutionErrorDto, ProfileValueDto, ReportEnvelope, VerifyResultDto,
 };
 use eqm_runner::{
-    CancellationToken, InvocationBindings, LocalExecutionContext, execute_local_process,
-    persist_evidence_result, read_test_result,
+    CancellationToken, InvocationBindings, LocalExecutionContext, MAX_RESULT_BYTES,
+    NormalizedTestResult, TestResultReadError, execute_local_process, persist_evidence_result,
+    read_test_result_for,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
@@ -224,8 +226,7 @@ fn execute_with_host(
         let result_file = stage_result(&host.workspace, &approved.result_path)?;
         let selector = specification.selector().ok_or("executable selector")?;
         let selector_json = serde_json::to_string(&EvidenceSelectorDto::from(selector))?;
-        let bindings =
-            InvocationBindings::new(target_root, &selector_json, result_file.to_path_buf())?;
+        let bindings = InvocationBindings::new(target_root, &selector_json, result_file.path())?;
         let report = execute_local_process(
             &resolved,
             &bindings,
@@ -239,10 +240,7 @@ fn execute_with_host(
         if !matches!(report.outcome, eqm_runner::ExecutionOutcome::Succeeded) {
             return Err(format!("runner `{runner_id}` failed with {:?}", report.outcome).into());
         }
-        let normalized = read_test_result(&fs::read(&result_file)?)?;
-        if normalized.selector() != selector {
-            return Err("runner result selector mismatch".into());
-        }
+        let normalized = result_file.read(selector)?;
         let minimum = specification
             .minimum_count()
             .unwrap_or(eqm_domain::PositiveCount::ONE);
@@ -486,9 +484,52 @@ fn profile_values(
     Ok(values)
 }
 
-fn stage_result(root: &Path, approved_path: &str) -> Result<tempfile::TempPath, Box<dyn Error>> {
-    let relative = eqm_domain::RepoPath::new(approved_path)?;
-    let relative = Path::new(relative.as_str());
+struct StagedResult<'a> {
+    root: &'a Path,
+    relative: eqm_domain::RepoPath,
+    owned: fs::File,
+}
+
+impl StagedResult<'_> {
+    fn path(&self) -> PathBuf {
+        self.root.join(self.relative.as_str())
+    }
+
+    fn read(
+        &self,
+        expected: &eqm_domain::EvidenceSelector,
+    ) -> Result<NormalizedTestResult, Box<dyn Error>> {
+        let result = ConfinedFile::open(self.root, Path::new(self.relative.as_str()))?;
+        result.require_same_file(&self.owned)?;
+        let mut remaining = MAX_RESULT_BYTES;
+        let bytes =
+            result
+                .read(MAX_RESULT_BYTES, &mut remaining)
+                .map_err(|error| -> Box<dyn Error> {
+                    match error {
+                        ConfinedReadError::TooLarge => TestResultReadError::TooLarge.into(),
+                        _ => error.into(),
+                    }
+                })?;
+        Ok(read_test_result_for(&bytes, expected)?)
+    }
+}
+
+impl Drop for StagedResult<'_> {
+    fn drop(&mut self) {
+        // A worker-controlled replacement does not belong to this staging handle.
+        if let Ok(file) = ConfinedFile::open(self.root, Path::new(self.relative.as_str())) {
+            let _ = file.retire_owned(&self.owned);
+        }
+    }
+}
+
+fn stage_result<'a>(
+    root: &'a Path,
+    approved_path: &str,
+) -> Result<StagedResult<'a>, Box<dyn Error>> {
+    let coordinate = eqm_domain::RepoPath::new(approved_path)?;
+    let relative = Path::new(coordinate.as_str());
     let parent = relative
         .parent()
         .ok_or("approved result has no directory")?;
@@ -515,8 +556,15 @@ fn stage_result(root: &Path, approved_path: &str) -> Result<tempfile::TempPath, 
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    options.open(&path)?;
-    Ok(tempfile::TempPath::try_from_path(path)?)
+    let owned = options.open(&path)?;
+    let result = StagedResult {
+        root,
+        relative: coordinate,
+        owned,
+    };
+    ConfinedFile::open(root, Path::new(result.relative.as_str()))?
+        .require_same_file(&result.owned)?;
+    Ok(result)
 }
 
 fn repository_identity(root: &Path) -> Result<String, Box<dyn Error>> {
@@ -889,6 +937,115 @@ mod tests {
             eqm_application::acquisition::AcquisitionRequest::new(digest),
             host,
         ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_worker_results_reject_replacements_and_unusable_payloads()
+    -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let args = [
+            "verify",
+            "--target",
+            "android",
+            "--format",
+            "json",
+            "--no-progress",
+        ];
+        let valid = r#"{"schema":"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/test-result.schema.json","selector":{"kind":"test","framework":"junit","test_id":"signupIdentifierDefaultsToEmail","suite":null},"attempts":[{"number":1,"outcome":"passed","started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","message":null}],"counts":{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0},"started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","attachments":[]}"#;
+        let wrong_selector = valid.replace("signupIdentifierDefaultsToEmail", "differentCase");
+        let replace = format!(
+            "/bin/mv \"$5\" \"$5.original\" || exit 91\n/bin/cat > \"$5\" <<'OUTPUT'\n{valid}\nOUTPUT"
+        );
+        let wrong_selector = format!("/bin/cat > \"$5\" <<'OUTPUT'\n{wrong_selector}\nOUTPUT");
+        let huge = format!(
+            "/bin/dd if=/dev/null of=\"$5\" bs=1 count=0 seek={}",
+            MAX_RESULT_BYTES + 1
+        );
+        let symlink = r#"/bin/mv "$5" "$5.original" || exit 91
+/bin/ln -s "$PWD/../protected-result" "$5""#;
+        let malformed = r#"printf '{' > "$5""#;
+        for (case, command) in [
+            ("replaced", replace.as_str()),
+            ("symlink", symlink),
+            ("oversized", huge.as_str()),
+            ("selector", wrong_selector.as_str()),
+            ("malformed", malformed),
+        ] {
+            let repository = crate::test_support::example_repository()?;
+            let root = repository.path();
+            let executable = root.join("apps/android/gradlew");
+            fs::create_dir_all(executable.parent().ok_or("fixture runner parent")?)?;
+            let sentinel = root.join("apps/protected-result");
+            fs::write(&sentinel, b"retained evidence")?;
+            let script =
+                format!("#!/bin/sh\nset -e\n{command}\n/usr/bin/touch ../worker-finished\n");
+            fs::write(&executable, &script)?;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+            let host = fixture_host(
+                root,
+                "apps/android",
+                "runner.android",
+                "apps/android/gradlew",
+                script.as_bytes(),
+            )?;
+            let approval = fixture_approval(args, root, &host)?;
+            let ParseOutcome::Run(parsed) = parse(args)? else {
+                return Err("unexpected help".into());
+            };
+            let error = execute_with_host(parsed, root, Some(&host), Some(&approval))
+                .err()
+                .ok_or("unsafe worker output accepted")?;
+            let confinement = error.downcast_ref::<ConfinedReadError>();
+            let normalized = error.downcast_ref::<TestResultReadError>();
+            let result =
+                root.join(".eqm/work/binding.android.auth_signup/identifier_behavior/result.json");
+            match case {
+                "replaced" => {
+                    assert!(
+                        matches!(confinement, Some(ConfinedReadError::Changed)),
+                        "{error}"
+                    );
+                    assert_eq!(fs::read_to_string(result)?.trim_end(), valid);
+                }
+                "symlink" => {
+                    assert!(
+                        matches!(confinement, Some(ConfinedReadError::Symlink)),
+                        "{error}"
+                    );
+                    assert!(fs::symlink_metadata(result)?.is_symlink());
+                }
+                "oversized" => {
+                    assert!(
+                        matches!(normalized, Some(TestResultReadError::TooLarge)),
+                        "{error}"
+                    );
+                    assert!(!result.exists());
+                }
+                "selector" => {
+                    assert!(
+                        matches!(normalized, Some(TestResultReadError::SelectorMismatch)),
+                        "{error}"
+                    );
+                    assert!(!result.exists());
+                }
+                _ => {
+                    assert!(
+                        matches!(normalized, Some(TestResultReadError::Protocol(_))),
+                        "{error}"
+                    );
+                    assert!(!result.exists());
+                }
+            }
+            assert!(root.join("apps/worker-finished").exists(), "{case}");
+            assert!(
+                root.join(".eqm/results").symlink_metadata().is_err(),
+                "{case}"
+            );
+            assert_eq!(fs::read(&sentinel)?, b"retained evidence", "{case}");
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

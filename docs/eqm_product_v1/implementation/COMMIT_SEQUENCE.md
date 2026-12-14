@@ -952,6 +952,12 @@ per-file and aggregate limits before reading, and reject renamed, replaced
 or grown snapshots. Reuse the boundary for lock and adapter pin input and
 existing evidence comparisons. S101 owns post-execution result ingestion.
 
+**DEV-036 S101 allocation:** Retain the staged result file handle across
+execution. On macOS arm64 validate that the approved result name still
+identifies that file through the bounded native reader. Reject substitutions,
+oversized or malformed payloads, and selector disagreement before committing
+evidence. Preserve foreign replacements and keep worker isolation at S102.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its
