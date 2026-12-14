@@ -51,6 +51,12 @@ const REPOSITORY: &str = "https://example.com/team/project";
 mod index_publication;
 #[path = "support/storage_contract.rs"]
 mod storage_contract;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[path = "support/storage_faults.rs"]
+mod storage_faults;
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(destination)?;

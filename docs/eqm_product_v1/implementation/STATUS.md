@@ -260,7 +260,12 @@ standard gates passed 273 and 1100 executions, respectively, and independent
 local evidence review passed. DEV-036 sets the approved macOS arm64 workstation
 as the sole initial EQM host. See the [S095 migration report](reports/S095.md).
 
-There are 95 numbered local acceptances. S096–S211 remain (116 unaccepted steps).
+S096 verified process-exit storage recovery on macOS arm64 APFS. The owning and
+standard gates passed 274 and 1101 executions, respectively, and independent
+evidence review passed. EQM-P06 is accepted for its declared storage scope.
+See the [S096 storage fault report](reports/S096.md).
+
+There are 96 numbered local acceptances. S097–S211 remain (115 unaccepted steps).
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

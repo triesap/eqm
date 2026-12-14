@@ -907,6 +907,16 @@ disposable store. Measure the opener's shared admission and lock-wait budget
 with a controlled clock and a real SQLite lock. Native platform qualification
 retains its declared matrix.
 
+**DEV-036 S096 allocation:** Qualify the storage boundaries on the approved
+macOS arm64 workstation. Exercise abrupt process exit in disposable stores
+after staging, installation, an open WAL transaction, an incomplete
+checkpoint, a completed checkpoint, and completed reclamation. Combine the
+reopen observations with the existing in-transaction interruption tests for
+publication, migration and reclamation. Check that an oversized replacement
+fails bounded file validation. Record the actual fixture filesystem and
+linked runtime. These fixtures qualify process interruption; subsequent
+historical trust evaluation and production retention use their owning gates.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its

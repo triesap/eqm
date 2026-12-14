@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S096",
+ "next_step": "S097",
  "implementation": "in_progress",
- "local_verification": "S095_allocated_accepted_DEV036_macOS_arm64_Rust1.99_owning273_standard1093workspace_plus7endtoend;95_numbered_accepted;whole_MVP_incomplete",
+ "local_verification": "S096_allocated_accepted_DEV036_macOS_arm64_Rust1.99_owning274_standard1094workspace_plus7endtoend;96_numbered_accepted;whole_MVP_incomplete",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2445,7 +2445,7 @@
   {
    "id": "S095",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "a8998f3bf51d0cc72ab97a5b4834423eb544eff1",
    "report": "implementation/reports/S095.md",
    "verification": [
     "macOS arm64 cargo fmt --all --check",
@@ -2464,11 +2464,13 @@
   },
   {
    "id": "S096",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S096.md",
+   "verification": ["macOS arm64 APFS process-exit fixture across six boundaries", "locked workspace check and strict Clippy", "locked application suite and standard gate", "independent source and evidence review", "package structure and git diff --check"],
+   "baseline_exceptions": [],
+   "implementation_status": "implemented",
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S097",
@@ -3722,8 +3724,8 @@
   "scope": "All 64 requirements and acceptance cases, F01-F20, RA01-RA21, the ordered 15-cycle sequence and DEV-001.",
   "limits": "Approval settles recommended direction; it does not supply undisclosed product repositories, business policies, operational identities or access. Optional embedding remains inactive; publication/deployment and live enforcement remain separately authorized."
  },
- "next_cycle": "EQM-P06",
- "active_step": "S096",
+ "next_cycle": "EQM-P07",
+ "active_step": "S097",
  "cycles": [
   {
    "id": "EQM-P01",
@@ -3784,19 +3786,20 @@
    "id": "EQM-P06",
    "first_step": "S077",
    "last_step": "S096",
-   "status": "in_progress",
-   "completed_steps": 19,
+   "status": "complete",
+   "completed_steps": 20,
    "total_steps": 20,
-   "accepted_steps": 19,
-   "next_step": "S096"
+   "accepted_steps": 20
   },
   {
    "id": "EQM-P07",
    "first_step": "S097",
    "last_step": "S115",
-   "status": "pending",
+   "status": "in_progress",
    "completed_steps": 0,
-   "total_steps": 19
+   "total_steps": 19,
+   "accepted_steps": 0,
+   "next_step": "S097"
   },
   {
    "id": "EQM-P08",
