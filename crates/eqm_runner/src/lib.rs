@@ -10,6 +10,7 @@ mod identity;
 mod inventory;
 mod normalized;
 mod persistence;
+mod process;
 mod reconciliation;
 mod resolution;
 mod substitution;

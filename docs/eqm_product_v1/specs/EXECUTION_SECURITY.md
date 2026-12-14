@@ -14,6 +14,17 @@ The deadline covers spawn, execution, descendants, stdout/stderr drainage, resul
 
 Define terminal precedence for simultaneous overflow/timeout/cancellation and retain all reasons. Success requires valid terminal execution and normalized output, not just exit zero. Persist failure/timeout/cancel receipts where safely possible so required work does not vanish. A result already atomically committed before cancellation remains discoverable; cancellation must not rewrite committed success or create a phantom completed record. Exact API cancellation semantics are frozen in tests before exposure.
 
+Native execution keeps the Unix leader waitable while it supervises remaining
+input and output after leader exit. The supervisor polls nonblocking pipes
+directly and closes them on shutdown, even while a writer still holds a pipe.
+The custodian owns the child from launch and signals the group before reaping.
+Cancellation or deadline expiry revokes an unclaimed launch. On macOS, an
+ambiguous group-signal refusal requires a bounded group-status snapshot showing
+only zombies before cleanup can report success.
+The caller waits at most one second for group signaling and reaping after
+closing the pipes. Signal failures or expiration of that cleanup window cause
+an explicit supervision failure. The custodian retains ownership through reaping.
+
 ## Filesystem and byte boundaries (R33)
 
 Perform confinement through safe opened handles/capability boundaries where available; lexical checks and final-component symlink checks alone are insufficient. Validate ancestors, final type, containment and limits. Address TOCTOU by retaining validated handles rather than validate-then-reopen where possible. Trusted execution uses immutable materialized inputs. Tests must cover parent symlinks, replacement races, path aliases/collisions and output files changed after child exit.

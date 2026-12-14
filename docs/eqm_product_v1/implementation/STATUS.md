@@ -308,7 +308,12 @@ adapter input delivery on macOS arm64. The owning and standard gates passed
 55 and 1129 executions, respectively, followed by independent acceptance.
 See the [S104 overflow and input report](reports/S104.md).
 
-There are 104 numbered local acceptances. S105–S211 remain (107 unaccepted steps).
+S105 qualified supervision through leader exit, bounded pipe closure, and
+owned descendant cleanup on macOS arm64. The owning and standard gates passed
+62 and 1136 executions, respectively, followed by independent acceptance.
+See the [S105 descendant shutdown report](reports/S105.md).
+
+There are 105 numbered local acceptances. S106–S211 remain (106 unaccepted steps).
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

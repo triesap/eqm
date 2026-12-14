@@ -1,5 +1,6 @@
 //! Bounded shell-free local process execution.
 
+use crate::process::{ProcessError, ProcessOutcome, supervise};
 use crate::{InvocationBindings, ResolvedProgram, ResolvedRunner, substitute_argv};
 use eqm_domain::{
     EnvironmentName, EnvironmentSource, RunnerBackend, Sha256Digest, WorkingDirectoryTemplate,
@@ -8,12 +9,10 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// Cloneable cooperative cancellation signal.
@@ -148,44 +147,24 @@ pub fn execute_local_process(
             runner.definition().limits().timeout().get(),
         ))
         .ok_or(LocalExecutionError::TimeoutInvalid)?;
-    configure_process_group(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|_| LocalExecutionError::SpawnFailed)?;
-    let output = OutputReaders::start(&mut child, cap, cap)?;
-    let (status, forced) = loop {
-        if output.exceeded() {
-            terminate_process_tree(&mut child);
-            break (
-                child.wait().ok(),
-                Some(ExecutionOutcome::OutputLimitExceeded),
-            );
-        }
-        if context.cancellation.is_cancelled() {
-            terminate_process_tree(&mut child);
-            break (child.wait().ok(), Some(ExecutionOutcome::Cancelled));
-        }
-        if Instant::now() >= deadline {
-            terminate_process_tree(&mut child);
-            break (child.wait().ok(), Some(ExecutionOutcome::TimedOut));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break (Some(status), None),
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
-            Err(_) => {
-                terminate_process_tree(&mut child);
-                break (child.wait().ok(), Some(ExecutionOutcome::Failed(None)));
+    let process =
+        supervise(command, None, (cap, cap), deadline, &context.cancellation).map_err(|error| {
+            match error {
+                ProcessError::Spawn => LocalExecutionError::SpawnFailed,
+                ProcessError::Input | ProcessError::Pipes => LocalExecutionError::PipeUnavailable,
+                ProcessError::Output => LocalExecutionError::OutputReadFailed,
+                ProcessError::Observe => LocalExecutionError::ProcessObservationFailed,
+                ProcessError::Signal => LocalExecutionError::ProcessSignalFailed,
+                ProcessError::Reap => LocalExecutionError::ReapFailed,
+                ProcessError::CleanupTimeout => LocalExecutionError::CleanupTimeout,
             }
-        }
-    };
-    let (stdout, stderr) = output.collect()?;
-    let output_truncated = stdout.truncated || stderr.truncated;
-    let outcome = if output_truncated {
-        ExecutionOutcome::OutputLimitExceeded
-    } else if let Some(forced) = forced {
-        forced
-    } else {
-        classify_status(status)
+        })?;
+    let outcome = match process.outcome {
+        ProcessOutcome::Exited(status) if status.success() => ExecutionOutcome::Succeeded,
+        ProcessOutcome::Exited(status) => ExecutionOutcome::Failed(status.code()),
+        ProcessOutcome::Cancelled => ExecutionOutcome::Cancelled,
+        ProcessOutcome::TimedOut => ExecutionOutcome::TimedOut,
+        ProcessOutcome::Overflow => ExecutionOutcome::OutputLimitExceeded,
     };
     let retain = |bytes: &[u8]| {
         if context.secrets.is_empty() {
@@ -196,9 +175,9 @@ pub fn execute_local_process(
     };
     Ok(ExecutionReport {
         outcome,
-        stdout: retain(&stdout.bytes),
-        stderr: retain(&stderr.bytes),
-        output_truncated,
+        stdout: retain(&process.stdout),
+        stderr: retain(&process.stderr),
+        output_truncated: outcome == ExecutionOutcome::OutputLimitExceeded,
     })
 }
 
@@ -208,142 +187,6 @@ fn confined_existing(path: &Path, root: &Path) -> Result<PathBuf, LocalExecution
         Ok(path)
     } else {
         Err(LocalExecutionError::PathEscape)
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn configure_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-pub(crate) fn configure_process_group(_command: &mut Command) {}
-
-pub(crate) fn terminate_process_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let group = format!("-{}", child.id());
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", group.as_str()])
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-}
-
-#[derive(Debug)]
-pub(crate) struct BoundedOutput {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) truncated: bool,
-}
-
-pub(crate) struct OutputReaders {
-    exceeded: Arc<AtomicBool>,
-    stdout: thread::JoinHandle<io::Result<BoundedOutput>>,
-    stderr: thread::JoinHandle<io::Result<BoundedOutput>>,
-}
-
-impl OutputReaders {
-    pub(crate) fn start(
-        child: &mut Child,
-        stdout_cap: usize,
-        stderr_cap: usize,
-    ) -> Result<Self, LocalExecutionError> {
-        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            terminate_process_tree(child);
-            let _ = child.wait();
-            return Err(LocalExecutionError::PipeUnavailable);
-        };
-        let exceeded = Arc::new(AtomicBool::new(false));
-        let stdout = match start_reader(stdout, stdout_cap, &exceeded) {
-            Ok(reader) => reader,
-            Err(_) => {
-                terminate_process_tree(child);
-                let _ = child.wait();
-                return Err(LocalExecutionError::OutputReadFailed);
-            }
-        };
-        match start_reader(stderr, stderr_cap, &exceeded) {
-            Ok(stderr) => Ok(Self {
-                exceeded,
-                stdout,
-                stderr,
-            }),
-            Err(_) => {
-                terminate_process_tree(child);
-                let _ = child.wait();
-                let _ = join_reader(stdout);
-                Err(LocalExecutionError::OutputReadFailed)
-            }
-        }
-    }
-
-    pub(crate) fn exceeded(&self) -> bool {
-        self.exceeded.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn collect(self) -> Result<(BoundedOutput, BoundedOutput), LocalExecutionError> {
-        let stdout = join_reader(self.stdout);
-        let stderr = join_reader(self.stderr);
-        Ok((stdout?, stderr?))
-    }
-}
-
-fn start_reader(
-    reader: impl Read + Send + 'static,
-    cap: usize,
-    exceeded: &Arc<AtomicBool>,
-) -> io::Result<thread::JoinHandle<io::Result<BoundedOutput>>> {
-    let exceeded = Arc::clone(exceeded);
-    thread::Builder::new().spawn(move || read_bounded(reader, cap, &exceeded))
-}
-
-fn read_bounded(
-    mut reader: impl Read,
-    cap: usize,
-    exceeded: &AtomicBool,
-) -> io::Result<BoundedOutput> {
-    let mut retained = Vec::with_capacity(cap.min(64 * 1024));
-    let mut buffer = [0_u8; 8 * 1024];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            return Ok(BoundedOutput {
-                bytes: retained,
-                truncated: false,
-            });
-        }
-        let remaining = cap.saturating_sub(retained.len());
-        let kept = remaining.min(count);
-        retained.extend_from_slice(&buffer[..kept]);
-        if kept < count {
-            exceeded.store(true, Ordering::Release);
-            return Ok(BoundedOutput {
-                bytes: retained,
-                truncated: true,
-            });
-        }
-    }
-}
-
-fn join_reader(
-    handle: thread::JoinHandle<io::Result<BoundedOutput>>,
-) -> Result<BoundedOutput, LocalExecutionError> {
-    handle
-        .join()
-        .map_err(|_| LocalExecutionError::OutputReadFailed)?
-        .map_err(|_| LocalExecutionError::OutputReadFailed)
-}
-
-fn classify_status(status: Option<ExitStatus>) -> ExecutionOutcome {
-    match status {
-        Some(status) if status.success() => ExecutionOutcome::Succeeded,
-        Some(status) => ExecutionOutcome::Failed(status.code()),
-        None => ExecutionOutcome::Failed(None),
     }
 }
 
@@ -376,6 +219,14 @@ pub enum LocalExecutionError {
     TimeoutInvalid,
     /// A bounded output reader failed.
     OutputReadFailed,
+    /// The owned process or its pipes could not be observed.
+    ProcessObservationFailed,
+    /// The owned worker group could not be stopped.
+    ProcessSignalFailed,
+    /// The worker could not be reaped.
+    ReapFailed,
+    /// Cleanup exceeded the synchronous budget.
+    CleanupTimeout,
 }
 
 impl Display for LocalExecutionError {
@@ -396,6 +247,7 @@ mod tests {
     };
     use std::collections::BTreeSet;
     use std::error::Error;
+    use std::thread;
 
     fn fixture(
         source: &str,

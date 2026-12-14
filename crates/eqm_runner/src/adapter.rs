@@ -1,16 +1,14 @@
 //! Bounded digest-pinned JSON adapter invocation.
 
 use crate::CancellationToken;
-use crate::execution::{OutputReaders, configure_process_group, terminate_process_tree};
+use crate::process::{ProcessError, ProcessOutcome, supervise};
 use eqm_domain::{AdapterDefinition, Sha256Digest};
 use eqm_protocol::{AdapterDtoError, AdapterRequestDto, AdapterResponseDto};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
-use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
-use std::thread;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MAX_ADAPTER_STDERR: usize = 1024 * 1024;
@@ -82,120 +80,37 @@ pub fn invoke_adapter(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    configure_process_group(&mut command);
-    let mut child = command.spawn().map_err(|_| AdapterInvocationError::Spawn)?;
-    let mut stdin = child.stdin.take();
-    if !stdin.as_ref().is_some_and(nonblocking_input) {
-        terminate_process_tree(&mut child);
-        let _ = child.wait();
-        return Err(AdapterInvocationError::InputWrite);
-    }
-    let output = OutputReaders::start(&mut child, output_cap, MAX_ADAPTER_STDERR)
-        .map_err(|_| AdapterInvocationError::OutputRead)?;
-    let mut pending = request_bytes.as_slice();
-    let status = loop {
-        if output.exceeded() {
-            break Err(AdapterInvocationError::OutputLimit);
+    let process = supervise(
+        command,
+        Some(&request_bytes),
+        (output_cap, MAX_ADAPTER_STDERR),
+        deadline,
+        &authority.cancellation,
+    )
+    .map_err(|error| match error {
+        ProcessError::Spawn => AdapterInvocationError::Spawn,
+        ProcessError::Input => AdapterInvocationError::InputWrite,
+        ProcessError::Pipes | ProcessError::Output => AdapterInvocationError::OutputRead,
+        ProcessError::Observe => AdapterInvocationError::Wait,
+        ProcessError::Signal => AdapterInvocationError::CleanupSignal,
+        ProcessError::Reap => AdapterInvocationError::CleanupReap,
+        ProcessError::CleanupTimeout => AdapterInvocationError::CleanupTimeout,
+    })?;
+    match process.outcome {
+        ProcessOutcome::Exited(status) if status.success() => {}
+        ProcessOutcome::Exited(status) => {
+            return Err(AdapterInvocationError::NonzeroExit(status.code()));
         }
-        if authority.cancellation.is_cancelled() {
-            break Err(AdapterInvocationError::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            break Err(AdapterInvocationError::Timeout);
-        }
-        if write_request_chunk(&mut stdin, &mut pending).is_err() {
-            break Err(AdapterInvocationError::InputWrite);
-        }
-        // Keep the child identity until delivery completes or fails. An early
-        // exit closes the input pipe and takes the same cleanup path as any
-        // other write failure. If another worker still owns the read end, the
-        // deadline and cancellation remain active.
-        if stdin.is_none() {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {}
-                Err(_) => break Err(AdapterInvocationError::Wait),
-            }
-        }
-        if wait_for_input_progress(stdin.as_ref()).is_err() {
-            break Err(AdapterInvocationError::InputWrite);
-        }
-    };
-    drop(stdin);
-    if status.is_err() {
-        terminate_process_tree(&mut child);
-        let _ = child.wait();
-    }
-    let captured = output.collect();
-    let status = status?;
-    let (stdout, stderr) = captured.map_err(|_| AdapterInvocationError::OutputRead)?;
-    if stdout.truncated || stderr.truncated {
-        return Err(AdapterInvocationError::OutputLimit);
-    }
-    if !status.success() {
-        return Err(AdapterInvocationError::NonzeroExit(status.code()));
+        ProcessOutcome::Cancelled => return Err(AdapterInvocationError::Cancelled),
+        ProcessOutcome::TimedOut => return Err(AdapterInvocationError::Timeout),
+        ProcessOutcome::Overflow => return Err(AdapterInvocationError::OutputLimit),
     }
     let response =
-        AdapterResponseDto::from_json(&stdout.bytes).map_err(AdapterInvocationError::Response)?;
+        AdapterResponseDto::from_json(&process.stdout).map_err(AdapterInvocationError::Response)?;
     response
         .matches_request(request)
         .map_err(AdapterInvocationError::Response)?;
     Ok(response)
-}
-
-#[cfg(unix)]
-fn nonblocking_input(stdin: &ChildStdin) -> bool {
-    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-    fcntl_getfl(stdin)
-        .and_then(|flags| fcntl_setfl(stdin, flags | OFlags::NONBLOCK))
-        .is_ok()
-}
-
-#[cfg(not(unix))]
-fn nonblocking_input(_stdin: &ChildStdin) -> bool {
-    false
-}
-
-fn write_request_chunk(stdin: &mut Option<ChildStdin>, pending: &mut &[u8]) -> io::Result<()> {
-    let Some(writer) = stdin.as_mut() else {
-        return Ok(());
-    };
-    match writer.write(pending) {
-        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-        Ok(count) => *pending = &pending[count..],
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) => {}
-        Err(error) => return Err(error),
-    }
-    if pending.is_empty() {
-        *stdin = None;
-    }
-    Ok(())
-}
-
-fn wait_for_input_progress(stdin: Option<&ChildStdin>) -> io::Result<()> {
-    #[cfg(unix)]
-    if let Some(stdin) = stdin {
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
-        use rustix::io::Errno;
-
-        let mut input = [PollFd::new(stdin, PollFlags::OUT)];
-        let interval = Timespec {
-            tv_sec: 0,
-            tv_nsec: 5_000_000,
-        };
-        return match poll(&mut input, Some(&interval)) {
-            Ok(_) | Err(Errno::INTR) => Ok(()),
-            Err(error) => Err(error.into()),
-        };
-    }
-    #[cfg(not(unix))]
-    let _ = stdin;
-    thread::sleep(Duration::from_millis(5));
-    Ok(())
 }
 
 fn validate_request(
@@ -239,6 +154,12 @@ pub enum AdapterInvocationError {
     Cancelled,
     /// Process supervision failed.
     Wait,
+    /// The worker group could not be stopped.
+    CleanupSignal,
+    /// The worker could not be reaped.
+    CleanupReap,
+    /// Cleanup exceeded the synchronous budget.
+    CleanupTimeout,
     /// Stdout or stderr exceeded its independent cap.
     OutputLimit,
     /// Bounded stream reading failed.
@@ -269,6 +190,7 @@ mod tests {
     };
     use std::error::Error;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::thread;
 
     fn script(root: &Path, body: &str) -> Result<PathBuf, Box<dyn Error>> {
         let path = root.join("adapter");
@@ -481,6 +403,53 @@ exec /bin/sleep 12"#,
             assert_worker_reaped(&target)?;
             fs::remove_file(target.join("adapter.pid"))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_after_leader_exit_interrupts_adapter_drain() -> Result<(), Box<dyn Error>> {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target");
+        fs::create_dir(&target)?;
+        let executable = script(
+            root.path(),
+            r#"/bin/cat >/dev/null
+/bin/sleep 12 &
+printf '%s' "$$" > adapter.pid
+exit 0"#,
+        )?;
+        let definition = definition_fixture(&executable)?;
+        let authority = authority(executable, root.path());
+        let cancellation = authority.cancellation.clone();
+        let owner_pid = target.join("adapter.pid");
+        let start = Instant::now();
+        let signal = thread::spawn(move || {
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            while start.elapsed() < Duration::from_secs(6) {
+                if let Ok(owner) = fs::read_to_string(&owner_pid)
+                    && let Ok(raw) = owner.parse()
+                    && let Some(pid) = Pid::from_raw(raw)
+                    && waitid(WaitId::Pid(pid), options).is_ok_and(|status| status.is_some())
+                {
+                    cancellation.cancel();
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            cancellation.cancel();
+            false
+        });
+        let outcome = invoke_adapter(
+            &definition,
+            &request_fixture(&definition, &target),
+            &authority,
+        );
+        assert!(signal.join().map_err(|_| "drain fixture panicked")?);
+        assert_eq!(outcome, Err(AdapterInvocationError::Cancelled));
+        assert!(start.elapsed() < Duration::from_secs(6));
+        assert_worker_reaped(&target)?;
         Ok(())
     }
 

@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S105",
+ "next_step": "S106",
  "implementation": "in_progress",
- "local_verification": "S104_allocated_accepted_DEV036_macOS_arm64_Rust1.99_owning55_standard1122workspace_plus7endtoend;104_numbered_accepted;whole_MVP_incomplete",
+ "local_verification": "S105_allocated_accepted_DEV036_macOS_arm64_Rust1.99_owning62_standard1129workspace_plus7endtoend;105_numbered_accepted;whole_MVP_incomplete",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2545,7 +2545,7 @@
   {
    "id": "S104",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "f0b31b570926d3afd538d081f13bba2a7aca13cf",
    "report": "implementation/reports/S104.md",
    "verification": ["native macOS arm64 bidirectional backpressure and input cleanup", "prompt stdout and stderr overflow termination and reaping", "locked workspace check and strict Clippy", "locked owning suite and standard gate", "independent source and evidence review", "package structure and git diff --check"],
    "baseline_exceptions": [],
@@ -2554,11 +2554,13 @@
   },
   {
    "id": "S105",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S105.md",
+   "verification": ["native macOS arm64 deadline and cancellation after leader exit", "bounded owned pipe and group shutdown, revoked launch and exact helper reap", "locked workspace check and strict Clippy", "locked owning suite and standard gate", "independent source and evidence review", "package structure and git diff --check"],
+   "baseline_exceptions": [],
+   "implementation_status": "implemented",
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S106",
@@ -3812,10 +3814,10 @@
    "first_step": "S097",
    "last_step": "S115",
    "status": "in_progress",
-   "completed_steps": 8,
+   "completed_steps": 9,
    "total_steps": 19,
-   "accepted_steps": 8,
-   "next_step": "S105"
+   "accepted_steps": 9,
+   "next_step": "S106"
   },
   {
    "id": "EQM-P08",

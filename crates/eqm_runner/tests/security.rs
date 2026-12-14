@@ -232,6 +232,110 @@ fn either_output_cap_stops_and_reaps_local_worker_immediately() -> Result<(), Bo
 }
 
 #[test]
+fn child_exit_keeps_deadline_while_descendant_holds_pipes() -> Result<(), Box<dyn Error>> {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, test_kill_process};
+
+    let root = tempfile::tempdir()?;
+    let invocation = bindings(root.path())?;
+    let worker = runner(
+        "/bin/sh",
+        vec![
+            ArgumentTemplate::Literal(SelectorText::new("-c")?),
+            ArgumentTemplate::Literal(SelectorText::new(
+                "printf '%s' \"$$\" > owner.pid; /bin/sleep 12 & printf '%s' \"$!\" > descendant.pid; exit 0",
+            )?),
+        ],
+        1_000,
+        128,
+        Vec::new(),
+    )?;
+    let start = Instant::now();
+    let report = execute_local_process(
+        &worker,
+        &invocation,
+        &context(PathBuf::from("/"), BTreeMap::new()),
+    )?;
+    assert_eq!(report.outcome, ExecutionOutcome::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(6));
+
+    let target = root.path().join("target");
+    let leader = fs::read_to_string(target.join("owner.pid"))?.parse()?;
+    assert_eq!(
+        test_kill_process(Pid::from_raw(leader).ok_or("invalid owner pid")?),
+        Err(Errno::SRCH)
+    );
+    assert_descendant_stopped(&target)?;
+    Ok(())
+}
+
+#[test]
+fn successful_leader_exit_stops_descendants_with_closed_pipes() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let worker = runner(
+        "/bin/sh",
+        vec![
+            ArgumentTemplate::Literal(SelectorText::new("-c")?),
+            ArgumentTemplate::Literal(SelectorText::new(
+                "/bin/sleep 12 </dev/null >/dev/null 2>&1 & printf '%s' \"$!\" > descendant.pid; exit 0",
+            )?),
+        ],
+        2_000,
+        128,
+        Vec::new(),
+    )?;
+    let report = execute_local_process(
+        &worker,
+        &bindings(root.path())?,
+        &context(PathBuf::from("/"), BTreeMap::new()),
+    )?;
+    assert_eq!(report.outcome, ExecutionOutcome::Succeeded);
+    assert_descendant_stopped(&root.path().join("target"))?;
+    Ok(())
+}
+
+fn assert_descendant_stopped(target: &Path) -> Result<(), Box<dyn Error>> {
+    let descendant = fs::read_to_string(target.join("descendant.pid"))?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        let state = std::process::Command::new("/bin/ps")
+            .args(["-o", "state=", "-p", &descendant])
+            .output()?;
+        let state = String::from_utf8(state.stdout)?;
+        if state.trim().is_empty() || state.trim().starts_with('Z') {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Err("owned descendant remained alive".into())
+}
+
+#[test]
+fn output_from_a_descendant_is_read_after_the_leader_exits() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let worker = runner(
+        "/bin/sh",
+        vec![
+            ArgumentTemplate::Literal(SelectorText::new("-c")?),
+            ArgumentTemplate::Literal(SelectorText::new(
+                "(/bin/sleep 0.1; printf late-output) & exit 0",
+            )?),
+        ],
+        2_000,
+        128,
+        Vec::new(),
+    )?;
+    let report = execute_local_process(
+        &worker,
+        &bindings(root.path())?,
+        &context(PathBuf::from("/"), BTreeMap::new()),
+    )?;
+    assert_eq!(report.outcome, ExecutionOutcome::Succeeded);
+    assert_eq!(report.stdout, b"late-output");
+    Ok(())
+}
+
+#[test]
 fn timeout_cancellation_and_output_flood_are_terminal() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let sleep = runner(
