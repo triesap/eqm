@@ -1,5 +1,6 @@
 //! Atomic immutable content-addressed evidence persistence.
 
+use crate::CancellationToken;
 use eqm_domain::Sha256Digest;
 use eqm_protocol::{EvidenceDtoError, EvidenceResultDto};
 use serde_json::Value;
@@ -27,6 +28,29 @@ pub fn persist_evidence_result(
     repository_root: &Path,
     bytes: &[u8],
 ) -> Result<EvidenceWriteOutcome, EvidenceWriteError> {
+    persist_result(repository_root, bytes, None, || {}, || {})
+}
+
+/// Publishes evidence if the final cancellation check admits the atomic install.
+/// After that decision, cancellation leaves installation and its receipt intact.
+pub fn persist_evidence_result_cancellable(
+    repository_root: &Path,
+    bytes: &[u8],
+    cancellation: &CancellationToken,
+) -> Result<EvidenceWriteOutcome, EvidenceWriteError> {
+    persist_result(repository_root, bytes, Some(cancellation), || {}, || {})
+}
+
+fn persist_result(
+    repository_root: &Path,
+    bytes: &[u8],
+    cancellation: Option<&CancellationToken>,
+    before_install: impl FnOnce(),
+    after_admission: impl FnOnce(),
+) -> Result<EvidenceWriteOutcome, EvidenceWriteError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(EvidenceWriteError::Cancelled);
+    }
     if bytes.len() > MAX_RESULT_BYTES {
         return Err(EvidenceWriteError::TooLarge);
     }
@@ -51,6 +75,11 @@ pub fn persist_evidence_result(
         .and_then(|()| temporary.flush())
         .and_then(|()| temporary.as_file().sync_all())
         .map_err(|_| EvidenceWriteError::TemporaryWrite)?;
+    before_install();
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(EvidenceWriteError::Cancelled);
+    }
+    after_admission();
     match temporary.persist_noclobber(&destination) {
         Ok(_) => {
             sync_directory(&results)?;
@@ -174,6 +203,8 @@ fn sync_directory(path: &Path) -> Result<(), EvidenceWriteError> {
 /// Immutable evidence persistence failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EvidenceWriteError {
+    /// Cancellation was observed before the atomic install started.
+    Cancelled,
     /// Input exceeded 16 MiB.
     TooLarge,
     /// Closed evidence protocol validation failed.
@@ -261,6 +292,54 @@ mod tests {
             persist_evidence_result(root.path(), &bytes),
             Err(EvidenceWriteError::Collision)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_prevents_install_and_keeps_committed_evidence() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let bytes = evidence()?;
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        assert_eq!(
+            persist_evidence_result_cancellable(root.path(), &bytes, &cancelled),
+            Err(EvidenceWriteError::Cancelled)
+        );
+        assert!(!root.path().join(".eqm").exists());
+
+        let concurrent = CancellationToken::default();
+        assert_eq!(
+            persist_result(
+                root.path(),
+                &bytes,
+                Some(&concurrent),
+                || concurrent.cancel(),
+                || {}
+            ),
+            Err(EvidenceWriteError::Cancelled)
+        );
+        assert_eq!(fs::read_dir(root.path().join(".eqm/results"))?.count(), 0);
+
+        let committed = CancellationToken::default();
+        let outcome = persist_result(
+            root.path(),
+            &bytes,
+            Some(&committed),
+            || {},
+            || committed.cancel(),
+        )?;
+        assert!(committed.is_cancelled());
+        assert!(outcome.written);
+        assert_eq!(fs::read(&outcome.path)?, bytes);
+        assert_eq!(
+            outcome.digest.to_string(),
+            EvidenceResultDto::from_json(&bytes)?.result_digest
+        );
+        assert_eq!(
+            persist_evidence_result_cancellable(root.path(), &bytes, &committed),
+            Err(EvidenceWriteError::Cancelled)
+        );
+        assert_eq!(fs::read(&outcome.path)?, bytes);
         Ok(())
     }
 

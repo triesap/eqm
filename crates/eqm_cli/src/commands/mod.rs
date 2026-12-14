@@ -24,13 +24,27 @@ pub mod verify;
 
 use crate::cli::{CommandName, ParsedCli};
 use crate::renderer::OutputPayload;
-use eqm_domain::{DiagnosticBuildError, RepoPath, SourceLocation, SourceName, SourcePosition};
+use eqm_domain::{
+    Diagnostic, DiagnosticBuildError, DiagnosticCode, RepoPath, Severity, SourceLocation,
+    SourceName, SourcePosition,
+};
 use eqm_protocol::SourceLocationDto;
+use eqm_runner::CancellationToken;
 use std::error::Error;
 use std::path::Path;
 
 /// Executes one parsed non-MCP command through the production dispatcher.
+#[cfg(test)]
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_cancellable(parsed, start, &CancellationToken::default())
+}
+
+/// Executes one parsed non-MCP command under the CLI lifecycle.
+pub fn execute_cancellable(
+    parsed: ParsedCli,
+    start: &Path,
+    cancellation: &CancellationToken,
+) -> Result<CommandExecution, Box<dyn Error>> {
     match parsed.command.name {
         CommandName::Init => init_new::init(parsed, start),
         CommandName::New => init_new::new(parsed, start),
@@ -44,9 +58,9 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         CommandName::Obligations => obligations::execute(parsed, start),
         CommandName::Diff => diff::execute(parsed, start),
         CommandName::Affected => affected::execute(parsed, start),
-        CommandName::Discover => discover::execute(parsed, start),
+        CommandName::Discover => discover::execute_cancellable(parsed, start, cancellation),
         CommandName::Reconcile => reconcile::execute(parsed, start),
-        CommandName::Verify => verify::execute(parsed, start),
+        CommandName::Verify => verify::execute_cancellable(parsed, start, cancellation),
         CommandName::Attest => attest::execute(parsed, start),
         CommandName::ReleaseCheck => release_check::execute(parsed, start),
         CommandName::Explain => explain::execute(parsed),
@@ -54,6 +68,19 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         CommandName::LockUpdate => lock::execute(parsed, start),
         CommandName::McpServe => Err("MCP serve requires the stdio dispatcher".into()),
     }
+}
+
+const ACQUISITION_CANCELLED_EXIT: u8 = 130;
+
+fn acquisition_cancelled() -> Result<Diagnostic, Box<dyn Error>> {
+    Ok(Diagnostic::new(
+        DiagnosticCode::from_number(701).ok_or("diagnostic code")?,
+        Severity::Error,
+        "acquisition cancelled".to_owned(),
+        None,
+        Vec::new(),
+        None,
+    )?)
 }
 
 fn source_location(path: &RepoPath) -> Result<SourceLocationDto, DiagnosticBuildError> {

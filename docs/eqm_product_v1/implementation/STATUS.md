@@ -313,7 +313,15 @@ owned descendant cleanup on macOS arm64. The owning and standard gates passed
 62 and 1136 executions, respectively, followed by independent acceptance.
 See the [S105 descendant shutdown report](reports/S105.md).
 
-There are 105 numbered local acceptances. S106–S211 remain (106 unaccepted steps).
+S106 qualified host cancellation, bounded worker cleanup, and durable
+publication receipts on macOS arm64. The owning and standard gates passed
+431 and 1138 executions, respectively, followed by independent acceptance.
+See the [S106 cancellation report](reports/S106.md).
+
+There are 106 numbered local acceptances. S107–S211 remain (105 unaccepted steps).
+S107 requires the exact native host and product command discovery defined in
+the [governing plan](COMMIT_SEQUENCE.md#s107). The authorized Q01 product
+repositories and revisions and the separate Q02 product matrix are pending.
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

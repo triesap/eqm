@@ -103,6 +103,14 @@ pub fn diagnostic_registry() -> Result<Vec<DiagnosticDescriptor>, DiagnosticBuil
             explanation: "The exact committed adapter pin was unavailable, failed invocation, or returned an invalid or incomplete inventory.",
             remediation: "Install the exact pinned adapter locally and correct its protocol response.",
         },
+        DiagnosticDescriptor {
+            code: code(701)?,
+            severity: Severity::Error,
+            title: "acquisition cancelled",
+            authority: "docs/cli.md",
+            explanation: "The acquisition stopped after a cancellation request. Evidence already committed remains discoverable by digest.",
+            remediation: "Review any committed evidence and approve a new acquisition plan if more execution is needed.",
+        },
     ])
 }
 
@@ -127,10 +135,12 @@ mod tests {
     fn registry_is_complete_unique_live_and_explainable() -> Result<(), Box<dyn Error>> {
         let registry = diagnostic_registry()?;
         validate_diagnostic_registry(&registry)?;
-        let emitted = [1, 100, 200, 300, 301, 302, 303, 304, 305, 500, 501, 700]
-            .into_iter()
-            .map(|number| DiagnosticCode::from_number(number).ok_or("invalid emitted code"))
-            .collect::<Result<Vec<_>, _>>()?;
+        let emitted = [
+            1, 100, 200, 300, 301, 302, 303, 304, 305, 500, 501, 700, 701,
+        ]
+        .into_iter()
+        .map(|number| DiagnosticCode::from_number(number).ok_or("invalid emitted code"))
+        .collect::<Result<Vec<_>, _>>()?;
         let registered = registry
             .iter()
             .map(|descriptor| descriptor.code)

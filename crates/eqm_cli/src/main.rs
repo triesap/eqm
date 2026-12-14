@@ -39,12 +39,26 @@ fn main() -> ExitCode {
             let _decorate = renderer::color_enabled(format, color, io::stdout().is_terminal());
             let mut stderr = io::stderr();
             let mut reporter = renderer::StderrReporter::new(&mut stderr, no_progress);
+            let cancellation = eqm_runner::CancellationToken::default();
+            if (command == cli::CommandName::Discover
+                || (command == cli::CommandName::Verify
+                    && !parsed.command.options.contains_key("--dry-run")))
+                && let Err(error) = ctrlc::set_handler({
+                    let cancellation = cancellation.clone();
+                    move || cancellation.cancel()
+                })
+            {
+                let _ = reporter.log(&format!(
+                    "error: acquisition cancellation unavailable: {error}"
+                ));
+                return ExitCode::from(6);
+            }
             if reporter.progress("rendering command result").is_err() {
                 return ExitCode::from(6);
             }
             let execution = std::env::current_dir()
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
-                .and_then(|start| commands::execute(parsed, &start));
+                .and_then(|start| commands::execute_cancellable(parsed, &start, &cancellation));
             let execution = match execution {
                 Ok(value) => value,
                 Err(error) => {

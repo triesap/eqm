@@ -124,6 +124,12 @@ without a signer remains explicitly unsigned.
 
 ## Output and exit behavior
 
+On Unix, SIGINT, SIGTERM, or SIGHUP cancels an active `discover` or
+`verify` acquisition. The command waits for worker cleanup and reports
+`EQM-E0701` with exit 130. A cancelled verification includes the digests
+of evidence already committed under `.eqm/results` in both human and JSON
+output. Cancellation before publication admission leaves the result unpublished.
+
 Obligation references in `obligations`, `context`, `check`, `affected` and `matrix`
 use `eqm:v2:obligation:sha256:<hex>`. They identify the complete pre-evidence
 coordinate: exact policy/profile definitions and values, graph and scope context,

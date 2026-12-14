@@ -38,7 +38,10 @@ pub use normalized::{
     MAX_RESULT_BYTES, NormalizedTestResult, TestResultReadError, read_test_result,
     read_test_result_for,
 };
-pub use persistence::{EvidenceWriteError, EvidenceWriteOutcome, persist_evidence_result};
+pub use persistence::{
+    EvidenceWriteError, EvidenceWriteOutcome, persist_evidence_result,
+    persist_evidence_result_cancellable,
+};
 pub use reconciliation::{InventoryExposureInput, reconcile_inventory_exposure};
 pub use resolution::{
     ResolvedProgram, ResolvedRunner, RunnerResolutionAuthority, RunnerResolutionError,

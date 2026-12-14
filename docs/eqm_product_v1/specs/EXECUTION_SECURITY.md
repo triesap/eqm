@@ -25,6 +25,14 @@ The caller waits at most one second for group signaling and reaping after
 closing the pipes. Signal failures or expiration of that cleanup window cause
 an explicit supervision failure. The custodian retains ownership through reaping.
 
+Acquisition commands use one cancellation token for their worker and evidence
+publication. The CLI forwards SIGINT, SIGTERM, and SIGHUP to that token on Unix
+and returns exit 130 with an acquisition cancellation diagnostic. A
+cancelled batch reports any evidence identities it already committed. Staged
+evidence enters atomic installation when the final cancellation check admits
+it. Once admitted, publication finishes even if cancellation follows. The
+committed result remains discoverable.
+
 ## Filesystem and byte boundaries (R33)
 
 Perform confinement through safe opened handles/capability boundaries where available; lexical checks and final-component symlink checks alone are insufficient. Validate ancestors, final type, containment and limits. Address TOCTOU by retaining validated handles rather than validate-then-reopen where possible. Trusted execution uses immutable materialized inputs. Tests must cover parent symlinks, replacement races, path aliases/collisions and output files changed after child exit.

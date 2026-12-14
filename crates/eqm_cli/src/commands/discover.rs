@@ -30,7 +30,17 @@ const MAX_ENTRIES: u64 = 250_000;
 const MAX_DEPTH: u64 = 64;
 
 /// Invokes exactly one committed adapter pin without acquisition or persistence.
+#[cfg(test)]
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_cancellable(parsed, start, &CancellationToken::default())
+}
+
+/// Discovers inventory under the acquisition lifecycle.
+pub fn execute_cancellable(
+    parsed: ParsedCli,
+    start: &Path,
+    cancellation: &CancellationToken,
+) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
     let adapter = option(&parsed, "--adapter")
         .ok_or("adapter required")?
@@ -40,6 +50,9 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         .to_owned();
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
+    if cancellation.is_cancelled() {
+        return cancelled_discovery(&session, offline);
+    }
     let graph = session.finalized().graph();
     let adapter_id = AdapterId::new(adapter.as_str())?;
     let matches = graph
@@ -81,10 +94,13 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let authority = AdapterExecutionAuthority {
         executable: installed_executable(session.repository_root(), definition.digest()),
         repository_root: session.repository_root().to_path_buf(),
-        cancellation: CancellationToken::default(),
+        cancellation: cancellation.clone(),
     };
     let response = match invoke_adapter(&definition, &request, &authority) {
         Ok(response) => response,
+        Err(eqm_runner::AdapterInvocationError::Cancelled) => {
+            return cancelled_discovery(&session, offline);
+        }
         Err(error) => {
             return adapter_failure(
                 &session,
@@ -111,6 +127,9 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             format!("adapter `{adapter}` returned an error response"),
         );
     };
+    if cancellation.is_cancelled() {
+        return cancelled_discovery(&session, offline);
+    }
     let blocking = observation.completeness() != InventoryCompleteness::Complete;
     let mut diagnostics = response_diagnostics;
     if blocking {
@@ -254,6 +273,19 @@ fn adapter_failure(
     )
 }
 
+fn cancelled_discovery(
+    session: &PreparedSession,
+    offline: bool,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    render::<InventoryDto>(
+        session,
+        offline,
+        None,
+        vec![DiagnosticDto::from_domain(&super::acquisition_cancelled()?)],
+        super::ACQUISITION_CANCELLED_EXIT,
+    )
+}
+
 fn adapter_diagnostic(message: String) -> Result<Diagnostic, Box<dyn Error>> {
     Ok(Diagnostic::new(
         DiagnosticCode::from_number(700).ok_or("diagnostic code")?,
@@ -272,11 +304,12 @@ fn render<I: serde::Serialize>(
     diagnostics: Vec<DiagnosticDto>,
     exit_code: u8,
 ) -> Result<CommandExecution, Box<dyn Error>> {
-    let human = if exit_code == 0 {
-        "adapter discovery completed".to_owned()
-    } else {
-        "adapter discovery failed".to_owned()
-    };
+    let human = match exit_code {
+        0 => "adapter discovery completed",
+        super::ACQUISITION_CANCELLED_EXIT => "adapter discovery cancelled",
+        _ => "adapter discovery failed",
+    }
+    .to_owned();
     let envelope = ReportEnvelope::new(
         CommandIdentity::Discover,
         Some(session.workspace_digest()),

@@ -5,7 +5,9 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use chrono::{DateTime, SecondsFormat, Utc};
-use eqm_application::acquisition::{AcquisitionError, LocalPlanApproval};
+use eqm_application::acquisition::{
+    AcquisitionError, LocalPlanApproval, publish_acquisition_result,
+};
 use eqm_application::acquisition_preview::{
     AcquisitionPreviewInput, MAX_PREVIEW_INVOCATIONS, preview_invocation,
 };
@@ -20,8 +22,7 @@ use eqm_protocol::{
 };
 use eqm_runner::{
     CancellationToken, InvocationBindings, LocalExecutionContext, MAX_RESULT_BYTES,
-    NormalizedTestResult, TestResultReadError, execute_local_process, persist_evidence_result,
-    read_test_result_for,
+    NormalizedTestResult, TestResultReadError, execute_local_process, read_test_result_for,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,15 +33,43 @@ use std::time::SystemTime;
 
 /// Executes selected executable evidence specifications or reports a dry-run plan.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
-    execute_with_host(parsed, start, None, None, None)
+    execute_cancellable(parsed, start, &CancellationToken::default())
 }
 
+/// Executes selected evidence under the CLI acquisition lifecycle.
+pub fn execute_cancellable(
+    parsed: ParsedCli,
+    start: &Path,
+    cancellation: &CancellationToken,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_authorized(parsed, start, None, None, None, cancellation)
+}
+
+#[cfg(test)]
 fn execute_with_host(
     parsed: ParsedCli,
     start: &Path,
     host: Option<&LocalHostPolicy>,
     approval: Option<&LocalPlanApproval>,
     secret_provider: Option<&dyn HostSecretProvider>,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_authorized(
+        parsed,
+        start,
+        host,
+        approval,
+        secret_provider,
+        &CancellationToken::default(),
+    )
+}
+
+fn execute_authorized(
+    parsed: ParsedCli,
+    start: &Path,
+    host: Option<&LocalHostPolicy>,
+    approval: Option<&LocalPlanApproval>,
+    secret_provider: Option<&dyn HostSecretProvider>,
+    cancellation: &CancellationToken,
 ) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
     let profiles = parsed.global.profiles.clone();
@@ -129,7 +158,7 @@ fn execute_with_host(
         report.payload.human = display;
         return Ok(report);
     }
-    if plan.is_empty() {
+    if plan.is_empty() || cancellation.is_cancelled() {
         return render(
             &session,
             offline,
@@ -140,7 +169,11 @@ fn execute_with_host(
                 summary: BTreeMap::new(),
                 plan: None,
             },
-            0,
+            if cancellation.is_cancelled() {
+                super::ACQUISITION_CANCELLED_EXIT
+            } else {
+                0
+            },
             evaluation::scope_diagnostics(&obligations)?,
         );
     }
@@ -194,6 +227,7 @@ fn execute_with_host(
     }
     let batch_secrets = admitted
         .iter()
+        .take_while(|_| !cancellation.is_cancelled())
         .map(|(_, _, _, _, _, runner)| host.resolve_secrets(runner, secret_provider))
         .collect::<Result<Vec<_>, _>>()?;
     let mut results = BTreeSet::new();
@@ -203,6 +237,9 @@ fn execute_with_host(
     for ((binding, specification, definition, target, approved_program, _), secrets) in
         admitted.into_iter().zip(batch_secrets)
     {
+        if cancellation.is_cancelled() {
+            break;
+        }
         // Earlier processes may have changed later runner inputs or the workspace.
         let (resolved, target_root) =
             host.resolve(session.repository_root(), target, definition)?;
@@ -232,6 +269,9 @@ fn execute_with_host(
         }
         let runner_id = resolved.definition().id();
         let before = inspect_development_source(&host.workspace, &host.development_git)?;
+        if cancellation.is_cancelled() {
+            break;
+        }
         let mut result_file =
             stage_result(&host.workspace, &approved.result_path, !secrets.is_empty())?;
         let selector = specification.selector().ok_or("executable selector")?;
@@ -241,19 +281,34 @@ fn execute_with_host(
             workspace_root: session.repository_root().to_path_buf(),
             trusted_path: host.trusted_path.clone().unwrap_or_default(),
             secrets,
-            cancellation: CancellationToken::default(),
+            cancellation: cancellation.clone(),
         };
         let normalized = (|| -> Result<_, Box<dyn Error>> {
             let report = execute_local_process(&resolved, &bindings, &context)?;
+            if report.outcome == eqm_runner::ExecutionOutcome::Cancelled {
+                return Ok(None);
+            }
             if !matches!(report.outcome, eqm_runner::ExecutionOutcome::Succeeded) {
                 return Err(
                     format!("runner `{runner_id}` failed with {:?}", report.outcome).into(),
                 );
             }
-            result_file.read(selector)
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let captured = result_file.read(selector);
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            captured.map(Some)
         })();
         result_file.clear_sensitive_contents()?;
-        let normalized = normalized?;
+        let Some(normalized) = normalized? else {
+            break;
+        };
+        if cancellation.is_cancelled() {
+            break;
+        }
         let provenance = before.confirm(&inspect_development_source(
             &host.workspace,
             &host.development_git,
@@ -273,7 +328,6 @@ fn execute_with_host(
                 )
                 && obligation.strength.minimum_trust > TrustLevel::UntrustedLocal
         });
-        trust_failed |= insufficient_trust;
         let status = if insufficient_trust {
             FacetStatusDto::Unknown
         } else {
@@ -285,8 +339,6 @@ fn execute_with_host(
                 AttemptAggregate::Unknown => FacetStatusDto::Unknown,
             }
         };
-        failed |= status != FacetStatusDto::Satisfied;
-        *summary.entry(status).or_insert(0) += 1;
         let evidence = evidence_value(
             &session,
             binding,
@@ -303,8 +355,15 @@ fn execute_with_host(
             return Err("runner result contains a configured secret".into());
         }
         let bytes = serde_json::to_vec(&evidence)?;
-        let outcome = persist_evidence_result(session.repository_root(), &bytes)?;
+        let Some(outcome) =
+            publish_acquisition_result(session.repository_root(), &bytes, cancellation)?
+        else {
+            break;
+        };
         results.insert(outcome.digest.to_string());
+        trust_failed |= insufficient_trust;
+        failed |= status != FacetStatusDto::Satisfied;
+        *summary.entry(status).or_insert(0) += 1;
     }
     let result = VerifyResultDto {
         kind: CommandIdentity::Verify,
@@ -317,7 +376,9 @@ fn execute_with_host(
         &session,
         offline,
         result,
-        if trust_failed {
+        if cancellation.is_cancelled() {
+            super::ACQUISITION_CANCELLED_EXIT
+        } else if trust_failed {
             7
         } else if failed {
             1
@@ -624,13 +685,29 @@ fn stage_result<'a>(
     Ok(result)
 }
 
-fn render<S: serde::Serialize, E: serde::Serialize>(
+fn render(
     session: &PreparedSession,
     offline: bool,
-    result: VerifyResultDto<S, E>,
+    result: VerifyResultDto<BTreeSet<String>, BTreeSet<String>>,
     exit_code: u8,
-    scope_diagnostics: Vec<eqm_domain::Diagnostic>,
+    mut scope_diagnostics: Vec<eqm_domain::Diagnostic>,
 ) -> Result<CommandExecution, Box<dyn Error>> {
+    let mut human = match exit_code {
+        0 => "verification completed",
+        super::ACQUISITION_CANCELLED_EXIT => "verification cancelled",
+        _ => "verification found blocking evidence",
+    }
+    .to_owned();
+    if exit_code == super::ACQUISITION_CANCELLED_EXIT {
+        scope_diagnostics.push(super::acquisition_cancelled()?);
+        if !result.evidence_results.is_empty() {
+            human.push_str("\nCommitted evidence");
+            for digest in &result.evidence_results {
+                human.push('\n');
+                human.push_str(digest);
+            }
+        }
+    }
     let envelope = ReportEnvelope::new(
         CommandIdentity::Verify,
         Some(session.workspace_digest()),
@@ -643,12 +720,7 @@ fn render<S: serde::Serialize, E: serde::Serialize>(
     )?;
     Ok(CommandExecution {
         payload: OutputPayload {
-            human: if exit_code == 0 {
-                "verification completed"
-            } else {
-                "verification found blocking evidence"
-            }
-            .to_owned(),
+            human,
             json: serde_json::from_slice(&envelope.to_json()?)?,
             sarif: None,
             markdown: None,
@@ -1547,6 +1619,9 @@ JSON
         let second_bytes = br##"#!/bin/sh
 printf 'ios\n' >> ../execution-order || exit 1
 /usr/bin/touch ../second-started || exit 1
+if [ -f ../hold-second ]; then
+    exec /bin/sleep 12
+fi
 /bin/cat > "$6" <<'JSON'
 {"schema":"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/test-result.schema.json","selector":{"kind":"test","framework":"xctest","test_id":"testSignupIdentifierDefaultsToEmail","suite":null},"attempts":[{"number":1,"outcome":"passed","started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","message":null}],"counts":{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0},"started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","attachments":[]}
 JSON
@@ -1760,6 +1835,73 @@ JSON
         assert_eq!(fs::read_to_string(&launch_order)?, "ios\nandroid\n");
         fs::write(ios_binding, original_binding)?;
         fs::remove_file(root.join("apps/second-started"))?;
+
+        fs::remove_dir_all(root.join(".eqm/results"))?;
+        fs::remove_file(&launch_order)?;
+        let batch_approval = fixture_approval(batch_args, root, &host)?;
+        let run_cancellable_batch = |token: &CancellationToken| -> Result<_, Box<dyn Error>> {
+            let ParseOutcome::Run(batch) = parse(batch_args)? else {
+                return Err("unexpected help".into());
+            };
+            execute_authorized(batch, root, Some(&host), Some(&batch_approval), None, token)
+        };
+        let already_cancelled = CancellationToken::default();
+        already_cancelled.cancel();
+        let cancelled = run_cancellable_batch(&already_cancelled)?;
+        assert_eq!(
+            cancelled.exit_code,
+            super::super::ACQUISITION_CANCELLED_EXIT
+        );
+        assert!(!launch_order.exists() && !root.join(".eqm/results").exists());
+
+        let hold = root.join("apps/hold-second");
+        fs::write(&hold, [])?;
+        let cancellation = CancellationToken::default();
+        let stop = cancellation.clone();
+        let second_started = root.join("apps/second-started");
+        let signal = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if second_started.exists() {
+                    stop.cancel();
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            stop.cancel();
+            false
+        });
+        let execution = run_cancellable_batch(&cancellation);
+        assert!(signal.join().map_err(|_| "cancellation fixture panicked")?);
+        let execution = execution?;
+        assert_eq!(
+            execution.exit_code,
+            super::super::ACQUISITION_CANCELLED_EXIT
+        );
+        assert_eq!(fs::read_to_string(&launch_order)?, "android\nios\n");
+        let results = fs::read_dir(root.join(".eqm/results"))?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(results.len(), 1);
+        let committed = EvidenceResultDto::from_json(&fs::read(results[0].path())?)?;
+        assert_eq!(
+            execution.payload.json["result"]["evidence_results"],
+            serde_json::json!([committed.result_digest])
+        );
+        assert_eq!(committed.target, "android");
+        assert!(execution.payload.human.contains("cancelled"));
+        assert!(execution.payload.human.contains(&committed.result_digest));
+        assert_eq!(
+            execution.payload.json["result"]["summary"],
+            serde_json::json!({"unknown": 1})
+        );
+        fs::remove_file(hold)?;
+        fs::remove_file(root.join("apps/second-started"))?;
+        let cancelled_stage = root.join(".eqm/work/binding.ios.auth_signup");
+        assert!(
+            !cancelled_stage
+                .join("identifier_behavior/result.json")
+                .exists()
+        );
+        fs::remove_dir_all(cancelled_stage)?;
 
         fs::write(root.join("apps/inject-path-replacement"), [])?;
         let error = run_batch(&host).err().ok_or("stale target accepted")?;

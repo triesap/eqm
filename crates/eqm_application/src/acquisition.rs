@@ -8,8 +8,27 @@
 use crate::host_execution::LocalHostPolicy;
 use eqm_domain::Sha256Digest;
 use eqm_protocol::AcquisitionPreviewDto;
+use eqm_runner::{
+    CancellationToken, EvidenceWriteError, EvidenceWriteOutcome,
+    persist_evidence_result_cancellable,
+};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::path::Path;
+
+/// Publishes validated acquisition evidence under the invocation's lifecycle.
+/// Returns `None` if cancellation won before publication.
+pub fn publish_acquisition_result(
+    repository_root: &Path,
+    bytes: &[u8],
+    cancellation: &CancellationToken,
+) -> Result<Option<EvidenceWriteOutcome>, EvidenceWriteError> {
+    match persist_evidence_result_cancellable(repository_root, bytes, cancellation) {
+        Ok(result) => Ok(Some(result)),
+        Err(EvidenceWriteError::Cancelled) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
 
 /// Explicit request to execute one already-approved acquisition plan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
