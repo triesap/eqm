@@ -270,7 +270,13 @@ local host policy with disposable Mac fixtures. Runner and application tests
 passed 323 executions, and the standard gate passed 1101. Separate operator
 execution authority remains due at its owning gates. See the [S097 host admission report](reports/S097.md).
 
-There are 97 numbered local acceptances. S098–S211 remain (114 unaccepted steps).
+S098 qualified concrete acquisition previews using bounded read-only
+inspection. The owning and standard gates passed 408 and 1104 executions,
+respectively. Native process and network spies observed zero calls during
+preview, and independent source and evidence review passed.
+See the [S098 acquisition preview report](reports/S098.md).
+
+There are 98 numbered local acceptances. S099–S211 remain (113 unaccepted steps).
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

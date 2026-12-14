@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S098",
+ "next_step": "S099",
  "implementation": "in_progress",
- "local_verification": "S097_allocated_accepted_DEV036_macOS_arm64_Rust1.99_owning323_standard1094workspace_plus7endtoend;97_numbered_accepted;whole_MVP_incomplete",
+ "local_verification": "S098_allocated_accepted_DEV036_macOS_arm64_Rust1.99_owning408_standard1097workspace_plus7endtoend;98_numbered_accepted;whole_MVP_incomplete",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2475,7 +2475,7 @@
   {
    "id": "S097",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "7ce77b1ae10dc2fd5617d7402ae54f54d0a3efb3",
    "report": "implementation/reports/S097.md",
    "verification": ["native macOS arm64 CLI authority and batch admission fixtures", "locked workspace check and strict Clippy", "locked runner and application suites and standard gate", "independent source and evidence review", "package structure and git diff --check"],
    "baseline_exceptions": [],
@@ -2484,11 +2484,13 @@
   },
   {
    "id": "S098",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S098.md",
+   "verification": ["native macOS arm64 concrete preview and bounded executable read regressions", "native network and process spies with positive controls", "locked workspace check and strict Clippy", "locked owning suites and standard gate", "independent source and evidence review", "package structure and git diff --check"],
+   "baseline_exceptions": [],
+   "implementation_status": "implemented",
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S099",
@@ -3798,10 +3800,10 @@
    "first_step": "S097",
    "last_step": "S115",
    "status": "in_progress",
-   "completed_steps": 1,
+   "completed_steps": 2,
    "total_steps": 19,
-   "accepted_steps": 1,
-   "next_step": "S098"
+   "accepted_steps": 2,
+   "next_step": "S099"
   },
   {
    "id": "EQM-P08",

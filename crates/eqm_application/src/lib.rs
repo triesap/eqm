@@ -31,6 +31,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 pub mod acquisition;
+pub mod acquisition_preview;
 pub mod authority;
 pub mod clock;
 pub mod cohort;

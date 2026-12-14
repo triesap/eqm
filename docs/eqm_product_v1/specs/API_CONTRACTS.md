@@ -18,6 +18,22 @@ This file specifies behavior and logical payload content. It deliberately does n
 
 Retain existing commands (`doctor`, `validate`, `show`, `locate`, `context`, `obligations`, `check`, `matrix`, `verify`, `affected`, `diff`, `reconcile`, release checking and `attest`) where their public grammar is appropriate. Read the actual parser/docs before changing command syntax. Wire the existing commands to these shared use cases. A new operation does not imply permission to invent a new public command family in advance.
 
+## Acquisition preview (S098)
+
+`verify --dry-run` retains `selection` and adds `plan` to the verification
+result. The preview describes ordered typed arguments, workspace-relative
+paths, the exact selector and named test case when present, requested and
+enforceable host guarantees, environment and provider references, ceilings,
+and the selected output location. Native local execution needs independent
+approval of ambient permissions and network access. An offline selection is
+unresolved when the available backend cannot deny worker network access.
+Unknown unit or target filters fail explicitly. Affected preview requires
+the non-executing selection in S181. Repository executable digests come from
+bounded read-only inspection. Locked executable sources need a resolved artifact before they
+can enter a complete preview. Unresolved rows produce a failing result and
+omit the plan identity. A complete identity is a preview fingerprint for
+separate approval. The preview creates no work directory or runner output.
+
 ## Validated evidence conversion (S059)
 
 S059 exposes `eqm_application::admit_evidence_bytes` for exact bounded v2 bytes

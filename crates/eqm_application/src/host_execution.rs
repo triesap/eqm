@@ -12,6 +12,21 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 
+pub(crate) fn supports_native_local(definition: &RunnerDefinition) -> bool {
+    cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )) && matches!(definition.backend(), RunnerBackend::Local)
+        && definition.guarantees().is_empty()
+}
+
+pub(crate) fn native_environment_source_allowed(
+    name: &EnvironmentName,
+    source: &EnvironmentSource,
+) -> bool {
+    name.as_str() != "PATH" || matches!(source, EnvironmentSource::TrustedPath)
+}
+
 /// Operator-supplied scope for the native local-process backend.
 ///
 /// This boundary admits ordinary local processes using the current user's OS
@@ -43,12 +58,7 @@ impl LocalHostPolicy {
         target: &RepoPath,
         definition: &RunnerDefinition,
     ) -> Result<(ResolvedRunner, PathBuf), HostExecutionError> {
-        if !cfg!(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        )) || definition.backend() != RunnerBackend::Local
-            || !definition.guarantees().is_empty()
-        {
+        if !supports_native_local(definition) {
             return Err(HostExecutionError::UnavailableBackend);
         }
         if !self.allow_ambient_user_access || !self.allow_ambient_network {
@@ -58,13 +68,14 @@ impl LocalHostPolicy {
             return Err(HostExecutionError::SecretProviderUnavailable);
         }
         if definition.environment().iter().any(|(name, binding)| {
-            let allowed_source = match binding.source() {
-                EnvironmentSource::TrustedPath => self.trusted_path.as_ref().is_some_and(|path| {
-                    std::env::split_paths(path.as_ref()).all(|entry| entry.is_absolute())
-                }),
-                _ => name.as_str() != "PATH",
-            };
-            !self.environment.contains(name) || !allowed_source
+            let trusted_path_available =
+                !matches!(binding.source(), EnvironmentSource::TrustedPath)
+                    || self.trusted_path.as_ref().is_some_and(|path| {
+                        std::env::split_paths(path.as_ref()).all(|entry| entry.is_absolute())
+                    });
+            !self.environment.contains(name)
+                || !native_environment_source_allowed(name, binding.source())
+                || !trusted_path_available
         }) {
             return Err(HostExecutionError::EnvironmentDenied);
         }

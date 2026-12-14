@@ -5,12 +5,15 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use chrono::{DateTime, SecondsFormat, Utc};
+use eqm_application::acquisition_preview::{
+    AcquisitionPreviewInput, MAX_PREVIEW_INVOCATIONS, preview_invocation,
+};
 use eqm_application::host_execution::{HostExecutionError, LocalHostPolicy};
 use eqm_domain::{AttemptAggregate, EvidenceKind, Sha256Digest, TrustLevel, UtcInstant};
 use eqm_protocol::{
-    AttachmentDto, CommandIdentity, EvaluationModeDto, EvidencePayloadDto, EvidenceResultDto,
-    EvidenceSelectorDto, FacetStatusDto, InvocationContextDto, ProfileValueDto, ReportEnvelope,
-    VerifyResultDto,
+    AcquisitionPreviewDto, AttachmentDto, CommandIdentity, EvaluationModeDto, EvidencePayloadDto,
+    EvidenceResultDto, EvidenceSelectorDto, FacetStatusDto, InvocationContextDto,
+    PlanResolutionErrorDto, ProfileValueDto, ReportEnvelope, VerifyResultDto,
 };
 use eqm_runner::{
     CancellationToken, InvocationBindings, LocalExecutionContext, execute_local_process,
@@ -42,32 +45,41 @@ fn execute_with_host(
     let target = option(&parsed, "--target").map(str::to_owned);
     let dry_run = parsed.command.options.contains_key("--dry-run");
     let affected = parsed.command.options.contains_key("--affected");
+    if dry_run && affected {
+        return Err("verify --dry-run --affected requires non-executing affected selection".into());
+    }
     if affected && parsed.global.baseline.is_none() {
         return Err("verify --affected requires an exact baseline".into());
     }
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
     if affected {
-        let baseline = parsed_baseline(&session, start, &baseline_identity(&request)?)?;
-        let _ = baseline.workspace_digest();
+        parsed_baseline(&session, start, &baseline_identity(&request)?)?;
     }
     let (selection, obligations) =
         evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)?;
     let selected_profiles = profile_values(&selection)?;
+    let graph = session.finalized().graph();
+    if dry_run {
+        if let Some(unit) = &unit
+            && !graph.surfaces().keys().any(|id| id.as_str() == unit)
+        {
+            return Err("verify selected an unknown unit".into());
+        }
+        if let Some(target) = &target
+            && !graph.targets().keys().any(|id| id.as_str() == target)
+        {
+            return Err("verify selected an unknown target".into());
+        }
+    }
     let mut plan = Vec::new();
-    for binding in session
-        .finalized()
-        .graph()
-        .bindings()
-        .values()
-        .filter(|binding| {
-            unit.as_deref()
-                .is_none_or(|value| binding.unit().as_str() == value)
-                && target
-                    .as_deref()
-                    .is_none_or(|value| binding.target().as_str() == value)
-        })
-    {
+    for binding in graph.bindings().values().filter(|binding| {
+        unit.as_deref()
+            .is_none_or(|value| binding.unit().as_str() == value)
+            && target
+                .as_deref()
+                .is_none_or(|value| binding.target().as_str() == value)
+    }) {
         for specification in binding
             .evidence()
             .values()
@@ -77,6 +89,18 @@ fn execute_with_host(
         }
     }
     if dry_run {
+        let scenarios: BTreeSet<_> = scenarios.into_iter().collect();
+        let context_digest = Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&(
+            &selected_profiles,
+            policy,
+            scenarios,
+            unit,
+            target,
+            offline,
+        ))?);
+        let preview = prepare_preview(&session, &plan, context_digest, offline)?;
+        let exit_code = u8::from(!preview.unresolved.is_empty());
+        let display = serde_json::to_string_pretty(&preview)?;
         let result = VerifyResultDto {
             kind: CommandIdentity::Verify,
             selection: plan
@@ -85,14 +109,17 @@ fn execute_with_host(
                 .collect::<BTreeSet<_>>(),
             evidence_results: BTreeSet::<String>::new(),
             summary: BTreeMap::new(),
+            plan: Some(preview),
         };
-        return render(
+        let mut report = render(
             &session,
             offline,
             result,
-            0,
+            exit_code,
             evaluation::scope_diagnostics(&obligations)?,
-        );
+        )?;
+        report.payload.human = display;
+        return Ok(report);
     }
     let mut admitted = Vec::with_capacity(plan.len());
     for (binding, specification) in plan {
@@ -100,18 +127,7 @@ fn execute_with_host(
         if offline {
             return Err("offline runner execution requires a network-enforced backend".into());
         }
-        let runner_id = specification.runner().ok_or("executable runner")?;
-        let definitions = session
-            .finalized()
-            .graph()
-            .runners()
-            .values()
-            .filter(|definition| definition.id() == runner_id)
-            .collect::<Vec<_>>();
-        if definitions.len() != 1 {
-            return Err(format!("runner `{runner_id}` did not resolve uniquely").into());
-        }
-        let definition = definitions[0];
+        let definition = selected_runner(&session, specification)?;
         let target_authority = session
             .finalized()
             .graph()
@@ -211,6 +227,7 @@ fn execute_with_host(
         selection: BTreeSet::from_iter(results.iter().map(|digest| format!("evidence:{digest}"))),
         evidence_results: results,
         summary,
+        plan: None,
     };
     render(
         &session,
@@ -225,6 +242,86 @@ fn execute_with_host(
         },
         evaluation::scope_diagnostics(&obligations)?,
     )
+}
+
+fn selected_runner<'a>(
+    session: &'a PreparedSession,
+    specification: &eqm_domain::EvidenceSpecification,
+) -> Result<&'a eqm_domain::RunnerDefinition, Box<dyn Error>> {
+    let id = specification.runner().ok_or("selection has no runner")?;
+    let mut definitions = session
+        .finalized()
+        .graph()
+        .runners()
+        .values()
+        .filter(|definition| definition.id() == id);
+    let definition = definitions
+        .next()
+        .ok_or_else(|| format!("runner `{id}` is unavailable"))?;
+    if definitions.next().is_some() {
+        return Err(format!("runner `{id}` did not resolve uniquely").into());
+    }
+    Ok(definition)
+}
+
+fn prepare_preview(
+    session: &PreparedSession,
+    selected: &[(&eqm_domain::Binding, &eqm_domain::EvidenceSpecification)],
+    context: Sha256Digest,
+    offline: bool,
+) -> Result<AcquisitionPreviewDto, Box<dyn Error>> {
+    if selected.len() > MAX_PREVIEW_INVOCATIONS {
+        return Err("acquisition preview exceeds the invocation limit".into());
+    }
+    let mut invocations = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut remaining_bytes = 4 * eqm_domain::MAX_RAW_EVIDENCE_BYTES;
+    let mut remaining_payload = eqm_domain::MAX_RAW_EVIDENCE_BYTES;
+    for (binding, specification) in selected {
+        let resolved = (|| -> Result<_, Box<dyn Error>> {
+            let runner = selected_runner(session, specification)?;
+            let target = session
+                .finalized()
+                .graph()
+                .targets()
+                .get(binding.target())
+                .ok_or("target is unavailable")?;
+            let selector = specification
+                .selector()
+                .ok_or("evidence selector is unavailable")?;
+            Ok(preview_invocation(
+                &AcquisitionPreviewInput {
+                    workspace: session.repository_root(),
+                    binding: binding.id(),
+                    specification: specification.id(),
+                    target: binding.target(),
+                    target_root: target.root(),
+                    selector,
+                    runner,
+                    offline,
+                },
+                &mut remaining_bytes,
+            )?)
+        })();
+        match resolved {
+            Ok(invocation) => {
+                remaining_payload = remaining_payload
+                    .checked_sub(serde_json::to_vec(&invocation)?.len())
+                    .ok_or("acquisition preview exceeds the plan byte limit")?;
+                invocations.push(invocation);
+            }
+            Err(error) => unresolved.push(PlanResolutionErrorDto {
+                selection: format!("{}:{}", binding.id(), specification.id()),
+                reason: error.to_string(),
+            }),
+        }
+    }
+    Ok(AcquisitionPreviewDto::new(
+        session.workspace_digest(),
+        context,
+        invocations,
+        unresolved,
+    )?)
 }
 
 fn baseline_identity(request: &SessionRequest) -> Result<String, Box<dyn Error>> {
@@ -442,11 +539,22 @@ mod tests {
 
     #[test]
     fn dry_run_returns_an_exact_plan_without_execution_or_writes() -> Result<(), Box<dyn Error>> {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
         let repository = crate::test_support::example_repository()?;
         let root = repository.path();
-        let ParseOutcome::Run(parsed) =
-            parse(["verify", "--dry-run", "--format", "json", "--no-progress"])?
-        else {
+        for path in ["apps/android/gradlew", "apps/ios/bin/run-xctest"] {
+            let executable = root.join(path);
+            fs::create_dir_all(executable.parent().ok_or("fixture program parent")?)?;
+            fs::write(
+                &executable,
+                b"#!/bin/sh\n/usr/bin/touch launched\nexit 99\n",
+            )?;
+            #[cfg(unix)]
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        }
+        let args = ["verify", "--dry-run", "--format", "json", "--no-progress"];
+        let ParseOutcome::Run(parsed) = parse(args)? else {
             return Err("unexpected help".into());
         };
         let execution = execute(parsed, root)?;
@@ -456,6 +564,209 @@ mod tests {
                 .as_array()
                 .ok_or("selection")?
                 .is_empty()
+        );
+        let plan = &execution.payload.json["result"]["plan"];
+        let tasks = plan["invocations"].as_array().ok_or("invocations")?;
+        assert_eq!(tasks.len(), 2);
+        let android = &tasks[0];
+        assert_eq!(android["executable"], "apps/android/gradlew");
+        assert_eq!(android["cwd"], "apps/android");
+        assert_eq!(android["argv"][2]["kind"], "selector");
+        assert_eq!(
+            android["expected_cases"][0],
+            "signupIdentifierDefaultsToEmail"
+        );
+        assert_eq!(android["environment"]["PATH"]["kind"], "trusted_path");
+        assert_eq!(android["ambient_access_requires_approval"], true);
+        assert_eq!(android["enforced_guarantees"], serde_json::json!([]));
+        assert_eq!(android["timeout_ms"], 60000);
+        assert!(
+            android["result_path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("/result.json"))
+        );
+        assert!(plan["plan_digest"].as_str().is_some());
+        assert!(!root.join(".eqm").exists());
+        assert!(!root.join("apps/android/launched").exists());
+
+        #[cfg(unix)]
+        {
+            let foreign = tempfile::tempdir()?;
+            std::os::unix::fs::symlink(foreign.path(), root.join(".eqm"))?;
+            let ParseOutcome::Run(aliased) = parse(args)? else {
+                return Err("unexpected help".into());
+            };
+            let aliased = execute(aliased, root)?;
+            assert_eq!(aliased.exit_code, 1);
+            assert_eq!(
+                aliased.payload.json["result"]["plan"]["unresolved"][0]["reason"],
+                "result destination is occupied or outside its workspace path"
+            );
+            assert!(fs::read_dir(foreign.path())?.next().is_none());
+            fs::remove_file(root.join(".eqm"))?;
+        }
+
+        let ParseOutcome::Run(offline) = parse(["--offline", "verify", "--dry-run"])? else {
+            return Err("unexpected help".into());
+        };
+        let offline = execute(offline, root)?;
+        assert_eq!(offline.exit_code, 1);
+        assert_eq!(
+            offline.payload.json["result"]["plan"]["unresolved"][0]["reason"],
+            "backend cannot enforce the requested host capabilities"
+        );
+
+        let ParseOutcome::Run(same) = parse(args)? else {
+            return Err("unexpected help".into());
+        };
+        assert_eq!(*plan, execute(same, root)?.payload.json["result"]["plan"]);
+        fs::write(root.join("apps/android/gradlew"), b"#!/bin/sh\nexit 88\n")?;
+        let ParseOutcome::Run(changed) = parse(args)? else {
+            return Err("unexpected help".into());
+        };
+        let changed = execute(changed, root)?.payload.json;
+        assert_ne!(
+            plan["plan_digest"],
+            changed["result"]["plan"]["plan_digest"]
+        );
+        fs::remove_file(root.join("apps/ios/bin/run-xctest"))?;
+        let ParseOutcome::Run(missing) = parse(args)? else {
+            return Err("unexpected help".into());
+        };
+        let missing = execute(missing, root)?;
+        assert_eq!(missing.exit_code, 1);
+        assert!(missing.payload.json["result"]["plan"]["plan_digest"].is_null());
+        assert_eq!(
+            missing.payload.json["result"]["plan"]["unresolved"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("apps/android/gradlew"))?;
+        file.set_len(eqm_domain::MAX_RAW_EVIDENCE_BYTES as u64 + 1)?;
+        drop(file);
+        let ParseOutcome::Run(oversized) = parse(args)? else {
+            return Err("unexpected help".into());
+        };
+        let oversized = execute(oversized, root)?;
+        assert_eq!(oversized.exit_code, 1);
+        assert_eq!(
+            oversized.payload.json["result"]["plan"]["unresolved"][0]["reason"],
+            "executable exceeds the remaining preview byte limit"
+        );
+        assert!(!root.join(".eqm").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn dry_run_distinguishes_empty_selections_and_refuses_commit_materialization()
+    -> Result<(), Box<dyn Error>> {
+        let repository = crate::test_support::example_repository()?;
+        for (option, message) in [
+            ("--target", "verify selected an unknown target"),
+            ("--unit", "verify selected an unknown unit"),
+        ] {
+            let ParseOutcome::Run(unknown) = parse(["verify", "--dry-run", option, "unknown"])?
+            else {
+                return Err("unexpected help".into());
+            };
+            assert_eq!(
+                execute(unknown, repository.path())
+                    .err()
+                    .map(|error| error.to_string()),
+                Some(message.to_owned())
+            );
+        }
+        let ParseOutcome::Run(empty) =
+            parse(["verify", "--dry-run", "--unit", "account.create.signup.otp"])?
+        else {
+            return Err("unexpected help".into());
+        };
+        let empty = execute(empty, repository.path())?;
+        assert_eq!(empty.exit_code, 0);
+        assert_eq!(
+            empty.payload.json["result"]["plan"]["invocations"],
+            serde_json::json!([])
+        );
+        assert!(empty.payload.json["result"]["plan"]["plan_digest"].is_string());
+
+        let ParseOutcome::Run(affected) = parse([
+            "--baseline",
+            "0123456789abcdef0123456789abcdef01234567",
+            "verify",
+            "--dry-run",
+            "--affected",
+        ])?
+        else {
+            return Err("unexpected help".into());
+        };
+        assert_eq!(
+            execute(affected, &repository.path().join("unavailable"))
+                .err()
+                .map(|error| error.to_string()),
+            Some(
+                "verify --dry-run --affected requires non-executing affected selection".to_owned()
+            )
+        );
+        assert!(!repository.path().join(".eqm").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dry_run_requires_a_usable_native_environment_and_working_directory()
+    -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        let runner_path = root.join("eqm/runners/runner.android.toml");
+        let runner = fs::read_to_string(&runner_path)?;
+        let executable = root.join("apps/android/gradlew");
+        fs::create_dir_all(executable.parent().ok_or("fixture program parent")?)?;
+        fs::write(&executable, b"#!/bin/sh\nexit 82\n")?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        let destination = ".eqm/work/binding.android.auth_signup/identifier_behavior";
+        let args = ["verify", "--dry-run", "--target", "android"];
+        let run = |manifest: String| -> Result<_, Box<dyn Error>> {
+            fs::write(&runner_path, manifest)?;
+            let ParseOutcome::Run(parsed) = parse(args)? else {
+                return Err("unexpected help".into());
+            };
+            execute(parsed, root)
+        };
+        let repository_cwd = run(runner.replace("{target_root}", destination))?;
+        assert_eq!(repository_cwd.exit_code, 1);
+        assert_eq!(
+            repository_cwd.payload.json["result"]["plan"]["unresolved"][0]["reason"],
+            "working directory is unavailable or outside its workspace path"
+        );
+        let result_cwd = run(runner.replace("{target_root}", "{result_path}"))?;
+        assert_eq!(result_cwd.exit_code, 0);
+        assert_eq!(
+            result_cwd.payload.json["result"]["plan"]["invocations"][0]["cwd"],
+            destination
+        );
+
+        let container = run(runner.replace("backend = \"local\"", "backend = \"container\""))?;
+        assert_eq!(container.exit_code, 1);
+        assert!(container.payload.json["result"]["plan"]["plan_digest"].is_null());
+        assert_eq!(
+            container.payload.json["result"]["plan"]["unresolved"][0]["reason"],
+            "backend cannot enforce the requested host capabilities"
+        );
+
+        let literal = run(runner.replace(
+            "source = \"trusted_path\"",
+            "source = \"literal\"\nvalue = \"/bin\"",
+        ))?;
+        assert_eq!(literal.exit_code, 1);
+        assert!(literal.payload.json["result"]["plan"]["plan_digest"].is_null());
+        assert_eq!(
+            literal.payload.json["result"]["plan"]["unresolved"][0]["reason"],
+            "environment source is unavailable for the native backend"
         );
         assert!(!root.join(".eqm").exists());
         Ok(())

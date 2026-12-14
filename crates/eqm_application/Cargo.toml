@@ -18,13 +18,13 @@ eqm_manifest.workspace = true
 eqm_protocol.workspace = true
 eqm_runner.workspace = true
 rusqlite.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
 getrandom.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -927,6 +927,17 @@ or launching any selected runner. Synthetic fixtures supply authority through
 the same application boundary. Actual operator provider and plan approval
 wiring belong to their existing steps, including S099 and S103.
 
+**DEV-036 S098 allocation:** Prepare an acquisition preview from the exact
+selected bindings and runner definitions. Inspect repository executables only
+through bounded read-only handles. Render typed ordered argv, selected paths,
+selector and exact named cases, environment and secret references, requested
+backend guarantees, limits and a deterministic workspace-relative result path.
+The existing verify output retains its selection labels and adds a dry-run
+plan. An unresolved selection returns an explicit failure without a plan
+digest. A complete preview binds the workspace and selection context and
+still requires separate operator approval. Reserve actual execution and
+staging of the selected output for the owning execution steps.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its

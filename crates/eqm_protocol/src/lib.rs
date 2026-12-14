@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod acquisition_plan;
 mod adapter;
 mod admission;
 mod attestation;
@@ -18,6 +19,7 @@ mod strict;
 pub mod v2;
 mod wire;
 
+pub use acquisition_plan::*;
 pub use admission::{
     AdmittedEvidenceV2, EvidenceAdmissionContext, EvidenceAdmissionError, admit_evidence,
 };

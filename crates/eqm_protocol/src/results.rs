@@ -290,6 +290,9 @@ pub struct VerifyResultDto<S, E> {
     pub selection: S,
     pub evidence_results: E,
     pub summary: BTreeMap<FacetStatusDto, u64>,
+    /// Concrete preview for a dry run. Execution results omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::AcquisitionPreviewDto>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
