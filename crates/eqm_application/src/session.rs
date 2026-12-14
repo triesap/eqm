@@ -12,8 +12,8 @@ use eqm_engine::{
     FinalizedWorkspaceGraph, FragmentDigestMap, ResolutionError, expand_fragments, resolve_graph,
 };
 use eqm_manifest::{
-    CanonicalizationError, LoadError, canonicalize_fragment, canonicalize_graph,
-    canonicalize_graph_v2, load_workspace,
+    CanonicalizationError, LoadError, approval_graph_digest_v1, canonicalize_fragment,
+    canonicalize_graph, canonicalize_graph_v2, load_workspace,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -84,6 +84,17 @@ impl PreparedSession {
     #[must_use]
     pub const fn workspace_digest(&self) -> Sha256Digest {
         self.workspace_digest
+    }
+
+    /// Returns the finalized workspace identity with exact integer precision.
+    /// The v2 workspace digest already uses lossless wire integers.
+    pub fn approval_workspace_digest(&self) -> Result<Sha256Digest, SessionError> {
+        match self.graph_version {
+            SchemaVersion::V1 => {
+                approval_graph_digest_v1(self.finalized.graph()).map_err(SessionError::Canonicalize)
+            }
+            SchemaVersion::V2 => Ok(self.workspace_digest),
+        }
     }
 
     /// Returns the exact authored workspace version that selected the graph

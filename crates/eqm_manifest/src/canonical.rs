@@ -111,10 +111,36 @@ impl CanonicalGraph {
 /// [`canonicalize_graph_v2`]; there is no implicit v2-to-v1 coercion. The input
 /// is raw projection data; it is never authority.
 pub fn canonicalize_graph(graph: &WorkspaceGraph) -> Result<CanonicalGraph, CanonicalizationError> {
+    let root = graph_projection_v1(graph)?;
+    let bytes = serde_json_canonicalizer::to_vec(&root)
+        .map_err(|_| CanonicalizationError::Serialization)?;
+    if bytes.len() > MAX_PROJECTION_BYTES {
+        return Err(CanonicalizationError::ProjectionTooLarge);
+    }
+    let digest = Sha256Digest::hash_domain(DigestDomain::SemanticGraph, &bytes);
+    Ok(CanonicalGraph { bytes, digest })
+}
+
+/// Lossless identity for approval of a finalized v1 graph.
+/// Uses the same ordered semantic projection as the legacy digest with exact
+/// decimal integers. The public v1 JCS graph identity remains unchanged.
+pub fn approval_graph_digest_v1(
+    graph: &WorkspaceGraph,
+) -> Result<Sha256Digest, CanonicalizationError> {
+    let root = graph_projection_v1(graph)?;
+    let bytes = serde_json::to_vec(&("eqm:approval-graph:v1", root))
+        .map_err(|_| CanonicalizationError::Serialization)?;
+    if bytes.len() > MAX_PROJECTION_BYTES {
+        return Err(CanonicalizationError::ProjectionTooLarge);
+    }
+    Ok(Sha256Digest::hash_content(&bytes))
+}
+
+fn graph_projection_v1(graph: &WorkspaceGraph) -> Result<Value, CanonicalizationError> {
     reject_v2_only_graph(graph)?;
     let mut bindings: Vec<_> = graph.bindings().values().collect();
     bindings.sort_by_key(|value| (value.target(), value.unit(), value.id()));
-    let root = object([
+    Ok(object([
         (
             "schema",
             json!(
@@ -140,14 +166,7 @@ pub fn canonicalize_graph(graph: &WorkspaceGraph) -> Result<CanonicalGraph, Cano
             array(graph.adapter_locks().values().map(adapter_lock)),
         ),
         ("extensions", extensions(graph.extensions())),
-    ]);
-    let bytes = serde_json_canonicalizer::to_vec(&root)
-        .map_err(|_| CanonicalizationError::Serialization)?;
-    if bytes.len() > MAX_PROJECTION_BYTES {
-        return Err(CanonicalizationError::ProjectionTooLarge);
-    }
-    let digest = Sha256Digest::hash_domain(DigestDomain::SemanticGraph, &bytes);
-    Ok(CanonicalGraph { bytes, digest })
+    ]))
 }
 
 /// Canonicalizes one normalized fragment authority for exact use-site pinning.
@@ -856,7 +875,7 @@ fn reject_v2_only_graph(graph: &eqm_domain::WorkspaceGraph) -> Result<(), Canoni
 /// Canonical projection failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CanonicalizationError {
-    /// JCS serialization unexpectedly failed.
+    /// Semantic projection serialization unexpectedly failed.
     Serialization,
     /// Canonical projection exceeded 256 MiB.
     ProjectionTooLarge,

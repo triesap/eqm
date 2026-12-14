@@ -276,7 +276,13 @@ respectively. Native process and network spies observed zero calls during
 preview, and independent source and evidence review passed.
 See the [S098 acquisition preview report](reports/S098.md).
 
-There are 98 numbered local acceptances. S099–S211 remain (113 unaccepted steps).
+S099 bound operator approval to the complete acquisition plan and exact host
+policy. The native batch preflights executable identities and rechecks current
+inputs in reviewed order. The owning and standard gates passed 325 and 1106
+executions, respectively, followed by independent acceptance.
+See the [S099 approval report](reports/S099.md).
+
+There are 99 numbered local acceptances. S100–S211 remain (112 unaccepted steps).
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

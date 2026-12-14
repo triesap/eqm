@@ -1,6 +1,6 @@
 //! Portable wire projection of a concrete, non-authorizing acquisition plan.
 
-use crate::EvidenceSelectorDto;
+use crate::{EvidenceSelectorDto, WireUint};
 use eqm_domain::Sha256Digest;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,7 @@ pub struct PlannedInvocationDto {
     /// Runner definition identity.
     pub runner: String,
     /// Runner definition revision.
-    pub runner_revision: u64,
+    pub runner_revision: WireUint,
     /// Requested backend.
     pub backend: String,
     /// Workspace-relative executable path.
@@ -79,11 +79,11 @@ pub struct PlannedInvocationDto {
     /// The native backend uses ordinary OS permissions and network access.
     pub ambient_access_requires_approval: bool,
     /// Requested time ceiling in milliseconds.
-    pub timeout_ms: u64,
+    pub timeout_ms: WireUint,
     /// Requested output byte ceiling per stream.
-    pub max_output_bytes: u64,
+    pub max_output_bytes: WireUint,
     /// Requested concurrency ceiling.
-    pub max_concurrency: u64,
+    pub max_concurrency: WireUint,
     /// Exact workspace-relative result destination.
     pub result_path: String,
 }

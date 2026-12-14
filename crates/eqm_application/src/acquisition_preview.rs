@@ -5,7 +5,7 @@ use eqm_domain::{
     RunnerDefinition, RunnerProgram, Sha256Digest, TargetId, WorkingDirectoryTemplate,
 };
 use eqm_protocol::{
-    EvidenceSelectorDto, PlannedArgumentDto, PlannedEnvironmentDto, PlannedInvocationDto,
+    EvidenceSelectorDto, PlannedArgumentDto, PlannedEnvironmentDto, PlannedInvocationDto, WireUint,
 };
 use eqm_runner::{InvocationBindings, substitute_argv};
 use std::error::Error;
@@ -175,7 +175,7 @@ pub fn preview_invocation(
         selection: format!("{}:{}", input.binding, input.specification),
         target: input.target.to_string(),
         runner: input.runner.id().to_string(),
-        runner_revision: input.runner.revision().get(),
+        runner_revision: WireUint::new(input.runner.revision().get()),
         backend: input.runner.backend().to_string(),
         executable: executable.to_owned(),
         executable_digest: executable_digest.to_string(),
@@ -203,9 +203,9 @@ pub fn preview_invocation(
             .collect(),
         enforced_guarantees: Vec::new(),
         ambient_access_requires_approval: true,
-        timeout_ms: limits.timeout().get(),
-        max_output_bytes: limits.max_output_bytes().get(),
-        max_concurrency: limits.max_concurrency().get(),
+        timeout_ms: WireUint::new(limits.timeout().get()),
+        max_output_bytes: WireUint::new(limits.max_output_bytes().get()),
+        max_concurrency: WireUint::new(limits.max_concurrency().get()),
         result_path,
     })
 }

@@ -5,7 +5,9 @@
 //! and return explicit errors when the capability is missing or the request is
 //! not authorized.
 
+use crate::host_execution::LocalHostPolicy;
 use eqm_domain::Sha256Digest;
+use eqm_protocol::AcquisitionPreviewDto;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -21,6 +23,64 @@ impl AcquisitionRequest {
     #[must_use]
     pub const fn new(plan_digest: Sha256Digest) -> Self {
         Self { plan_digest }
+    }
+}
+
+/// An explicit operator grant for one reviewed plan under an exact native policy.
+/// The application receives this grant through its trusted execution boundary.
+/// Repository requests and read transports supply the preview only.
+#[derive(Clone, Debug)]
+pub struct LocalPlanApproval {
+    request: AcquisitionRequest,
+    host: LocalHostPolicy,
+}
+
+impl LocalPlanApproval {
+    /// Records an independently approved request and the policy in force at approval.
+    #[must_use]
+    pub fn new(request: AcquisitionRequest, host: &LocalHostPolicy) -> Self {
+        Self {
+            request,
+            host: host.clone(),
+        }
+    }
+
+    /// Requires the exact policy and a complete, freshly resolved plan.
+    pub fn verify(
+        &self,
+        host: &LocalHostPolicy,
+        candidate: &AcquisitionPreviewDto,
+    ) -> Result<(), AcquisitionError> {
+        if &self.host != host
+            || !candidate.unresolved.is_empty()
+            || candidate.invocations.is_empty()
+        {
+            return Err(AcquisitionError::Unauthorized);
+        }
+        let canonical = AcquisitionPreviewDto::new(
+            candidate
+                .workspace_digest
+                .parse()
+                .map_err(|_| AcquisitionError::Unauthorized)?,
+            candidate
+                .context_digest
+                .parse()
+                .map_err(|_| AcquisitionError::Unauthorized)?,
+            candidate.invocations.clone(),
+            Vec::new(),
+        )
+        .map_err(|_| AcquisitionError::Unauthorized)?;
+        let approved = self.request.plan_digest.to_string();
+        if &canonical != candidate
+            || canonical.plan_digest.as_deref() != Some(approved.as_str())
+            || canonical
+                .invocations
+                .windows(2)
+                .any(|pair| pair[0].selection == pair[1].selection)
+        {
+            return Err(AcquisitionError::Unauthorized);
+        }
+        Ok(())
     }
 }
 
@@ -147,4 +207,142 @@ pub trait EvidenceVerifier {
         &self,
         request: &VerificationRequest,
     ) -> Result<VerificationReport, VerificationError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eqm_protocol::{MAX_SAFE_INTEGER, PlannedInvocationDto, WireUint};
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    #[test]
+    fn exact_approval_rejects_each_changed_plan_axis() -> Result<(), Box<dyn Error>> {
+        let workspace = Sha256Digest::hash_content(b"workspace");
+        let context = Sha256Digest::hash_content(b"context");
+        let row = json!({
+            "selection": "binding.example:case",
+            "target": "mac",
+            "runner": "runner.example",
+            "runner_revision": 1,
+            "backend": "local",
+            "executable": "bin/runner",
+            "executable_digest": Sha256Digest::hash_content(b"program").to_string(),
+            "cwd": "app",
+            "argv": [{"kind": "literal", "value": "check"}],
+            "selector": {"kind": "test", "framework": "fixture", "suite": null, "test_id": "case"},
+            "expected_cases": ["case"],
+            "environment": {},
+            "secret_references": {},
+            "requested_guarantees": [],
+            "enforced_guarantees": [],
+            "ambient_access_requires_approval": true,
+            "timeout_ms": 30000,
+            "max_output_bytes": 1024,
+            "max_concurrency": 1,
+            "result_path": ".eqm/work/example/case/result.json"
+        });
+        let invocation: PlannedInvocationDto = serde_json::from_value(row.clone())?;
+        let preview =
+            AcquisitionPreviewDto::new(workspace, context, vec![invocation.clone()], Vec::new())?;
+        let request = AcquisitionRequest::new(
+            preview
+                .plan_digest
+                .as_deref()
+                .ok_or("fixture fingerprint")?
+                .parse()?,
+        );
+        let host = LocalHostPolicy {
+            workspace: PathBuf::from("/fixture"),
+            targets: BTreeSet::new(),
+            runners: BTreeMap::new(),
+            environment: BTreeSet::new(),
+            trusted_path: None,
+            allow_ambient_user_access: true,
+            allow_ambient_network: true,
+        };
+        let approval = LocalPlanApproval::new(request, &host);
+        approval.verify(&host, &preview)?;
+
+        let mut rewritten = serde_json::to_value(&preview)?;
+        for (field, replacement) in [
+            ("selection", json!("other:case")),
+            ("target", json!("other")),
+            ("runner", json!("runner.other")),
+            ("runner_revision", json!(2)),
+            ("backend", json!("container")),
+            ("executable", json!("bin/other")),
+            (
+                "executable_digest",
+                json!(Sha256Digest::hash_content(b"other").to_string()),
+            ),
+            ("cwd", json!("app/other")),
+            ("argv", json!([{"kind": "literal", "value": "other"}])),
+            (
+                "selector",
+                json!({"kind": "test", "framework": "fixture", "suite": null, "test_id": "other"}),
+            ),
+            ("expected_cases", json!(["other"])),
+            ("environment", json!({"PATH": {"kind": "trusted_path"}})),
+            ("secret_references", json!({"TOKEN": "secret://fake/test"})),
+            ("requested_guarantees", json!(["network_denied"])),
+            ("enforced_guarantees", json!(["isolated_process"])),
+            ("ambient_access_requires_approval", json!(false)),
+            ("timeout_ms", json!(30001)),
+            ("max_output_bytes", json!(1025)),
+            ("max_concurrency", json!(2)),
+            ("result_path", json!(".eqm/work/other/result.json")),
+        ] {
+            rewritten["invocations"][0][field] = replacement;
+            let edited: AcquisitionPreviewDto = serde_json::from_value(rewritten.clone())?;
+            assert_eq!(
+                approval.verify(&host, &edited),
+                Err(AcquisitionError::Unauthorized),
+                "{field}"
+            );
+            let rehashed =
+                AcquisitionPreviewDto::new(workspace, context, edited.invocations, Vec::new())?;
+            assert_eq!(
+                approval.verify(&host, &rehashed),
+                Err(AcquisitionError::Unauthorized),
+                "{field}"
+            );
+            rewritten["invocations"][0][field] = row.get(field).cloned().unwrap_or(Value::Null);
+        }
+        for (graph, selection) in [(context, context), (workspace, workspace)] {
+            let altered =
+                AcquisitionPreviewDto::new(graph, selection, vec![invocation.clone()], Vec::new())?;
+            assert_eq!(
+                approval.verify(&host, &altered),
+                Err(AcquisitionError::Unauthorized)
+            );
+        }
+        let mut different_host = host.clone();
+        different_host.workspace.push("other");
+        assert_eq!(
+            approval.verify(&different_host, &preview),
+            Err(AcquisitionError::Unauthorized)
+        );
+        let mut wide = invocation;
+        wide.max_output_bytes = WireUint::new(MAX_SAFE_INTEGER + 1);
+        let wide_preview =
+            AcquisitionPreviewDto::new(workspace, context, vec![wide.clone()], Vec::new())?;
+        let wide_request = AcquisitionRequest::new(
+            wide_preview
+                .plan_digest
+                .as_deref()
+                .ok_or("wide fixture fingerprint")?
+                .parse()?,
+        );
+        let wide_approval = LocalPlanApproval::new(wide_request, &host);
+        wide_approval.verify(&host, &wide_preview)?;
+        wide.max_output_bytes = WireUint::new(MAX_SAFE_INTEGER + 2);
+        let adjacent = AcquisitionPreviewDto::new(workspace, context, vec![wide], Vec::new())?;
+        assert_eq!(
+            wide_approval.verify(&host, &adjacent),
+            Err(AcquisitionError::Unauthorized)
+        );
+        Ok(())
+    }
 }

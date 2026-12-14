@@ -1,10 +1,11 @@
 //! Explicit bounded evidence runner execution and immutable result persistence.
 
-use super::{CommandExecution, diff, evaluation};
+use super::{CommandExecution, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use chrono::{DateTime, SecondsFormat, Utc};
+use eqm_application::acquisition::{AcquisitionError, LocalPlanApproval};
 use eqm_application::acquisition_preview::{
     AcquisitionPreviewInput, MAX_PREVIEW_INVOCATIONS, preview_invocation,
 };
@@ -23,19 +24,20 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::SystemTime;
 
 /// Executes selected executable evidence specifications or reports a dry-run plan.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
-    execute_with_host(parsed, start, None)
+    execute_with_host(parsed, start, None, None)
 }
 
 fn execute_with_host(
     parsed: ParsedCli,
     start: &Path,
     host: Option<&LocalHostPolicy>,
+    approval: Option<&LocalPlanApproval>,
 ) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
     let profiles = parsed.global.profiles.clone();
@@ -48,14 +50,11 @@ fn execute_with_host(
     if dry_run && affected {
         return Err("verify --dry-run --affected requires non-executing affected selection".into());
     }
-    if affected && parsed.global.baseline.is_none() {
-        return Err("verify --affected requires an exact baseline".into());
+    if affected {
+        return Err("verify --affected requires a resolved acquisition selection".into());
     }
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
-    if affected {
-        parsed_baseline(&session, start, &baseline_identity(&request)?)?;
-    }
     let (selection, obligations) =
         evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)?;
     let selected_profiles = profile_values(&selection)?;
@@ -88,16 +87,22 @@ fn execute_with_host(
             plan.push((binding, specification));
         }
     }
+    plan.sort_by_cached_key(|(binding, specification)| {
+        format!("{}:{}", binding.id(), specification.id())
+    });
+    let scenarios: BTreeSet<_> = scenarios.into_iter().collect();
+    let approval_workspace = session.approval_workspace_digest()?;
+    let context_digest = Sha256Digest::hash_content(&serde_json::to_vec(&(
+        "eqm:acquisition-context:v1",
+        approval_workspace.to_string(),
+        &selected_profiles,
+        policy,
+        scenarios,
+        unit,
+        target,
+        offline,
+    ))?);
     if dry_run {
-        let scenarios: BTreeSet<_> = scenarios.into_iter().collect();
-        let context_digest = Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&(
-            &selected_profiles,
-            policy,
-            scenarios,
-            unit,
-            target,
-            offline,
-        ))?);
         let preview = prepare_preview(&session, &plan, context_digest, offline)?;
         let exit_code = u8::from(!preview.unresolved.is_empty());
         let display = serde_json::to_string_pretty(&preview)?;
@@ -121,12 +126,28 @@ fn execute_with_host(
         report.payload.human = display;
         return Ok(report);
     }
+    if plan.is_empty() {
+        return render(
+            &session,
+            offline,
+            VerifyResultDto {
+                kind: CommandIdentity::Verify,
+                selection: BTreeSet::<String>::new(),
+                evidence_results: BTreeSet::<String>::new(),
+                summary: BTreeMap::new(),
+                plan: None,
+            },
+            0,
+            evaluation::scope_diagnostics(&obligations)?,
+        );
+    }
+    let host = host.ok_or(HostExecutionError::MissingAuthority)?;
+    if offline {
+        return Err("offline runner execution requires a network-enforced backend".into());
+    }
+    let candidate = prepare_preview(&session, &plan, context_digest, offline)?;
     let mut admitted = Vec::with_capacity(plan.len());
-    for (binding, specification) in plan {
-        let host = host.ok_or(HostExecutionError::MissingAuthority)?;
-        if offline {
-            return Err("offline runner execution requires a network-enforced backend".into());
-        }
+    for &(binding, specification) in &plan {
         let definition = selected_runner(&session, specification)?;
         let target_authority = session
             .finalized()
@@ -134,37 +155,77 @@ fn execute_with_host(
             .targets()
             .get(binding.target())
             .ok_or("binding target")?;
-        host.resolve(
+        let (resolved, _) = host.resolve(
             session.repository_root(),
             target_authority.root(),
             definition,
         )?;
+        let eqm_runner::ResolvedProgram::Repository { digest, .. } = resolved.program() else {
+            return Err(AcquisitionError::Unauthorized.into());
+        };
         admitted.push((
             binding,
             specification,
             definition,
             target_authority.root(),
-            host,
+            *digest,
         ));
+    }
+    approval
+        .ok_or(AcquisitionError::Unauthorized)?
+        .verify(host, &candidate)?;
+    let reviewed = candidate
+        .invocations
+        .iter()
+        .map(|invocation| (invocation.selection.as_str(), invocation))
+        .collect::<BTreeMap<_, _>>();
+    for (binding, specification, _, _, digest) in &admitted {
+        let selection = format!("{}:{}", binding.id(), specification.id());
+        if !reviewed
+            .get(selection.as_str())
+            .is_some_and(|invocation| invocation.executable_digest == digest.to_string())
+        {
+            return Err(AcquisitionError::Unauthorized.into());
+        }
     }
     let mut results = BTreeSet::new();
     let mut summary = BTreeMap::new();
     let mut failed = false;
     let mut trust_failed = false;
-    for (binding, specification, definition, target, host) in admitted {
-        // An earlier local process may have changed a later target directory.
+    for (binding, specification, definition, target, approved_program) in admitted {
+        // Earlier processes may have changed later runner inputs or the workspace.
         let (resolved, target_root) =
             host.resolve(session.repository_root(), target, definition)?;
+        let current = prepare(&request, start)?;
+        if current.approval_workspace_digest()? != approval_workspace
+            || current.repository_root() != session.repository_root()
+        {
+            return Err(AcquisitionError::Unauthorized.into());
+        }
+        let selection = format!("{}:{}", binding.id(), specification.id());
+        let approved = reviewed
+            .get(selection.as_str())
+            .ok_or(AcquisitionError::Unauthorized)?;
+        let fresh = prepare_preview(
+            &current,
+            &[(binding, specification)],
+            context_digest,
+            offline,
+        )?;
+        if fresh.invocations.len() != 1 || fresh.invocations.first() != Some(*approved) {
+            return Err(AcquisitionError::Unauthorized.into());
+        }
+        if !matches!(resolved.program(), eqm_runner::ResolvedProgram::Repository { digest, .. }
+            if *digest == approved_program)
+        {
+            return Err(AcquisitionError::Unauthorized.into());
+        }
         let runner_id = resolved.definition().id();
-        let work = work_directory(session.repository_root())?;
-        let result_file = tempfile::NamedTempFile::new_in(&work)?;
+        let result_file = stage_result(&host.workspace, &approved.result_path)?;
         let selector = specification.selector().ok_or("executable selector")?;
         let selector_json = serde_json::to_string(&EvidenceSelectorDto::from(selector))?;
-        let bindings = InvocationBindings::new(
-            target_root,
-            &selector_json,
-            result_file.path().to_path_buf(),
-        )?;
+        let bindings =
+            InvocationBindings::new(target_root, &selector_json, result_file.to_path_buf())?;
         let report = execute_local_process(
             &resolved,
             &bindings,
@@ -178,7 +239,7 @@ fn execute_with_host(
         if !matches!(report.outcome, eqm_runner::ExecutionOutcome::Succeeded) {
             return Err(format!("runner `{runner_id}` failed with {:?}", report.outcome).into());
         }
-        let normalized = read_test_result(&fs::read(result_file.path())?)?;
+        let normalized = read_test_result(&fs::read(&result_file)?)?;
         if normalized.selector() != selector {
             return Err("runner result selector mismatch".into());
         }
@@ -324,22 +385,6 @@ fn prepare_preview(
     )?)
 }
 
-fn baseline_identity(request: &SessionRequest) -> Result<String, Box<dyn Error>> {
-    request
-        .global
-        .baseline
-        .clone()
-        .ok_or_else(|| "verify --affected requires an exact baseline".into())
-}
-
-fn parsed_baseline(
-    session: &PreparedSession,
-    start: &Path,
-    identity: &str,
-) -> Result<PreparedSession, Box<dyn Error>> {
-    diff::prepare_identity(identity, session, start)
-}
-
 fn evidence_bytes(
     session: &PreparedSession,
     binding: &eqm_domain::Binding,
@@ -441,20 +486,37 @@ fn profile_values(
     Ok(values)
 }
 
-fn work_directory(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
-    let generated = root.join(".eqm");
-    let work = generated.join("work");
-    for dir in [&generated, &work] {
-        match fs::create_dir(dir) {
+fn stage_result(root: &Path, approved_path: &str) -> Result<tempfile::TempPath, Box<dyn Error>> {
+    let relative = eqm_domain::RepoPath::new(approved_path)?;
+    let relative = Path::new(relative.as_str());
+    let parent = relative
+        .parent()
+        .ok_or("approved result has no directory")?;
+    if !parent.starts_with(".eqm/work") {
+        return Err(AcquisitionError::Unauthorized.into());
+    }
+    let mut directory = root.to_path_buf();
+    for component in parent.components() {
+        directory.push(component.as_os_str());
+        match fs::create_dir(&directory) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        if !fs::symlink_metadata(dir)?.is_dir() {
+        if !fs::symlink_metadata(&directory)?.is_dir() {
             return Err("unsafe generated work directory".into());
         }
     }
-    Ok(work)
+    let path = root.join(relative);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(&path)?;
+    Ok(tempfile::TempPath::try_from_path(path)?)
 }
 
 fn repository_identity(root: &Path) -> Result<String, Box<dyn Error>> {
@@ -810,6 +872,102 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn fixture_approval<'a>(
+        args: impl IntoIterator<Item = &'a str>,
+        root: &Path,
+        host: &LocalHostPolicy,
+    ) -> Result<LocalPlanApproval, Box<dyn Error>> {
+        let ParseOutcome::Run(parsed) = parse(args.into_iter().chain(["--dry-run"]))? else {
+            return Err("unexpected help".into());
+        };
+        let preview = execute(parsed, root)?;
+        let digest = preview.payload.json["result"]["plan"]["plan_digest"]
+            .as_str()
+            .ok_or("fixture preview is unresolved")?
+            .parse()?;
+        Ok(LocalPlanApproval::new(
+            eqm_application::acquisition::AcquisitionRequest::new(digest),
+            host,
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_fingerprints_distinguish_large_binding_and_profile_revisions()
+    -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        let configuration = root.join("eqm.toml");
+        let v1 = fs::read_to_string(&configuration)?
+            .replace(
+                "schemas/v2/manifest/workspace",
+                "schemas/v1/manifest/workspace",
+            )
+            .replace(
+                "\"eqm/contracts/**/*.toml\"",
+                "\"eqm/contracts/auth.*.toml\", \"eqm/contracts/account.create.toml\"",
+            );
+        fs::write(configuration, v1)?;
+        let executable = root.join("apps/android/gradlew");
+        fs::create_dir_all(executable.parent().ok_or("fixture program parent")?)?;
+        fs::write(&executable, b"#!/bin/sh\nexit 82\n")?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        let preview = |profile: &str| -> Result<AcquisitionPreviewDto, Box<dyn Error>> {
+            let ParseOutcome::Run(parsed) = parse([
+                "--profile",
+                profile,
+                "verify",
+                "--dry-run",
+                "--target",
+                "android",
+            ])?
+            else {
+                return Err("unexpected help".into());
+            };
+            let execution = execute(parsed, root)?;
+            assert_eq!(execution.exit_code, 0);
+            Ok(serde_json::from_value(
+                execution.payload.json["result"]["plan"].clone(),
+            )?)
+        };
+        let binding = root.join("eqm/bindings/android.auth_signup.toml");
+        let original = fs::read_to_string(&binding)?;
+        fs::write(
+            &binding,
+            original.replace("revision = 1", "revision = 9007199254740992"),
+        )?;
+        let first = preview("audience.default")?;
+        fs::write(
+            &binding,
+            original.replace("revision = 1", "revision = 9007199254740993"),
+        )?;
+        let second = preview("audience.default")?;
+        assert_eq!(first.workspace_digest, second.workspace_digest);
+        assert_ne!(first.context_digest, second.context_digest);
+        assert_ne!(first.plan_digest, second.plan_digest);
+        fs::write(&binding, original)?;
+
+        let profile = root.join("eqm/profiles/audience.default.toml");
+        let original = fs::read_to_string(&profile)?;
+        fs::write(
+            profile,
+            original.replace("revision = 1", "revision = 9007199254740992"),
+        )?;
+        fs::write(
+            root.join("eqm/profiles/audience.next.toml"),
+            original.replace("revision = 1", "revision = 9007199254740993"),
+        )?;
+        let first = preview("audience.default@9007199254740992")?;
+        let second = preview("audience.default@9007199254740993")?;
+        assert_eq!(first.workspace_digest, second.workspace_digest);
+        assert_ne!(first.context_digest, second.context_digest);
+        assert_ne!(first.plan_digest, second.plan_digest);
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn runner_authority_binds_independently_approved_executable_bytes() -> Result<(), Box<dyn Error>>
     {
@@ -942,11 +1100,17 @@ mod tests {
         fs::write(
             &script,
             r##"#!/bin/sh
+printf 'android\n' >> ../execution-order || exit 1
+if [ -f ../inject-manifest-replacement ]; then
+    /bin/cp ../changed-runner.toml ../../eqm/runners/runner.ios.toml || exit 1
+    /usr/bin/touch ../first-edited-manifest || exit 1
+fi
 if [ -f ../inject-path-replacement ]; then
     /bin/mv ../ios ../unapproved || exit 1
     /bin/ln -s unapproved ../ios || exit 1
     /usr/bin/touch ../first-replaced || exit 1
 fi
+printf '%s' "$5" > ../observed-result-path || exit 1
 /bin/cat > "$5" <<'JSON'
 {"schema":"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/test-result.schema.json","selector":{"kind":"test","framework":"junit","test_id":"signupIdentifierDefaultsToEmail","suite":null},"attempts":[{"number":1,"outcome":"passed","started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","message":null}],"counts":{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0},"started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","attachments":[]}
 JSON
@@ -955,7 +1119,13 @@ JSON
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
         let second_script = root.join("apps/ios/bin/run-xctest");
         fs::create_dir_all(second_script.parent().ok_or("runner parent")?)?;
-        let second_bytes = b"#!/bin/sh\n/usr/bin/touch ../second-started\nexit 1\n";
+        let second_bytes = br##"#!/bin/sh
+printf 'ios\n' >> ../execution-order || exit 1
+/usr/bin/touch ../second-started || exit 1
+/bin/cat > "$6" <<'JSON'
+{"schema":"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/test-result.schema.json","selector":{"kind":"test","framework":"xctest","test_id":"testSignupIdentifierDefaultsToEmail","suite":null},"attempts":[{"number":1,"outcome":"passed","started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","message":null}],"counts":{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0},"started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","attachments":[]}
+JSON
+"##;
         fs::write(&second_script, second_bytes)?;
         fs::set_permissions(&second_script, fs::Permissions::from_mode(0o700))?;
         git(root, &["init", "-q"])?;
@@ -1006,14 +1176,14 @@ JSON
             "apps/android",
             "runner.android",
             "apps/android/gradlew",
-            &fs::read(script)?,
+            &fs::read(&script)?,
         )?;
         host.trusted_path = Some("/bin:relative".into());
         let ParseOutcome::Run(untrusted) = parse(args)? else {
             return Err("unexpected help".into());
         };
         assert!(
-            matches!(execute_with_host(untrusted, root, Some(&host)), Err(error) if matches!(error.downcast_ref::<HostExecutionError>(), Some(HostExecutionError::EnvironmentDenied)))
+            matches!(execute_with_host(untrusted, root, Some(&host), None), Err(error) if matches!(error.downcast_ref::<HostExecutionError>(), Some(HostExecutionError::EnvironmentDenied)))
         );
         assert!(!root.join(".eqm").exists());
         host.trusted_path = Some("/usr/bin:/bin".into());
@@ -1021,15 +1191,61 @@ JSON
             return Err("unexpected help".into());
         };
         assert!(
-            matches!(execute_with_host(offline, root, Some(&host)), Err(error) if error.to_string().contains("network-enforced backend"))
+            matches!(execute_with_host(offline, root, Some(&host), None), Err(error) if error.to_string().contains("network-enforced backend"))
         );
         assert!(!root.join(".eqm").exists());
-        let execution = execute_with_host(parsed, root, Some(&host))?;
+        let approval = fixture_approval(args, root, &host)?;
+        let denied = |args: &[&str],
+                      authority: &LocalHostPolicy,
+                      grant: Option<&LocalPlanApproval>|
+         -> Result<(), Box<dyn Error>> {
+            let ParseOutcome::Run(request) = parse(args.iter().copied())? else {
+                return Err("unexpected help".into());
+            };
+            let error = execute_with_host(request, root, Some(authority), grant)
+                .err()
+                .ok_or("unapproved invocation ran")?;
+            assert_eq!(
+                error.downcast_ref::<AcquisitionError>(),
+                Some(&AcquisitionError::Unauthorized)
+            );
+            assert!(!root.join(".eqm").exists());
+            assert!(!root.join("apps/observed-result-path").exists());
+            Ok(())
+        };
+        denied(&args, &host, None)?;
+        denied(&["verify", "--target", "android"], &host, Some(&approval))?;
+        let mut different_host = host.clone();
+        different_host.trusted_path = Some("/bin:/usr/bin".into());
+        denied(&args, &different_host, Some(&approval))?;
+
+        let manifest_path = root.join("eqm/runners/runner.android.toml");
+        let manifest = fs::read_to_string(&manifest_path)?;
+        fs::write(
+            &manifest_path,
+            manifest.replace("connectedCheck", "changedArgument"),
+        )?;
+        denied(&args, &host, Some(&approval))?;
+        fs::write(&manifest_path, &manifest)?;
+        let approved_program = fs::read(&script)?;
+        fs::write(&script, b"#!/bin/sh\nexit 29\n")?;
+        denied(&args, &host, Some(&approval))?;
+        fs::write(&script, approved_program)?;
+
+        let execution = execute_with_host(parsed, root, Some(&host), Some(&approval))?;
         assert_eq!(execution.exit_code, 7);
         let results = fs::read_dir(root.join(".eqm/results"))?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(results.len(), 1);
         let bytes = fs::read(results[0].path())?;
         assert!(EvidenceResultDto::from_json(&bytes).is_ok());
+        let approved_output = root
+            .canonicalize()?
+            .join(".eqm/work/binding.android.auth_signup/identifier_behavior/result.json");
+        assert_eq!(
+            fs::read_to_string(root.join("apps/observed-result-path"))?,
+            approved_output.to_str().ok_or("fixture output path")?
+        );
+        assert!(!approved_output.exists());
 
         let second = fixture_host(
             root,
@@ -1040,21 +1256,78 @@ JSON
         )?;
         host.targets.extend(second.targets);
         host.runners.extend(second.runners);
-        fs::write(root.join("apps/inject-path-replacement"), [])?;
-        let ParseOutcome::Run(batch) = parse([
+        let batch_args = [
             "verify",
             "--unit",
             "account.create.signup.identifier",
             "--format",
             "json",
             "--no-progress",
-        ])?
-        else {
-            return Err("unexpected help".into());
+        ];
+        let run_batch = |host: &LocalHostPolicy| -> Result<_, Box<dyn Error>> {
+            let batch_approval = fixture_approval(batch_args, root, host)?;
+            let ParseOutcome::Run(batch) = parse(batch_args)? else {
+                return Err("unexpected help".into());
+            };
+            execute_with_host(batch, root, Some(host), Some(&batch_approval))
         };
-        let error = execute_with_host(batch, root, Some(&host))
+        let launch_order = root.join("apps/execution-order");
+        fs::remove_file(&launch_order)?;
+        let mut stale_host = host.clone();
+        let ios = stale_host
+            .runners
+            .get_mut(&eqm_domain::RunnerId::new("runner.ios")?)
+            .ok_or("iOS authority")?;
+        let program = ios
+            .repository_programs
+            .get_mut(&eqm_domain::RepoPath::new("apps/ios/bin/run-xctest")?)
+            .ok_or("iOS executable")?;
+        *program = Sha256Digest::hash_content(b"stale iOS executable");
+        let error = run_batch(&stale_host)
             .err()
-            .ok_or("stale target accepted")?;
+            .ok_or("later digest mismatch accepted")?;
+        assert_eq!(
+            error.downcast_ref::<AcquisitionError>(),
+            Some(&AcquisitionError::Unauthorized)
+        );
+        assert!(!launch_order.exists());
+
+        let ios_manifest = root.join("eqm/runners/runner.ios.toml");
+        let original_runner = fs::read_to_string(&ios_manifest)?;
+        fs::write(
+            root.join("apps/changed-runner.toml"),
+            original_runner.replace("Signup", "Altered"),
+        )?;
+        let manifest_switch = root.join("apps/inject-manifest-replacement");
+        fs::write(&manifest_switch, [])?;
+        let error = run_batch(&host)
+            .err()
+            .ok_or("later manifest substitution accepted")?;
+        assert_eq!(
+            error.downcast_ref::<AcquisitionError>(),
+            Some(&AcquisitionError::Unauthorized)
+        );
+        assert!(root.join("apps/first-edited-manifest").exists());
+        assert!(!root.join("apps/second-started").exists());
+        assert_eq!(fs::read_to_string(&launch_order)?, "android\n");
+        fs::remove_file(manifest_switch)?;
+        fs::write(ios_manifest, original_runner)?;
+
+        let ios_binding = root.join("eqm/bindings/ios.auth_signup.toml");
+        let original_binding = fs::read_to_string(&ios_binding)?;
+        fs::write(
+            &ios_binding,
+            original_binding.replace("binding.ios.auth_signup", "binding.android.auth_signup.ios"),
+        )?;
+        fs::remove_file(&launch_order)?;
+        let ordered = run_batch(&host)?;
+        assert_eq!(ordered.exit_code, 7);
+        assert_eq!(fs::read_to_string(&launch_order)?, "ios\nandroid\n");
+        fs::write(ios_binding, original_binding)?;
+        fs::remove_file(root.join("apps/second-started"))?;
+
+        fs::write(root.join("apps/inject-path-replacement"), [])?;
+        let error = run_batch(&host).err().ok_or("stale target accepted")?;
         assert!(
             matches!(
                 error.downcast_ref::<HostExecutionError>(),
@@ -1064,7 +1337,8 @@ JSON
         );
         assert!(root.join("apps/first-replaced").is_file());
         assert!(!root.join("apps/second-started").exists());
-        assert!(fs::read_dir(root.join(".eqm/work"))?.next().is_none());
+        assert!(!approved_output.exists());
+        assert!(!root.join(".eqm/work/binding.ios.auth_signup").exists());
         Ok(())
     }
 

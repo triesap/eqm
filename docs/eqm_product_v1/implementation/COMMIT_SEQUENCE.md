@@ -938,6 +938,13 @@ digest. A complete preview binds the workspace and selection context and
 still requires separate operator approval. Reserve actual execution and
 staging of the selected output for the owning execution steps.
 
+**DEV-036 S099 allocation:** Check an explicit independent operator grant
+against the freshly prepared native plan and the exact host policy in force
+when approved. Reject fingerprint, workspace, host, executable and argument
+substitutions before launch. Use the approved output coordinates. Keep operator
+configuration, secret providers, immutable worker mounts and bounded result-file
+ingress at their existing owning steps.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its

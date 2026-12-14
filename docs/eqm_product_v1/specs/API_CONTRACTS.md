@@ -34,6 +34,18 @@ can enter a complete preview. Unresolved rows produce a failing result and
 omit the plan identity. A complete identity is a preview fingerprint for
 separate approval. The preview creates no work directory or runner output.
 
+## Local plan approval (S099)
+
+The trusted execution caller supplies explicit approval of an exact preview
+fingerprint and the independent host policy used at approval. The application
+recomputes the fingerprint from the current workspace, selection and typed
+invocations. It checks the whole batch against the operator's executable
+identities before staging. Approval preserves exact revision and limit integers
+and covers invocation order. Before each launch it checks the current workspace,
+host admission and invocation again, and uses the approved result destination.
+Preview callers receive the fingerprint for review. Operator policy and
+approval are supplied through the separate execution boundary.
+
 ## Validated evidence conversion (S059)
 
 S059 exposes `eqm_application::admit_evidence_bytes` for exact bounded v2 bytes

@@ -32,7 +32,7 @@ pub(crate) fn native_environment_source_allowed(
 /// This boundary admits ordinary local processes using the current user's OS
 /// permissions and network access. An isolation guarantee must come from a
 /// backend that can actually enforce it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalHostPolicy {
     /// Exact canonical workspace authorized by the operator.
     pub workspace: PathBuf,
