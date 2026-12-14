@@ -10,7 +10,7 @@ use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -141,28 +141,26 @@ pub fn execute_local_process(
             .ok_or(LocalExecutionError::SecretMismatch)?;
         command.env(binding.name().as_str(), value.as_ref());
     }
-    configure_process_group(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|_| LocalExecutionError::SpawnFailed)?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or(LocalExecutionError::PipeUnavailable)?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or(LocalExecutionError::PipeUnavailable)?;
     let cap = usize::try_from(runner.definition().limits().max_output_bytes().get())
         .map_err(|_| LocalExecutionError::OutputLimitInvalid)?;
-    let stdout_reader = thread::spawn(move || read_bounded(stdout, cap));
-    let stderr_reader = thread::spawn(move || read_bounded(stderr, cap));
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(
             runner.definition().limits().timeout().get(),
         ))
         .ok_or(LocalExecutionError::TimeoutInvalid)?;
+    configure_process_group(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|_| LocalExecutionError::SpawnFailed)?;
+    let output = OutputReaders::start(&mut child, cap, cap)?;
     let (status, forced) = loop {
+        if output.exceeded() {
+            terminate_process_tree(&mut child);
+            break (
+                child.wait().ok(),
+                Some(ExecutionOutcome::OutputLimitExceeded),
+            );
+        }
         if context.cancellation.is_cancelled() {
             terminate_process_tree(&mut child);
             break (child.wait().ok(), Some(ExecutionOutcome::Cancelled));
@@ -180,8 +178,7 @@ pub fn execute_local_process(
             }
         }
     };
-    let stdout = join_reader(stdout_reader)?;
-    let stderr = join_reader(stderr_reader)?;
+    let (stdout, stderr) = output.collect()?;
     let output_truncated = stdout.truncated || stderr.truncated;
     let outcome = if output_truncated {
         ExecutionOutcome::OutputLimitExceeded
@@ -223,7 +220,7 @@ pub(crate) fn configure_process_group(command: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn configure_process_group(_command: &mut Command) {}
 
-pub(crate) fn terminate_process_tree(child: &mut std::process::Child) {
+pub(crate) fn terminate_process_tree(child: &mut Child) {
     #[cfg(unix)]
     {
         let group = format!("-{}", child.id());
@@ -244,46 +241,96 @@ pub(crate) struct BoundedOutput {
     pub(crate) truncated: bool,
 }
 
-pub(crate) fn read_bounded(mut reader: impl Read, cap: usize) -> io::Result<BoundedOutput> {
-    read_bounded_inner(&mut reader, cap, None)
+pub(crate) struct OutputReaders {
+    exceeded: Arc<AtomicBool>,
+    stdout: thread::JoinHandle<io::Result<BoundedOutput>>,
+    stderr: thread::JoinHandle<io::Result<BoundedOutput>>,
 }
 
-pub(crate) fn read_bounded_signaled(
+impl OutputReaders {
+    pub(crate) fn start(
+        child: &mut Child,
+        stdout_cap: usize,
+        stderr_cap: usize,
+    ) -> Result<Self, LocalExecutionError> {
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            terminate_process_tree(child);
+            let _ = child.wait();
+            return Err(LocalExecutionError::PipeUnavailable);
+        };
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let stdout = match start_reader(stdout, stdout_cap, &exceeded) {
+            Ok(reader) => reader,
+            Err(_) => {
+                terminate_process_tree(child);
+                let _ = child.wait();
+                return Err(LocalExecutionError::OutputReadFailed);
+            }
+        };
+        match start_reader(stderr, stderr_cap, &exceeded) {
+            Ok(stderr) => Ok(Self {
+                exceeded,
+                stdout,
+                stderr,
+            }),
+            Err(_) => {
+                terminate_process_tree(child);
+                let _ = child.wait();
+                let _ = join_reader(stdout);
+                Err(LocalExecutionError::OutputReadFailed)
+            }
+        }
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn collect(self) -> Result<(BoundedOutput, BoundedOutput), LocalExecutionError> {
+        let stdout = join_reader(self.stdout);
+        let stderr = join_reader(self.stderr);
+        Ok((stdout?, stderr?))
+    }
+}
+
+fn start_reader(
+    reader: impl Read + Send + 'static,
+    cap: usize,
+    exceeded: &Arc<AtomicBool>,
+) -> io::Result<thread::JoinHandle<io::Result<BoundedOutput>>> {
+    let exceeded = Arc::clone(exceeded);
+    thread::Builder::new().spawn(move || read_bounded(reader, cap, &exceeded))
+}
+
+fn read_bounded(
     mut reader: impl Read,
     cap: usize,
     exceeded: &AtomicBool,
 ) -> io::Result<BoundedOutput> {
-    read_bounded_inner(&mut reader, cap, Some(exceeded))
-}
-
-fn read_bounded_inner(
-    reader: &mut impl Read,
-    cap: usize,
-    exceeded: Option<&AtomicBool>,
-) -> io::Result<BoundedOutput> {
     let mut retained = Vec::with_capacity(cap.min(64 * 1024));
     let mut buffer = [0_u8; 8 * 1024];
-    let mut truncated = false;
     loop {
         let count = reader.read(&mut buffer)?;
         if count == 0 {
-            break;
+            return Ok(BoundedOutput {
+                bytes: retained,
+                truncated: false,
+            });
         }
         let remaining = cap.saturating_sub(retained.len());
         let kept = remaining.min(count);
         retained.extend_from_slice(&buffer[..kept]);
-        truncated |= kept < count;
-        if truncated && let Some(exceeded) = exceeded {
+        if kept < count {
             exceeded.store(true, Ordering::Release);
+            return Ok(BoundedOutput {
+                bytes: retained,
+                truncated: true,
+            });
         }
     }
-    Ok(BoundedOutput {
-        bytes: retained,
-        truncated,
-    })
 }
 
-pub(crate) fn join_reader(
+fn join_reader(
     handle: thread::JoinHandle<io::Result<BoundedOutput>>,
 ) -> Result<BoundedOutput, LocalExecutionError> {
     handle

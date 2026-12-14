@@ -17,7 +17,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn runner(
     program: &str,
@@ -180,6 +180,54 @@ fn cwd_escape_and_symlink_escape_fail_before_spawn() -> Result<(), Box<dyn Error
         ),
         Err(LocalExecutionError::PathEscape)
     );
+    Ok(())
+}
+
+#[test]
+fn either_output_cap_stops_and_reaps_local_worker_immediately() -> Result<(), Box<dyn Error>> {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, test_kill_process};
+
+    let root = tempfile::tempdir()?;
+    let invocation = bindings(root.path())?;
+    let pid_file = root.path().join("target/worker.pid");
+    for file_descriptor in [1, 2] {
+        let command = format!(
+            r#"printf '%s' "$$" > worker.pid; printf '%0130d' 0 >&{file_descriptor}; exec /bin/sleep 12"#
+        );
+        let runner = runner(
+            "/bin/sh",
+            vec![
+                ArgumentTemplate::Literal(SelectorText::new("-c")?),
+                ArgumentTemplate::Literal(SelectorText::new(command)?),
+            ],
+            20_000,
+            128,
+            Vec::new(),
+        )?;
+        let start = Instant::now();
+        let report = execute_local_process(
+            &runner,
+            &invocation,
+            &context(PathBuf::from("/"), BTreeMap::new()),
+        )?;
+        assert_eq!(report.outcome, ExecutionOutcome::OutputLimitExceeded);
+        assert!(start.elapsed() < Duration::from_secs(6));
+        assert!(report.output_truncated);
+        if file_descriptor == 1 {
+            assert_eq!(report.stdout.len(), 128);
+            assert!(report.stderr.is_empty());
+        } else {
+            assert!(report.stdout.is_empty());
+            assert_eq!(report.stderr.len(), 128);
+        }
+        let pid = fs::read_to_string(&pid_file)?.trim().parse()?;
+        assert_eq!(
+            test_kill_process(Pid::from_raw(pid).ok_or("invalid local worker pid")?),
+            Err(Errno::SRCH)
+        );
+        fs::remove_file(&pid_file)?;
+    }
     Ok(())
 }
 

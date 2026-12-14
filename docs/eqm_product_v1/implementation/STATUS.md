@@ -303,7 +303,12 @@ from retained streams and checked before evidence persistence. The owning and
 standard gates passed 418 and 1125 executions, respectively, followed by
 independent acceptance. See the [S103 runner inputs report](reports/S103.md).
 
-There are 103 numbered local acceptances. S104–S211 remain (108 unaccepted steps).
+S104 qualified prompt overflow termination on either output stream and supervised
+adapter input delivery on macOS arm64. The owning and standard gates passed
+55 and 1129 executions, respectively, followed by independent acceptance.
+See the [S104 overflow and input report](reports/S104.md).
+
+There are 104 numbered local acceptances. S105–S211 remain (107 unaccepted steps).
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

@@ -1,19 +1,15 @@
 //! Bounded digest-pinned JSON adapter invocation.
 
 use crate::CancellationToken;
-use crate::execution::{
-    configure_process_group, join_reader, read_bounded_signaled, terminate_process_tree,
-};
+use crate::execution::{OutputReaders, configure_process_group, terminate_process_tree};
 use eqm_domain::{AdapterDefinition, Sha256Digest};
 use eqm_protocol::{AdapterDtoError, AdapterRequestDto, AdapterResponseDto};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,6 +70,11 @@ pub fn invoke_adapter(
         return Err(AdapterInvocationError::PinMismatch);
     }
 
+    let output_cap = usize::try_from(definition.limits().max_output_bytes().get())
+        .map_err(|_| AdapterInvocationError::OutputLimit)?;
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(definition.limits().timeout().get()))
+        .ok_or(AdapterInvocationError::Timeout)?;
     let mut command = Command::new(&authority.executable);
     command
         .current_dir(target)
@@ -83,55 +84,51 @@ pub fn invoke_adapter(
         .stderr(Stdio::piped());
     configure_process_group(&mut command);
     let mut child = command.spawn().map_err(|_| AdapterInvocationError::Spawn)?;
-    let mut stdin = child.stdin.take().ok_or(AdapterInvocationError::Spawn)?;
-    stdin
-        .write_all(&request_bytes)
-        .map_err(|_| AdapterInvocationError::InputWrite)?;
-    drop(stdin);
-    let stdout = child.stdout.take().ok_or(AdapterInvocationError::Spawn)?;
-    let stderr = child.stderr.take().ok_or(AdapterInvocationError::Spawn)?;
-    let output_cap = usize::try_from(definition.limits().max_output_bytes().get())
-        .map_err(|_| AdapterInvocationError::OutputLimit)?;
-    let output_exceeded = Arc::new(AtomicBool::new(false));
-    let stdout_exceeded = Arc::clone(&output_exceeded);
-    let stderr_exceeded = Arc::clone(&output_exceeded);
-    let stdout_reader =
-        thread::spawn(move || read_bounded_signaled(stdout, output_cap, &stdout_exceeded));
-    let stderr_reader =
-        thread::spawn(move || read_bounded_signaled(stderr, MAX_ADAPTER_STDERR, &stderr_exceeded));
-    let deadline = Instant::now()
-        .checked_add(Duration::from_millis(definition.limits().timeout().get()))
-        .ok_or(AdapterInvocationError::Timeout)?;
+    let mut stdin = child.stdin.take();
+    if !stdin.as_ref().is_some_and(nonblocking_input) {
+        terminate_process_tree(&mut child);
+        let _ = child.wait();
+        return Err(AdapterInvocationError::InputWrite);
+    }
+    let output = OutputReaders::start(&mut child, output_cap, MAX_ADAPTER_STDERR)
+        .map_err(|_| AdapterInvocationError::OutputRead)?;
+    let mut pending = request_bytes.as_slice();
     let status = loop {
-        if output_exceeded.load(Ordering::Acquire) {
-            terminate_process_tree(&mut child);
-            let _ = child.wait();
-            let _ = join_reader(stdout_reader);
-            let _ = join_reader(stderr_reader);
-            return Err(AdapterInvocationError::OutputLimit);
+        if output.exceeded() {
+            break Err(AdapterInvocationError::OutputLimit);
         }
         if authority.cancellation.is_cancelled() {
-            terminate_process_tree(&mut child);
-            let _ = child.wait();
-            return Err(AdapterInvocationError::Cancelled);
+            break Err(AdapterInvocationError::Cancelled);
         }
         if Instant::now() >= deadline {
-            terminate_process_tree(&mut child);
-            let _ = child.wait();
-            return Err(AdapterInvocationError::Timeout);
+            break Err(AdapterInvocationError::Timeout);
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
-            Err(_) => {
-                terminate_process_tree(&mut child);
-                let _ = child.wait();
-                return Err(AdapterInvocationError::Wait);
+        if write_request_chunk(&mut stdin, &mut pending).is_err() {
+            break Err(AdapterInvocationError::InputWrite);
+        }
+        // Keep the child identity until delivery completes or fails. An early
+        // exit closes the input pipe and takes the same cleanup path as any
+        // other write failure. If another worker still owns the read end, the
+        // deadline and cancellation remain active.
+        if stdin.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(_) => break Err(AdapterInvocationError::Wait),
             }
         }
+        if wait_for_input_progress(stdin.as_ref()).is_err() {
+            break Err(AdapterInvocationError::InputWrite);
+        }
     };
-    let stdout = join_reader(stdout_reader).map_err(|_| AdapterInvocationError::OutputRead)?;
-    let stderr = join_reader(stderr_reader).map_err(|_| AdapterInvocationError::OutputRead)?;
+    drop(stdin);
+    if status.is_err() {
+        terminate_process_tree(&mut child);
+        let _ = child.wait();
+    }
+    let captured = output.collect();
+    let status = status?;
+    let (stdout, stderr) = captured.map_err(|_| AdapterInvocationError::OutputRead)?;
     if stdout.truncated || stderr.truncated {
         return Err(AdapterInvocationError::OutputLimit);
     }
@@ -144,6 +141,61 @@ pub fn invoke_adapter(
         .matches_request(request)
         .map_err(AdapterInvocationError::Response)?;
     Ok(response)
+}
+
+#[cfg(unix)]
+fn nonblocking_input(stdin: &ChildStdin) -> bool {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    fcntl_getfl(stdin)
+        .and_then(|flags| fcntl_setfl(stdin, flags | OFlags::NONBLOCK))
+        .is_ok()
+}
+
+#[cfg(not(unix))]
+fn nonblocking_input(_stdin: &ChildStdin) -> bool {
+    false
+}
+
+fn write_request_chunk(stdin: &mut Option<ChildStdin>, pending: &mut &[u8]) -> io::Result<()> {
+    let Some(writer) = stdin.as_mut() else {
+        return Ok(());
+    };
+    match writer.write(pending) {
+        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+        Ok(count) => *pending = &pending[count..],
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) => {}
+        Err(error) => return Err(error),
+    }
+    if pending.is_empty() {
+        *stdin = None;
+    }
+    Ok(())
+}
+
+fn wait_for_input_progress(stdin: Option<&ChildStdin>) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(stdin) = stdin {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use rustix::io::Errno;
+
+        let mut input = [PollFd::new(stdin, PollFlags::OUT)];
+        let interval = Timespec {
+            tv_sec: 0,
+            tv_nsec: 5_000_000,
+        };
+        return match poll(&mut input, Some(&interval)) {
+            Ok(_) | Err(Errno::INTR) => Ok(()),
+            Err(error) => Err(error.into()),
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = stdin;
+    thread::sleep(Duration::from_millis(5));
+    Ok(())
 }
 
 fn validate_request(
@@ -233,6 +285,14 @@ mod tests {
         executable: &Path,
         timeout_ms: u64,
     ) -> Result<AdapterDefinition, Box<dyn Error>> {
+        definition_fixture_with_limits(executable, timeout_ms, 1_024)
+    }
+
+    fn definition_fixture_with_limits(
+        executable: &Path,
+        timeout_ms: u64,
+        output_bytes: u64,
+    ) -> Result<AdapterDefinition, Box<dyn Error>> {
         Ok(AdapterDefinition::new(
             AdapterId::new("adapter.test")?,
             SelectorText::new("1.0.0")?,
@@ -243,7 +303,7 @@ mod tests {
             AdapterLimits::new(
                 eqm_domain::DurationMillis::new(timeout_ms)?,
                 eqm_domain::PositiveCount::new(4 * 1024 * 1024)?,
-                eqm_domain::PositiveCount::new(1_024)?,
+                eqm_domain::PositiveCount::new(output_bytes)?,
                 eqm_domain::PositiveCount::new(10)?,
                 eqm_domain::PositiveCount::new(8)?,
             )?,
@@ -291,6 +351,137 @@ mod tests {
             repository_root: repository.to_path_buf(),
             cancellation: CancellationToken::default(),
         }
+    }
+
+    fn large_request(definition: &AdapterDefinition, target: &Path) -> AdapterRequestDto {
+        let mut request = request_fixture(definition, target);
+        // This transport field makes the request larger than the native pipe
+        // capacity while remaining within the checked request byte limit.
+        request.request_id = "r".repeat(2 * 1024 * 1024);
+        request
+    }
+
+    fn assert_worker_reaped(target: &Path) -> Result<(), Box<dyn Error>> {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, test_kill_process};
+
+        let pid = fs::read_to_string(target.join("adapter.pid"))?
+            .trim()
+            .parse()?;
+        assert_eq!(
+            test_kill_process(Pid::from_raw(pid).ok_or("invalid adapter pid")?),
+            Err(Errno::SRCH)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn request_larger_than_pipe_arrives_after_early_output() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target");
+        fs::create_dir(&target)?;
+        let executable = script(
+            root.path(),
+            "/usr/bin/head -c 2097152 /dev/zero; /usr/bin/wc -c > delivered; exit 9",
+        )?;
+        let definition = definition_fixture_with_limits(&executable, 5_000, 3 * 1024 * 1024)?;
+        let request = large_request(&definition, &target);
+        let bytes = serde_json::to_vec(&request)?.len();
+        assert_eq!(
+            invoke_adapter(&definition, &request, &authority(executable, root.path())),
+            Err(AdapterInvocationError::NonzeroExit(Some(9)))
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("delivered"))?
+                .trim()
+                .parse::<usize>()?,
+            bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_request_delivery_obeys_deadline_and_cancellation() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target");
+        fs::create_dir(&target)?;
+        let executable = script(
+            root.path(),
+            r#"printf '%s' "$$" > adapter.pid
+/bin/dd bs=1 count=1 of=/dev/null 2>/dev/null
+: > started-reading
+exec /bin/sleep 12"#,
+        )?;
+
+        let definition = definition_fixture_with_timeout(&executable, 1_000)?;
+        let start = Instant::now();
+        assert_eq!(
+            invoke_adapter(
+                &definition,
+                &large_request(&definition, &target),
+                &authority(executable.clone(), root.path()),
+            ),
+            Err(AdapterInvocationError::Timeout)
+        );
+        assert!(start.elapsed() < Duration::from_secs(6));
+        assert!(target.join("started-reading").exists());
+        assert_worker_reaped(&target)?;
+        fs::remove_file(target.join("started-reading"))?;
+
+        let definition = definition_fixture(&executable)?;
+        let authority = authority(executable, root.path());
+        let cancellation = authority.cancellation.clone();
+        let ready = target.join("started-reading");
+        let start = Instant::now();
+        let signal = thread::spawn(move || {
+            while start.elapsed() < Duration::from_secs(6) {
+                if ready.exists() {
+                    cancellation.cancel();
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            cancellation.cancel();
+            false
+        });
+        let outcome = invoke_adapter(
+            &definition,
+            &large_request(&definition, &target),
+            &authority,
+        );
+        assert!(signal.join().map_err(|_| "cancellation fixture panicked")?);
+        assert_eq!(outcome, Err(AdapterInvocationError::Cancelled));
+        assert!(start.elapsed() < Duration::from_secs(6));
+        assert_worker_reaped(&target)?;
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_input_and_output_overflow_reap_workers() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target");
+        fs::create_dir(&target)?;
+        for (action, expected) in [
+            ("exec 0<&-", AdapterInvocationError::InputWrite),
+            ("exit 7", AdapterInvocationError::InputWrite),
+            ("printf '%01025d' 0", AdapterInvocationError::OutputLimit),
+        ] {
+            let executable = script(
+                root.path(),
+                &format!(r#"printf '%s' "$$" > adapter.pid; {action}; exec /bin/sleep 12"#),
+            )?;
+            let definition = definition_fixture(&executable)?;
+            let request = large_request(&definition, &target);
+            let start = Instant::now();
+            assert_eq!(
+                invoke_adapter(&definition, &request, &authority(executable, root.path())),
+                Err(expected)
+            );
+            assert!(start.elapsed() < Duration::from_secs(6));
+            assert_worker_reaped(&target)?;
+            fs::remove_file(target.join("adapter.pid"))?;
+        }
+        Ok(())
     }
 
     #[test]
