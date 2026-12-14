@@ -233,33 +233,31 @@ fn timeout_cancellation_and_output_flood_are_terminal() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn declared_secrets_are_redacted_from_retained_output() -> Result<(), Box<dyn Error>> {
+fn secret_bearing_invocations_retain_no_stream_bytes() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let name = EnvironmentName::new("TOKEN")?;
-    let runner = runner(
-        "/usr/bin/env",
-        Vec::new(),
-        1_000,
-        16_384,
-        vec![SecretBinding::new(
-            name.clone(),
-            SecretProviderRef::new("secret://vault/token")?,
-        )],
-    )?;
-    let report = execute_local_process(
-        &runner,
-        &bindings(root.path())?,
-        &context(
-            PathBuf::from("/"),
-            BTreeMap::from([(name, Box::from("sensitive-value"))]),
-        ),
-    )?;
-    let stdout = String::from_utf8(report.stdout)?;
-    let stderr = String::from_utf8(report.stderr)?;
-    assert!(!stdout.contains("sensitive-value"));
-    assert!(!stderr.contains("sensitive-value"));
-    assert!(!stdout.contains("secret://vault/token"));
-    assert!(!stderr.contains("secret://vault/token"));
-    assert!(stdout.contains("TOKEN=[REDACTED]"));
+    let secret = SecretBinding::new(
+        name.clone(),
+        SecretProviderRef::new("secret://vault/token")?,
+    );
+    let context = context(
+        PathBuf::from("/"),
+        BTreeMap::from([(name, Box::from("sensitive-value"))]),
+    );
+    let bindings = bindings(root.path())?;
+    for (cap, outcome) in [
+        (16_384, ExecutionOutcome::Succeeded),
+        (9, ExecutionOutcome::OutputLimitExceeded),
+    ] {
+        let runner = runner("/usr/bin/env", Vec::new(), 1_000, cap, vec![secret.clone()])?;
+        let report = execute_local_process(&runner, &bindings, &context)?;
+        assert_eq!(report.outcome, outcome);
+        assert_eq!(
+            report.output_truncated,
+            outcome == ExecutionOutcome::OutputLimitExceeded
+        );
+        assert!(report.stdout.is_empty());
+        assert!(report.stderr.is_empty());
+    }
     Ok(())
 }

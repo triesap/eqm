@@ -38,8 +38,12 @@ uses the normalized result byte ceiling. Decoding checks the exact approved
 selector before constructing the normalized attempts, and invalid results
 cannot enter evidence persistence. Cleanup atomically retires the result name
 through the confined directory handle without overwriting another entry.
-Retirement preserves the captured payload, including bytes visible through
-hard links. A racing replacement stays at the retirement name for recovery.
+Retirement preserves the captured payload for invocations without secrets,
+including bytes visible through hard links. For secret-bearing invocations,
+EQM clears the contents of its own staged inode through the original handle
+before retirement or evidence persistence. Its hard links see the same cleared
+file. A foreign replacement remains untouched. If a racing move captures it,
+it stays at the retirement name for recovery.
 
 Isolated worker preparation requires operator-approved source and output roots.
 It verifies a read-only source mount, the exact source-tree digest including
@@ -56,6 +60,12 @@ observations never authorize a clean source-tree claim.
 ## Environment and secrets
 
 Clear ambient environment; provide an operator-authorized host PATH and explicitly declared inputs, not a hardcoded Unix PATH on all systems. Resolve secret references through an explicit provider. Redact retained outputs and structured errors with bounded behavior, but do not claim redaction stops a malicious authorized process exfiltrating secrets. Avoid giving untrusted workers secrets at all. Logging, plans, reports and test fixtures must not include production credentials.
+
+The operator grants an exact runner, environment name, and provider reference
+within the reviewed local plan. The entire batch is admitted before provider
+lookup. Missing authorization or values prevent launch. Local evidence still
+has development trust. Secret-bearing runs suppress retained stream bytes and
+reject literal secret values in the normalized evidence payload or attachments.
 
 ## Resource limits (R42)
 

@@ -297,7 +297,13 @@ macOS arm64. Native development remains untrusted and rejects unavailable
 isolation. Owning and standard passed 329 and 1124 executions, respectively,
 followed by independent acceptance. See the [S102 worker roots report](reports/S102.md).
 
-There are 102 numbered local acceptances. S103–S211 remain (109 unaccepted steps).
+S103 qualified operator-approved environment inputs and exact secret references
+with a synthetic provider on macOS arm64. Secret-bearing output is excluded
+from retained streams and checked before evidence persistence. The owning and
+standard gates passed 418 and 1125 executions, respectively, followed by
+independent acceptance. See the [S103 runner inputs report](reports/S103.md).
+
+There are 103 numbered local acceptances. S104–S211 remain (108 unaccepted steps).
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

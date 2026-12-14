@@ -9,7 +9,7 @@ use eqm_application::acquisition::{AcquisitionError, LocalPlanApproval};
 use eqm_application::acquisition_preview::{
     AcquisitionPreviewInput, MAX_PREVIEW_INVOCATIONS, preview_invocation,
 };
-use eqm_application::host_execution::{HostExecutionError, LocalHostPolicy};
+use eqm_application::host_execution::{HostExecutionError, HostSecretProvider, LocalHostPolicy};
 use eqm_application::source::{DevelopmentSource, inspect_development_source};
 use eqm_domain::{AttemptAggregate, EvidenceKind, Sha256Digest, TrustLevel, UtcInstant};
 use eqm_manifest::confined::{ConfinedFile, ConfinedReadError};
@@ -32,7 +32,7 @@ use std::time::SystemTime;
 
 /// Executes selected executable evidence specifications or reports a dry-run plan.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
-    execute_with_host(parsed, start, None, None)
+    execute_with_host(parsed, start, None, None, None)
 }
 
 fn execute_with_host(
@@ -40,6 +40,7 @@ fn execute_with_host(
     start: &Path,
     host: Option<&LocalHostPolicy>,
     approval: Option<&LocalPlanApproval>,
+    secret_provider: Option<&dyn HostSecretProvider>,
 ) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
     let profiles = parsed.global.profiles.clone();
@@ -171,6 +172,7 @@ fn execute_with_host(
             definition,
             target_authority.root(),
             *digest,
+            resolved,
         ));
     }
     approval
@@ -181,7 +183,7 @@ fn execute_with_host(
         .iter()
         .map(|invocation| (invocation.selection.as_str(), invocation))
         .collect::<BTreeMap<_, _>>();
-    for (binding, specification, _, _, digest) in &admitted {
+    for (binding, specification, _, _, digest, _) in &admitted {
         let selection = format!("{}:{}", binding.id(), specification.id());
         if !reviewed
             .get(selection.as_str())
@@ -190,11 +192,17 @@ fn execute_with_host(
             return Err(AcquisitionError::Unauthorized.into());
         }
     }
+    let batch_secrets = admitted
+        .iter()
+        .map(|(_, _, _, _, _, runner)| host.resolve_secrets(runner, secret_provider))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut results = BTreeSet::new();
     let mut summary = BTreeMap::new();
     let mut failed = false;
     let mut trust_failed = false;
-    for (binding, specification, definition, target, approved_program) in admitted {
+    for ((binding, specification, definition, target, approved_program, _), secrets) in
+        admitted.into_iter().zip(batch_secrets)
+    {
         // Earlier processes may have changed later runner inputs or the workspace.
         let (resolved, target_root) =
             host.resolve(session.repository_root(), target, definition)?;
@@ -224,24 +232,28 @@ fn execute_with_host(
         }
         let runner_id = resolved.definition().id();
         let before = inspect_development_source(&host.workspace, &host.development_git)?;
-        let result_file = stage_result(&host.workspace, &approved.result_path)?;
+        let mut result_file =
+            stage_result(&host.workspace, &approved.result_path, !secrets.is_empty())?;
         let selector = specification.selector().ok_or("executable selector")?;
         let selector_json = serde_json::to_string(&EvidenceSelectorDto::from(selector))?;
         let bindings = InvocationBindings::new(target_root, &selector_json, result_file.path())?;
-        let report = execute_local_process(
-            &resolved,
-            &bindings,
-            &LocalExecutionContext {
-                workspace_root: session.repository_root().to_path_buf(),
-                trusted_path: host.trusted_path.clone().unwrap_or_default(),
-                secrets: BTreeMap::new(),
-                cancellation: CancellationToken::default(),
-            },
-        )?;
-        if !matches!(report.outcome, eqm_runner::ExecutionOutcome::Succeeded) {
-            return Err(format!("runner `{runner_id}` failed with {:?}", report.outcome).into());
-        }
-        let normalized = result_file.read(selector)?;
+        let context = LocalExecutionContext {
+            workspace_root: session.repository_root().to_path_buf(),
+            trusted_path: host.trusted_path.clone().unwrap_or_default(),
+            secrets,
+            cancellation: CancellationToken::default(),
+        };
+        let normalized = (|| -> Result<_, Box<dyn Error>> {
+            let report = execute_local_process(&resolved, &bindings, &context)?;
+            if !matches!(report.outcome, eqm_runner::ExecutionOutcome::Succeeded) {
+                return Err(
+                    format!("runner `{runner_id}` failed with {:?}", report.outcome).into(),
+                );
+            }
+            result_file.read(selector)
+        })();
+        result_file.clear_sensitive_contents()?;
+        let normalized = normalized?;
         let provenance = before.confirm(&inspect_development_source(
             &host.workspace,
             &host.development_git,
@@ -275,7 +287,7 @@ fn execute_with_host(
         };
         failed |= status != FacetStatusDto::Satisfied;
         *summary.entry(status).or_insert(0) += 1;
-        let bytes = evidence_bytes(
+        let evidence = evidence_value(
             &session,
             binding,
             specification,
@@ -284,6 +296,13 @@ fn execute_with_host(
             &normalized,
             &provenance,
         )?;
+        if context.secrets.values().any(|secret| {
+            contains_secret(&evidence["payload"], secret)
+                || contains_secret(&evidence["attachments"], secret)
+        }) {
+            return Err("runner result contains a configured secret".into());
+        }
+        let bytes = serde_json::to_vec(&evidence)?;
         let outcome = persist_evidence_result(session.repository_root(), &bytes)?;
         results.insert(outcome.digest.to_string());
     }
@@ -389,7 +408,7 @@ fn prepare_preview(
     )?)
 }
 
-fn evidence_bytes(
+fn evidence_value(
     session: &PreparedSession,
     binding: &eqm_domain::Binding,
     specification: &eqm_domain::EvidenceSpecification,
@@ -397,7 +416,7 @@ fn evidence_bytes(
     profiles: &[ProfileValueDto],
     normalized: &eqm_runner::NormalizedTestResult,
     provenance: &DevelopmentSource,
-) -> Result<Vec<u8>, Box<dyn Error>> {
+) -> Result<Value, Box<dyn Error>> {
     let repository = provenance.repository().as_str().to_owned();
     let source_commit = provenance.source_commit().as_str().to_owned();
     let coordinate = format!("{}:{}", binding.id(), specification.id());
@@ -475,7 +494,17 @@ fn evidence_bytes(
     let object = value.as_object_mut().ok_or("evidence object")?;
     object.insert("id".to_owned(), Value::String(digest.clone()));
     object.insert("result_digest".to_owned(), Value::String(digest));
-    Ok(serde_json::to_vec(&value)?)
+    Ok(value)
+}
+
+fn contains_secret(value: &Value, secret: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(secret),
+        Value::Number(number) => number.to_string().contains(secret),
+        Value::Array(values) => values.iter().any(|value| contains_secret(value, secret)),
+        Value::Object(fields) => fields.values().any(|value| contains_secret(value, secret)),
+        Value::Null | Value::Bool(_) => false,
+    }
 }
 
 fn profile_values(
@@ -500,11 +529,22 @@ struct StagedResult<'a> {
     root: &'a Path,
     relative: eqm_domain::RepoPath,
     owned: fs::File,
+    sensitive: bool,
 }
 
 impl StagedResult<'_> {
     fn path(&self) -> PathBuf {
         self.root.join(self.relative.as_str())
+    }
+
+    fn clear_sensitive_contents(&mut self) -> std::io::Result<()> {
+        if self.sensitive {
+            // Only discard contents of the fresh inode EQM created for this
+            // invocation. A substituted result at the name is foreign.
+            self.owned.set_len(0)?;
+            self.sensitive = false;
+        }
+        Ok(())
     }
 
     fn read(
@@ -529,6 +569,9 @@ impl StagedResult<'_> {
 
 impl Drop for StagedResult<'_> {
     fn drop(&mut self) {
+        if self.clear_sensitive_contents().is_err() {
+            return;
+        }
         // A worker-controlled replacement does not belong to this staging handle.
         if let Ok(file) = ConfinedFile::open(self.root, Path::new(self.relative.as_str())) {
             let _ = file.retire_owned(&self.owned);
@@ -539,6 +582,7 @@ impl Drop for StagedResult<'_> {
 fn stage_result<'a>(
     root: &'a Path,
     approved_path: &str,
+    sensitive: bool,
 ) -> Result<StagedResult<'a>, Box<dyn Error>> {
     let coordinate = eqm_domain::RepoPath::new(approved_path)?;
     let relative = Path::new(coordinate.as_str());
@@ -573,6 +617,7 @@ fn stage_result<'a>(
         root,
         relative: coordinate,
         owned,
+        sensitive,
     };
     ConfinedFile::open(root, Path::new(result.relative.as_str()))?
         .require_same_file(&result.owned)?;
@@ -911,6 +956,7 @@ mod tests {
             targets: BTreeSet::from([RepoPath::new(target)?]),
             runners: BTreeMap::from([(id, authority)]),
             environment: BTreeSet::from([EnvironmentName::new("PATH")?]),
+            secret_references: BTreeMap::new(),
             trusted_path: Some("/usr/bin:/bin".into()),
             allow_ambient_user_access: true,
             allow_ambient_network: true,
@@ -935,6 +981,226 @@ mod tests {
             eqm_application::acquisition::AcquisitionRequest::new(digest),
             host,
         ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reviewed_host_environment_and_secrets_are_explicit() -> Result<(), Box<dyn Error>> {
+        use eqm_domain::{EnvironmentName, RunnerId, SecretProviderRef};
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const AMBIENT: &str = "EQM_S103_AMBIENT_MARKER";
+        const CREDENTIAL: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        if std::env::var_os(AMBIENT).is_none() {
+            let module = module_path!().split_once("::").ok_or("test module")?.1;
+            let test = format!("{module}::reviewed_host_environment_and_secrets_are_explicit");
+            let child = Command::new(std::env::current_exe()?)
+                .args(["--exact", &test])
+                .env(AMBIENT, "present-in-parent")
+                .env("EQM_S103_TOKEN", "ambient-token")
+                .output()?;
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+            return Ok(());
+        }
+
+        struct FixtureProvider {
+            reference: SecretProviderRef,
+            calls: Cell<usize>,
+            value: Option<&'static str>,
+        }
+        impl HostSecretProvider for FixtureProvider {
+            fn resolve(&self, reference: &SecretProviderRef) -> Option<Box<str>> {
+                assert_eq!(reference, &self.reference);
+                self.calls.set(self.calls.get() + 1);
+                self.value.map(Box::from)
+            }
+        }
+
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        let runner_path = root.join("eqm/runners/runner.android.toml");
+        let base = fs::read_to_string(&runner_path)?;
+        let reference = SecretProviderRef::new("secret://fixture/eqm_token")?;
+        let path = "/eqm-fixture/native-tools:/usr/bin";
+        let configuration = format!(
+            r#"{base}
+[[environment]]
+name = "TZ"
+source = "utc_timezone"
+
+[[secrets]]
+name = "EQM_S103_TOKEN"
+provider = "{reference}"
+"#,
+            reference = reference.as_str()
+        );
+        fs::write(&runner_path, &configuration)?;
+        let program = "apps/android/gradlew";
+        fs::create_dir_all(root.join("apps/android"))?;
+        let bytes = br##"#!/bin/sh
+[ -z "${EQM_S103_AMBIENT_MARKER+x}" ] || exit 71
+[ "$PATH" = /eqm-fixture/native-tools:/usr/bin ] || exit 72
+[ "$TZ" = UTC ] || exit 73
+[ "$EQM_S103_TOKEN" = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ] || exit 74
+printf '%s' "$EQM_S103_TOKEN"
+printf '%s' "$EQM_S103_TOKEN" >&2
+message=null
+attachments='[]'
+if [ -f leak-message ]; then
+    message='"\u0030123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"'
+fi
+if [ -f leak-digest ]; then
+    attachments='[{"name":"fixture.txt","media_type":"text/plain","digest":"sha256:'"$EQM_S103_TOKEN"'","size":1}]'
+fi
+/bin/cat > "$5" <<JSON
+{"schema":"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/test-result.schema.json","selector":{"kind":"test","framework":"junit","test_id":"signupIdentifierDefaultsToEmail","suite":null},"attempts":[{"number":1,"outcome":"passed","started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","message":$message}],"counts":{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0},"started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","attachments":$attachments}
+JSON
+"##;
+        fs::write(root.join(program), bytes)?;
+        fs::set_permissions(root.join(program), fs::Permissions::from_mode(0o700))?;
+        initialize_fixture_git(root)?;
+
+        let runner = RunnerId::new("runner.android")?;
+        let token = EnvironmentName::new("EQM_S103_TOKEN")?;
+        let mut host = fixture_host(root, "apps/android", runner.as_str(), program, bytes)?;
+        host.trusted_path = Some(path.into());
+        host.secret_references.insert(
+            runner.clone(),
+            BTreeMap::from([(token.clone(), reference.clone())]),
+        );
+        let args = [
+            "verify",
+            "--target",
+            "android",
+            "--format",
+            "json",
+            "--no-progress",
+        ];
+        let parsed = |dry_run: bool| -> Result<_, Box<dyn Error>> {
+            let ParseOutcome::Run(parsed) =
+                parse(args.into_iter().chain(dry_run.then_some("--dry-run")))?
+            else {
+                return Err("unexpected help".into());
+            };
+            Ok(parsed)
+        };
+        let provider = FixtureProvider {
+            reference: reference.clone(),
+            calls: Cell::new(0),
+            value: Some(CREDENTIAL),
+        };
+        let preview = execute_with_host(parsed(true)?, root, Some(&host), None, Some(&provider))?;
+        assert_eq!(preview.exit_code, 0);
+        assert!(preview.payload.human.contains(reference.as_str()));
+        assert!(!preview.payload.human.contains(CREDENTIAL));
+        let denied = |host: &LocalHostPolicy,
+                      approval: Option<&LocalPlanApproval>,
+                      provider: Option<&dyn HostSecretProvider>,
+                      expected: HostExecutionError|
+         -> Result<(), Box<dyn Error>> {
+            let error = execute_with_host(parsed(false)?, root, Some(host), approval, provider)
+                .err()
+                .ok_or("disallowed worker ran")?;
+            assert_eq!(error.downcast_ref::<HostExecutionError>(), Some(&expected));
+            assert!(!root.join(".eqm").exists());
+            Ok(())
+        };
+        denied(
+            &host,
+            None,
+            Some(&provider),
+            HostExecutionError::EnvironmentDenied,
+        )?;
+        host.environment.insert(EnvironmentName::new("TZ")?);
+        let approval = fixture_approval(args, root, &host)?;
+        let mut other_host = host.clone();
+        other_host.secret_references.insert(
+            runner,
+            BTreeMap::from([(token, SecretProviderRef::new("secret://fixture/other")?)]),
+        );
+        denied(
+            &other_host,
+            Some(&approval),
+            Some(&provider),
+            HostExecutionError::SecretDenied,
+        )?;
+        let error = execute_with_host(parsed(false)?, root, Some(&host), None, Some(&provider))
+            .err()
+            .ok_or("unapproved worker ran")?;
+        assert_eq!(
+            error.downcast_ref::<AcquisitionError>(),
+            Some(&AcquisitionError::Unauthorized)
+        );
+        denied(
+            &host,
+            Some(&approval),
+            None,
+            HostExecutionError::SecretProviderUnavailable,
+        )?;
+        assert_eq!(provider.calls.get(), 0);
+        let missing = FixtureProvider {
+            reference,
+            calls: Cell::new(0),
+            value: None,
+        };
+        denied(
+            &host,
+            Some(&approval),
+            Some(&missing),
+            HostExecutionError::SecretUnavailable,
+        )?;
+        assert_eq!(missing.calls.get(), 1);
+        let execution = execute_with_host(
+            parsed(false)?,
+            root,
+            Some(&host),
+            Some(&approval),
+            Some(&provider),
+        )?;
+        assert_eq!(provider.calls.get(), 1);
+        assert_eq!(execution.exit_code, 7);
+        assert!(!execution.payload.human.contains(CREDENTIAL));
+        assert!(!execution.payload.json.to_string().contains(CREDENTIAL));
+        let results = fs::read_dir(root.join(".eqm/results"))?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(results.len(), 1);
+        let persisted = fs::read_to_string(results[0].path())?;
+        assert!(!persisted.contains(CREDENTIAL));
+
+        for trigger in ["leak-message", "leak-digest"] {
+            let marker = root.join("apps/android").join(trigger);
+            fs::write(&marker, [])?;
+            let error = execute_with_host(
+                parsed(false)?,
+                root,
+                Some(&host),
+                Some(&approval),
+                Some(&provider),
+            )
+            .err()
+            .ok_or("secret-bearing result was accepted")?;
+            assert_eq!(
+                error.to_string(),
+                "runner result contains a configured secret"
+            );
+            fs::remove_file(marker)?;
+        }
+        assert_eq!(fs::read_to_string(results[0].path())?, persisted);
+        assert_eq!(fs::read_dir(root.join(".eqm/results"))?.count(), 1);
+        let work = root.join(".eqm/work/binding.android.auth_signup/identifier_behavior");
+        let retired = fs::read_dir(work)?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(retired.len(), 3);
+        assert!(
+            retired
+                .iter()
+                .all(|file| fs::read(file.path()).is_ok_and(|bytes| bytes.is_empty()))
+        );
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -993,7 +1259,7 @@ mod tests {
             let ParseOutcome::Run(parsed) = parse(args)? else {
                 return Err("unexpected help".into());
             };
-            let error = execute_with_host(parsed, root, Some(&host), Some(&approval))
+            let error = execute_with_host(parsed, root, Some(&host), Some(&approval), None)
                 .err()
                 .ok_or("unsafe worker output accepted")?;
             let confinement = error.downcast_ref::<ConfinedReadError>();
@@ -1320,7 +1586,7 @@ JSON
             return Err("unexpected help".into());
         };
         assert!(
-            matches!(execute_with_host(untrusted, root, Some(&host), None), Err(error) if matches!(error.downcast_ref::<HostExecutionError>(), Some(HostExecutionError::EnvironmentDenied)))
+            matches!(execute_with_host(untrusted, root, Some(&host), None, None), Err(error) if matches!(error.downcast_ref::<HostExecutionError>(), Some(HostExecutionError::EnvironmentDenied)))
         );
         assert!(!root.join(".eqm").exists());
         host.trusted_path = Some("/usr/bin:/bin".into());
@@ -1328,7 +1594,7 @@ JSON
             return Err("unexpected help".into());
         };
         assert!(
-            matches!(execute_with_host(offline, root, Some(&host), None), Err(error) if error.to_string().contains("network-enforced backend"))
+            matches!(execute_with_host(offline, root, Some(&host), None, None), Err(error) if error.to_string().contains("network-enforced backend"))
         );
         assert!(!root.join(".eqm").exists());
         let approval = fixture_approval(args, root, &host)?;
@@ -1347,6 +1613,7 @@ JSON
             root,
             Some(&isolated_host),
             Some(&isolated_approval),
+            None,
         )
         .err()
         .ok_or("unsupported isolated worker ran")?;
@@ -1365,7 +1632,7 @@ JSON
             let ParseOutcome::Run(request) = parse(args.iter().copied())? else {
                 return Err("unexpected help".into());
             };
-            let error = execute_with_host(request, root, Some(authority), grant)
+            let error = execute_with_host(request, root, Some(authority), grant, None)
                 .err()
                 .ok_or("unapproved invocation ran")?;
             assert_eq!(
@@ -1395,7 +1662,7 @@ JSON
         denied(&args, &host, Some(&approval))?;
         fs::write(&script, approved_program)?;
 
-        let execution = execute_with_host(parsed, root, Some(&host), Some(&approval))?;
+        let execution = execute_with_host(parsed, root, Some(&host), Some(&approval), None)?;
         assert_eq!(execution.exit_code, 7);
         let results = fs::read_dir(root.join(".eqm/results"))?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(results.len(), 1);
@@ -1437,7 +1704,7 @@ JSON
             let ParseOutcome::Run(batch) = parse(batch_args)? else {
                 return Err("unexpected help".into());
             };
-            execute_with_host(batch, root, Some(host), Some(&batch_approval))
+            execute_with_host(batch, root, Some(host), Some(&batch_approval), None)
         };
         let launch_order = root.join("apps/execution-order");
         fs::remove_file(&launch_order)?;

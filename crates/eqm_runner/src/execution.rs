@@ -32,7 +32,6 @@ impl CancellationToken {
 }
 
 /// Trusted invocation data unavailable to authored manifests.
-#[derive(Clone, Debug)]
 pub struct LocalExecutionContext {
     /// Canonicalizable workspace root.
     pub workspace_root: PathBuf,
@@ -64,9 +63,9 @@ pub enum ExecutionOutcome {
 pub struct ExecutionReport {
     /// Terminal classification.
     pub outcome: ExecutionOutcome,
-    /// Bounded stdout prefix.
+    /// Bounded stdout prefix. Secret-bearing invocations retain no stream bytes.
     pub stdout: Vec<u8>,
-    /// Bounded stderr prefix with configured secret values redacted.
+    /// Bounded stderr prefix. Secret-bearing invocations retain no stream bytes.
     pub stderr: Vec<u8>,
     /// Whether either stream exceeded its cap.
     pub output_truncated: bool,
@@ -181,16 +180,8 @@ pub fn execute_local_process(
             }
         }
     };
-    let mut stdout = join_reader(stdout_reader)?;
-    let mut stderr = join_reader(stderr_reader)?;
-    redact(
-        &mut stdout.bytes,
-        context.secrets.values().map(AsRef::as_ref),
-    );
-    redact(
-        &mut stderr.bytes,
-        context.secrets.values().map(AsRef::as_ref),
-    );
+    let stdout = join_reader(stdout_reader)?;
+    let stderr = join_reader(stderr_reader)?;
     let output_truncated = stdout.truncated || stderr.truncated;
     let outcome = if output_truncated {
         ExecutionOutcome::OutputLimitExceeded
@@ -199,10 +190,17 @@ pub fn execute_local_process(
     } else {
         classify_status(status)
     };
+    let retain = |bytes: &[u8]| {
+        if context.secrets.is_empty() {
+            String::from_utf8_lossy(bytes).into_owned().into_bytes()
+        } else {
+            Vec::new()
+        }
+    };
     Ok(ExecutionReport {
         outcome,
-        stdout: stdout.bytes,
-        stderr: stderr.bytes,
+        stdout: retain(&stdout.bytes),
+        stderr: retain(&stderr.bytes),
         output_truncated,
     })
 }
@@ -292,14 +290,6 @@ pub(crate) fn join_reader(
         .join()
         .map_err(|_| LocalExecutionError::OutputReadFailed)?
         .map_err(|_| LocalExecutionError::OutputReadFailed)
-}
-
-fn redact<'a>(bytes: &mut Vec<u8>, secrets: impl Iterator<Item = &'a str>) {
-    let mut text = String::from_utf8_lossy(bytes).into_owned();
-    for secret in secrets.filter(|value| !value.is_empty()) {
-        text = text.replace(secret, "[REDACTED]");
-    }
-    *bytes = text.into_bytes();
 }
 
 fn classify_status(status: Option<ExitStatus>) -> ExecutionOutcome {

@@ -2,7 +2,7 @@
 
 use eqm_domain::{
     EnvironmentName, EnvironmentSource, RepoPath, RunnerBackend, RunnerDefinition, RunnerId,
-    RunnerProgram, WorkingDirectoryTemplate,
+    RunnerProgram, SecretProviderRef, WorkingDirectoryTemplate,
 };
 use eqm_runner::{
     ResolvedRunner, RunnerResolutionAuthority, RunnerResolutionError, resolve_runner,
@@ -36,6 +36,13 @@ pub enum WorkerProtection {
     Isolated,
 }
 
+/// An explicit provider configured by the operator outside the repository.
+pub trait HostSecretProvider {
+    /// Returns the value for this exact reference, or `None` when unavailable.
+    /// Providers keep values and backend diagnostics out of logs.
+    fn resolve(&self, reference: &SecretProviderRef) -> Option<Box<str>>;
+}
+
 /// Operator-supplied scope for the native local-process backend.
 ///
 /// This boundary admits ordinary local processes using the current user's OS
@@ -55,6 +62,8 @@ pub struct LocalHostPolicy {
     pub runners: BTreeMap<RunnerId, RunnerResolutionAuthority>,
     /// Names that the operator permits the request to populate.
     pub environment: BTreeSet<EnvironmentName>,
+    /// Exact secret references authorized per runner and environment name.
+    pub secret_references: BTreeMap<RunnerId, BTreeMap<EnvironmentName, SecretProviderRef>>,
     /// Fixed native search path, used only on explicit request.
     pub trusted_path: Option<Box<str>>,
     /// Authorization for the worker to inherit ordinary OS permissions.
@@ -80,9 +89,7 @@ impl LocalHostPolicy {
         if !self.allow_ambient_user_access || !self.allow_ambient_network {
             return Err(HostExecutionError::AmbientAccessDenied);
         }
-        if !definition.secrets().is_empty() {
-            return Err(HostExecutionError::SecretProviderUnavailable);
-        }
+        self.check_secret_references(definition)?;
         if definition.environment().iter().any(|(name, binding)| {
             let trusted_path_available =
                 !matches!(binding.source(), EnvironmentSource::TrustedPath)
@@ -132,6 +139,42 @@ impl LocalHostPolicy {
         Ok((runner, target_path))
     }
 
+    /// Retrieves the reviewed runner's inputs before staging or spawning.
+    pub fn resolve_secrets(
+        &self,
+        runner: &ResolvedRunner,
+        provider: Option<&dyn HostSecretProvider>,
+    ) -> Result<BTreeMap<EnvironmentName, Box<str>>, HostExecutionError> {
+        let definition = runner.definition();
+        self.check_secret_references(definition)?;
+        definition
+            .secrets()
+            .iter()
+            .map(|(name, binding)| {
+                let provider = provider.ok_or(HostExecutionError::SecretProviderUnavailable)?;
+                let value = provider
+                    .resolve(binding.provider())
+                    .filter(|value| !value.is_empty() && !value.contains('\0'))
+                    .ok_or(HostExecutionError::SecretUnavailable)?;
+                Ok((name.clone(), value))
+            })
+            .collect()
+    }
+
+    fn check_secret_references(
+        &self,
+        definition: &RunnerDefinition,
+    ) -> Result<(), HostExecutionError> {
+        let allowed = self.secret_references.get(definition.id());
+        if definition.secrets().iter().any(|(name, binding)| {
+            name.as_str() == "PATH"
+                || allowed.and_then(|references| references.get(name)) != Some(binding.provider())
+        }) {
+            return Err(HostExecutionError::SecretDenied);
+        }
+        Ok(())
+    }
+
     fn approved_directory(
         &self,
         workspace: &Path,
@@ -169,8 +212,12 @@ pub enum HostExecutionError {
     AmbientAccessDenied,
     /// A requested environment binding is outside the host policy.
     EnvironmentDenied,
+    /// The runner, name, and reference lack exact authorization.
+    SecretDenied,
     /// No approved secret provider is wired into this admission boundary.
     SecretProviderUnavailable,
+    /// The provider returned no usable value for an authorized reference.
+    SecretUnavailable,
     /// The workspace, executable, or target path is outside the selected scope.
     PathDenied,
     /// Exact runner identity or resource authorization rejects the request.
@@ -193,7 +240,9 @@ impl Display for HostExecutionError {
                 f.write_str("local execution requires approval of ambient user and network access")
             }
             Self::EnvironmentDenied => f.write_str("runner environment is outside host policy"),
+            Self::SecretDenied => f.write_str("runner secret reference is outside host policy"),
             Self::SecretProviderUnavailable => f.write_str("runner secret provider is unavailable"),
+            Self::SecretUnavailable => f.write_str("runner secret value is unavailable"),
             Self::PathDenied => {
                 f.write_str("runner workspace, executable or target path is outside host policy")
             }

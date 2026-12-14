@@ -100,7 +100,12 @@ pub fn preview_invocation(
     }
     if input.runner.environment().iter().any(|(name, binding)| {
         !crate::host_execution::native_environment_source_allowed(name, binding.source())
-    }) {
+    }) || input
+        .runner
+        .secrets()
+        .keys()
+        .any(|name| name.as_str() == "PATH")
+    {
         return Err(AcquisitionPreviewError::InvalidEnvironment);
     }
     let directory = format!(".eqm/work/{}/{}", input.binding, input.specification);

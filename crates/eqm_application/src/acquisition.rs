@@ -260,6 +260,7 @@ mod tests {
             targets: BTreeSet::new(),
             runners: BTreeMap::new(),
             environment: BTreeSet::new(),
+            secret_references: BTreeMap::new(),
             trusted_path: None,
             allow_ambient_user_access: true,
             allow_ambient_network: true,
