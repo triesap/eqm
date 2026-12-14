@@ -265,7 +265,12 @@ standard gates passed 274 and 1101 executions, respectively, and independent
 evidence review passed. EQM-P06 is accepted for its declared storage scope.
 See the [S096 storage fault report](reports/S096.md).
 
-There are 96 numbered local acceptances. S097–S211 remain (115 unaccepted steps).
+S097 plugged the CLI's self-authorized execution path and qualified explicit
+local host policy with disposable Mac fixtures. Runner and application tests
+passed 323 executions, and the standard gate passed 1101. Separate operator
+execution authority remains due at its owning gates. See the [S097 host admission report](reports/S097.md).
+
+There are 97 numbered local acceptances. S098–S211 remain (114 unaccepted steps).
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

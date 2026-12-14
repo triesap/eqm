@@ -917,6 +917,16 @@ fails bounded file validation. Record the actual fixture filesystem and
 linked runtime. These fixtures qualify process interruption; subsequent
 historical trust evaluation and production retention use their owning gates.
 
+**DEV-036 S097 allocation:** Admission takes independent runner authority and
+an explicit local host policy for canonical workspace and target paths,
+environment names, trusted PATH, and ambient user and network access. Reuse
+the resolver's exact backend, program digest, and resource ceilings. A local
+process cannot enforce stronger isolation. Deny requested secrets pending
+provider integration. The CLI requires this policy before allocating work
+or launching any selected runner. Synthetic fixtures supply authority through
+the same application boundary. Actual operator provider and plan approval
+wiring belong to their existing steps, including S099 and S103.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its

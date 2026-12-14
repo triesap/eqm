@@ -38,6 +38,7 @@ pub mod comparison;
 pub mod evaluation;
 pub mod evidence_conversion;
 pub mod expected_selection;
+pub mod host_execution;
 pub mod inventory;
 pub mod obligation_identity;
 pub mod provenance;

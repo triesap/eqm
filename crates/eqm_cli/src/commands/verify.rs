@@ -5,18 +5,16 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use chrono::{DateTime, SecondsFormat, Utc};
-use eqm_domain::{
-    AttemptAggregate, EvidenceKind, RunnerBackend, RunnerProgram, Sha256Digest, TrustLevel,
-    UtcInstant,
-};
+use eqm_application::host_execution::{HostExecutionError, LocalHostPolicy};
+use eqm_domain::{AttemptAggregate, EvidenceKind, Sha256Digest, TrustLevel, UtcInstant};
 use eqm_protocol::{
     AttachmentDto, CommandIdentity, EvaluationModeDto, EvidencePayloadDto, EvidenceResultDto,
     EvidenceSelectorDto, FacetStatusDto, InvocationContextDto, ProfileValueDto, ReportEnvelope,
     VerifyResultDto,
 };
 use eqm_runner::{
-    CancellationToken, InvocationBindings, LocalExecutionContext, RunnerResolutionAuthority,
-    execute_local_process, persist_evidence_result, read_test_result, resolve_runner,
+    CancellationToken, InvocationBindings, LocalExecutionContext, execute_local_process,
+    persist_evidence_result, read_test_result,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +26,14 @@ use std::time::SystemTime;
 
 /// Executes selected executable evidence specifications or reports a dry-run plan.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_with_host(parsed, start, None)
+}
+
+fn execute_with_host(
+    parsed: ParsedCli,
+    start: &Path,
+    host: Option<&LocalHostPolicy>,
+) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
     let profiles = parsed.global.profiles.clone();
     let scenarios = parsed.global.scenarios.clone();
@@ -88,12 +94,12 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             evaluation::scope_diagnostics(&obligations)?,
         );
     }
-    let work = work_directory(session.repository_root())?;
-    let mut results = BTreeSet::new();
-    let mut summary = BTreeMap::new();
-    let mut failed = false;
-    let mut trust_failed = false;
+    let mut admitted = Vec::with_capacity(plan.len());
     for (binding, specification) in plan {
+        let host = host.ok_or(HostExecutionError::MissingAuthority)?;
+        if offline {
+            return Err("offline runner execution requires a network-enforced backend".into());
+        }
         let runner_id = specification.runner().ok_or("executable runner")?;
         let definitions = session
             .finalized()
@@ -106,20 +112,35 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             return Err(format!("runner `{runner_id}` did not resolve uniquely").into());
         }
         let definition = definitions[0];
-        let resolved = resolve_runner(
-            definition,
-            &runner_authority(session.repository_root(), definition)?,
-        )?;
         let target_authority = session
             .finalized()
             .graph()
             .targets()
             .get(binding.target())
             .ok_or("binding target")?;
-        let target_root = session
-            .repository_root()
-            .join(target_authority.root().as_str())
-            .canonicalize()?;
+        host.resolve(
+            session.repository_root(),
+            target_authority.root(),
+            definition,
+        )?;
+        admitted.push((
+            binding,
+            specification,
+            definition,
+            target_authority.root(),
+            host,
+        ));
+    }
+    let mut results = BTreeSet::new();
+    let mut summary = BTreeMap::new();
+    let mut failed = false;
+    let mut trust_failed = false;
+    for (binding, specification, definition, target, host) in admitted {
+        // An earlier local process may have changed a later target directory.
+        let (resolved, target_root) =
+            host.resolve(session.repository_root(), target, definition)?;
+        let runner_id = resolved.definition().id();
+        let work = work_directory(session.repository_root())?;
         let result_file = tempfile::NamedTempFile::new_in(&work)?;
         let selector = specification.selector().ok_or("executable selector")?;
         let selector_json = serde_json::to_string(&EvidenceSelectorDto::from(selector))?;
@@ -133,7 +154,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             &bindings,
             &LocalExecutionContext {
                 workspace_root: session.repository_root().to_path_buf(),
-                trusted_path: "/usr/bin:/bin".into(),
+                trusted_path: host.trusted_path.clone().unwrap_or_default(),
                 secrets: BTreeMap::new(),
                 cancellation: CancellationToken::default(),
             },
@@ -220,37 +241,6 @@ fn parsed_baseline(
     identity: &str,
 ) -> Result<PreparedSession, Box<dyn Error>> {
     diff::prepare_identity(identity, session, start)
-}
-
-fn runner_authority(
-    root: &Path,
-    definition: &eqm_domain::RunnerDefinition,
-) -> Result<RunnerResolutionAuthority, Box<dyn Error>> {
-    let mut repository_programs = BTreeMap::new();
-    if let RunnerProgram::Repository(path) = definition.program() {
-        let absolute = root.join(path.as_str());
-        let metadata = fs::symlink_metadata(&absolute)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err("runner program must be a regular repository file".into());
-        }
-        repository_programs.insert(
-            path.clone(),
-            Sha256Digest::hash_content(&fs::read(absolute)?),
-        );
-    }
-    Ok(RunnerResolutionAuthority {
-        id: definition.id().clone(),
-        revision: definition.revision(),
-        backends: BTreeSet::from([RunnerBackend::Local]),
-        repository_programs,
-        backend_guarantees: BTreeMap::from([(
-            RunnerBackend::Local,
-            definition.guarantees().clone(),
-        )]),
-        maximum_timeout: definition.limits().timeout(),
-        maximum_output_bytes: definition.limits().max_output_bytes(),
-        maximum_concurrency: definition.limits().max_concurrency(),
-    })
 }
 
 fn evidence_bytes(
@@ -357,11 +347,15 @@ fn profile_values(
 fn work_directory(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let generated = root.join(".eqm");
     let work = generated.join("work");
-    fs::create_dir_all(&work)?;
-    if fs::symlink_metadata(&generated)?.file_type().is_symlink()
-        || fs::symlink_metadata(&work)?.file_type().is_symlink()
-    {
-        return Err("unsafe generated work directory".into());
+    for dir in [&generated, &work] {
+        match fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        if !fs::symlink_metadata(dir)?.is_dir() {
+            return Err("unsafe generated work directory".into());
+        }
     }
     Ok(work)
 }
@@ -468,12 +462,50 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn runner_authority_binds_actual_repository_bytes_before_and_after_replacement()
-    -> Result<(), Box<dyn Error>> {
+    fn fixture_host(
+        root: &Path,
+        target: &str,
+        runner: &str,
+        program: &str,
+        approved_bytes: &[u8],
+    ) -> Result<LocalHostPolicy, Box<dyn Error>> {
         use eqm_domain::{
-            ArgumentTemplate, DurationMillis, Extensions, PositiveCount, RepoPath, Revision,
-            RunnerBackend, RunnerDefinition, RunnerId, RunnerLimits, RunnerProgram,
+            DurationMillis, EnvironmentName, PositiveCount, RepoPath, Revision, RunnerBackend,
+            RunnerId,
+        };
+        let id = RunnerId::new(runner)?;
+        let authority = eqm_runner::RunnerResolutionAuthority {
+            id: id.clone(),
+            revision: Revision::new(1)?,
+            backends: BTreeSet::from([RunnerBackend::Local]),
+            repository_programs: BTreeMap::from([(
+                RepoPath::new(program)?,
+                Sha256Digest::hash_content(approved_bytes),
+            )]),
+            backend_guarantees: BTreeMap::new(),
+            maximum_timeout: DurationMillis::new(60_000)?,
+            maximum_output_bytes: PositiveCount::new(1_048_576)?,
+            maximum_concurrency: PositiveCount::ONE,
+        };
+        Ok(LocalHostPolicy {
+            workspace: root.canonicalize()?,
+            targets: BTreeSet::from([RepoPath::new(target)?]),
+            runners: BTreeMap::from([(id, authority)]),
+            environment: BTreeSet::from([EnvironmentName::new("PATH")?]),
+            trusted_path: Some("/usr/bin:/bin".into()),
+            allow_ambient_user_access: true,
+            allow_ambient_network: true,
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runner_authority_binds_independently_approved_executable_bytes() -> Result<(), Box<dyn Error>>
+    {
+        use eqm_domain::{
+            ArgumentTemplate, DurationMillis, EnvironmentBinding, EnvironmentName,
+            EnvironmentSource, Extensions, PositiveCount, RepoPath, Revision, RunnerBackend,
+            RunnerDefinition, RunnerId, RunnerLimits, RunnerProgram, SelectorText,
         };
 
         let directory = tempfile::tempdir()?;
@@ -482,38 +514,104 @@ mod tests {
         let absolute = root.join(relative);
         fs::create_dir_all(absolute.parent().ok_or("program parent")?)?;
         fs::write(&absolute, b"#!/bin/sh\nexit 0\n")?;
-        let definition = RunnerDefinition::new(
-            RunnerId::new("runner.tests")?,
-            Revision::new(1)?,
-            vec!["owner://team/platform".parse()?],
-            RunnerBackend::Local,
-            RunnerProgram::Repository(RepoPath::new(relative)?),
-            vec![ArgumentTemplate::SelectorJson],
-            None,
-            Vec::new(),
-            Vec::new(),
-            RunnerLimits::new(
-                DurationMillis::new(30_000)?,
-                PositiveCount::new(1_024)?,
+        let definition_for = |environment| -> Result<RunnerDefinition, Box<dyn Error>> {
+            Ok(RunnerDefinition::new(
+                RunnerId::new("runner.tests")?,
+                Revision::new(1)?,
+                vec!["owner://team/platform".parse()?],
+                RunnerBackend::Local,
+                RunnerProgram::Repository(RepoPath::new(relative)?),
+                vec![ArgumentTemplate::SelectorJson],
                 None,
-            )?,
-            Vec::new(),
-            Extensions::default(),
-        )?;
+                environment,
+                Vec::new(),
+                RunnerLimits::new(
+                    DurationMillis::new(30_000)?,
+                    PositiveCount::new(1_024)?,
+                    None,
+                )?,
+                Vec::new(),
+                Extensions::default(),
+            )?)
+        };
+        let definition = definition_for(Vec::new())?;
 
-        // Actual production acquisition plus resolution, holding the definition
-        // and authority context identical and replacing only the real bytes on
-        // disk between observations.
-        let first = resolve_runner(&definition, &runner_authority(root, &definition)?)?;
+        let mut host = fixture_host(
+            root,
+            "bin",
+            "runner.tests",
+            relative,
+            b"#!/bin/sh\nexit 0\n",
+        )?;
+        let target = RepoPath::new("bin")?;
+        let literal = definition_for(vec![EnvironmentBinding::new(
+            EnvironmentName::new("PATH")?,
+            EnvironmentSource::Literal(SelectorText::new("relative")?),
+        )?])?;
+        assert!(matches!(
+            host.resolve(root, &target, &literal),
+            Err(HostExecutionError::EnvironmentDenied)
+        ));
+        assert!(!root.join(".eqm").exists());
+        let (first, resolved_target) = host.resolve(root, &target, &definition)?;
+        let later = RepoPath::new("later")?;
+        fs::create_dir(root.join(later.as_str()))?;
+        host.targets.insert(later.clone());
+        host.resolve(root, &later, &definition)?;
+        fs::rename(root.join(later.as_str()), root.join("unapproved"))?;
+        std::os::unix::fs::symlink(root.join("unapproved"), root.join(later.as_str()))?;
+        assert!(matches!(
+            host.resolve(root, &later, &definition),
+            Err(HostExecutionError::PathDenied)
+        ));
         fs::write(&absolute, b"#!/bin/sh\nexit 1\n")?;
-        let second = resolve_runner(&definition, &runner_authority(root, &definition)?)?;
+        let bindings = InvocationBindings::new(resolved_target, "{}", root.join("fixture-result"))?;
+        let context = LocalExecutionContext {
+            workspace_root: root.to_path_buf(),
+            trusted_path: "".into(),
+            secrets: BTreeMap::new(),
+            cancellation: CancellationToken::default(),
+        };
+        assert!(matches!(
+            execute_local_process(&first, &bindings, &context),
+            Err(eqm_runner::LocalExecutionError::ProgramDigestMismatch)
+        ));
+        let (unchanged, _) = host.resolve(root, &target, &definition)?;
+        assert_eq!(first.identity_v2(), unchanged.identity_v2());
+        host = fixture_host(
+            root,
+            "bin",
+            "runner.tests",
+            relative,
+            b"#!/bin/sh\nexit 1\n",
+        )?;
+        let (second, _) = host.resolve(root, &target, &definition)?;
         assert_ne!(first.identity_v2(), second.identity_v2());
         assert_ne!(first.canonical_bytes(), second.canonical_bytes());
 
-        // A non-regular repository executable is refused by acquisition.
+        host.allow_ambient_network = false;
+        assert!(matches!(
+            host.resolve(root, &target, &definition),
+            Err(HostExecutionError::AmbientAccessDenied)
+        ));
+        host.allow_ambient_network = true;
+        let runner = host
+            .runners
+            .get_mut(definition.id())
+            .ok_or("fixture authority")?;
+        runner.maximum_timeout = DurationMillis::new(1)?;
+        assert!(matches!(
+            host.resolve(root, &target, &definition),
+            Err(HostExecutionError::Runner(
+                eqm_runner::RunnerResolutionError::TimeoutExceedsAuthority
+            ))
+        ));
         fs::remove_file(&absolute)?;
         std::os::unix::fs::symlink(root.join("missing"), &absolute)?;
-        assert!(runner_authority(root, &definition).is_err());
+        assert!(matches!(
+            host.resolve(root, &target, &definition),
+            Err(HostExecutionError::PathDenied)
+        ));
         Ok(())
     }
 
@@ -533,12 +631,22 @@ mod tests {
         fs::write(
             &script,
             r##"#!/bin/sh
+if [ -f ../inject-path-replacement ]; then
+    /bin/mv ../ios ../unapproved || exit 1
+    /bin/ln -s unapproved ../ios || exit 1
+    /usr/bin/touch ../first-replaced || exit 1
+fi
 /bin/cat > "$5" <<'JSON'
 {"schema":"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/test-result.schema.json","selector":{"kind":"test","framework":"junit","test_id":"signupIdentifierDefaultsToEmail","suite":null},"attempts":[{"number":1,"outcome":"passed","started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","message":null}],"counts":{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0},"started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","attachments":[]}
 JSON
 "##,
         )?;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let second_script = root.join("apps/ios/bin/run-xctest");
+        fs::create_dir_all(second_script.parent().ok_or("runner parent")?)?;
+        let second_bytes = b"#!/bin/sh\n/usr/bin/touch ../second-started\nexit 1\n";
+        fs::write(&second_script, second_bytes)?;
+        fs::set_permissions(&second_script, fs::Permissions::from_mode(0o700))?;
         git(root, &["init", "-q"])?;
         git(
             root,
@@ -562,7 +670,7 @@ JSON
                 "fixture",
             ],
         )?;
-        let ParseOutcome::Run(parsed) = parse([
+        let args = [
             "verify",
             "--unit",
             "account.create.signup.identifier",
@@ -571,16 +679,81 @@ JSON
             "--format",
             "json",
             "--no-progress",
-        ])?
-        else {
+        ];
+        let ParseOutcome::Run(parsed) = parse(args)? else {
             return Err("unexpected help".into());
         };
-        let execution = execute(parsed, root)?;
+        assert!(
+            matches!(execute(parsed, root), Err(error) if matches!(error.downcast_ref::<HostExecutionError>(), Some(HostExecutionError::MissingAuthority)))
+        );
+        assert!(!root.join(".eqm").exists());
+        let ParseOutcome::Run(parsed) = parse(args)? else {
+            return Err("unexpected help".into());
+        };
+        let mut host = fixture_host(
+            root,
+            "apps/android",
+            "runner.android",
+            "apps/android/gradlew",
+            &fs::read(script)?,
+        )?;
+        host.trusted_path = Some("/bin:relative".into());
+        let ParseOutcome::Run(untrusted) = parse(args)? else {
+            return Err("unexpected help".into());
+        };
+        assert!(
+            matches!(execute_with_host(untrusted, root, Some(&host)), Err(error) if matches!(error.downcast_ref::<HostExecutionError>(), Some(HostExecutionError::EnvironmentDenied)))
+        );
+        assert!(!root.join(".eqm").exists());
+        host.trusted_path = Some("/usr/bin:/bin".into());
+        let ParseOutcome::Run(offline) = parse(args.into_iter().chain(["--offline"]))? else {
+            return Err("unexpected help".into());
+        };
+        assert!(
+            matches!(execute_with_host(offline, root, Some(&host)), Err(error) if error.to_string().contains("network-enforced backend"))
+        );
+        assert!(!root.join(".eqm").exists());
+        let execution = execute_with_host(parsed, root, Some(&host))?;
         assert_eq!(execution.exit_code, 7);
         let results = fs::read_dir(root.join(".eqm/results"))?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(results.len(), 1);
         let bytes = fs::read(results[0].path())?;
         assert!(EvidenceResultDto::from_json(&bytes).is_ok());
+
+        let second = fixture_host(
+            root,
+            "apps/ios",
+            "runner.ios",
+            "apps/ios/bin/run-xctest",
+            second_bytes,
+        )?;
+        host.targets.extend(second.targets);
+        host.runners.extend(second.runners);
+        fs::write(root.join("apps/inject-path-replacement"), [])?;
+        let ParseOutcome::Run(batch) = parse([
+            "verify",
+            "--unit",
+            "account.create.signup.identifier",
+            "--format",
+            "json",
+            "--no-progress",
+        ])?
+        else {
+            return Err("unexpected help".into());
+        };
+        let error = execute_with_host(batch, root, Some(&host))
+            .err()
+            .ok_or("stale target accepted")?;
+        assert!(
+            matches!(
+                error.downcast_ref::<HostExecutionError>(),
+                Some(HostExecutionError::PathDenied)
+            ),
+            "{error}"
+        );
+        assert!(root.join("apps/first-replaced").is_file());
+        assert!(!root.join("apps/second-started").exists());
+        assert!(fs::read_dir(root.join(".eqm/work"))?.next().is_none());
         Ok(())
     }
 
