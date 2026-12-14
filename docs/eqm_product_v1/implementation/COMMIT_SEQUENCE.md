@@ -958,6 +958,14 @@ identifies that file through the bounded native reader. Reject substitutions,
 oversized or malformed payloads, and selector disagreement before committing
 evidence. Preserve foreign replacements and keep worker isolation at S102.
 
+**DEV-036 S102 allocation:** Verify operator-supplied immutable sources and
+separate writable staging before preparing an isolated worker. Require a
+read-only source mount, the exact content digest, disjoint protected roots,
+and independently enforceable runtime guarantees. Native ordinary processes
+remain explicitly untrusted development. Reject isolated native requests
+before launch and record dirty development provenance separately. Availability
+of a production isolated runtime remains an operator qualification input.
+
 **DEV-035 S089 allocation:** Add an index version 5 relation that records, for
 each committed reference, the typed evidence-specification digest and the
 typed selected-policy digest, which covers the profile selection, of its

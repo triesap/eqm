@@ -99,6 +99,26 @@ impl ConfinedFile {
         0
     }
 
+    /// Returns the kernel read-only flag for the opened file's mount.
+    pub fn mount_is_read_only(&self) -> Result<bool, ConfinedReadError> {
+        #[cfg(unix)]
+        {
+            native::mount_is_read_only(&self.native.file)
+        }
+        #[cfg(not(unix))]
+        Err(ConfinedReadError::UnsupportedHost)
+    }
+
+    /// Returns POSIX mode, owner, and group from the opened snapshot.
+    pub fn posix_identity(&self) -> Result<[u64; 3], ConfinedReadError> {
+        #[cfg(unix)]
+        {
+            Ok(self.native.posix_identity())
+        }
+        #[cfg(not(unix))]
+        Err(ConfinedReadError::UnsupportedHost)
+    }
+
     /// Checks that the opened name refers to an already owned file descriptor.
     pub fn require_same_file(&self, owned: &std::fs::File) -> Result<(), ConfinedReadError> {
         #[cfg(unix)]
@@ -174,10 +194,53 @@ pub fn list_confined(
     }
 }
 
+/// Returns the kernel read-only flag of a canonical directory opened without links.
+pub fn directory_mount_is_read_only(directory: &Path) -> Result<bool, ConfinedReadError> {
+    #[cfg(unix)]
+    {
+        native::directory_mount_is_read_only(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Err(ConfinedReadError::UnsupportedHost)
+    }
+}
+
+/// Checks current effective-user write and search access without creating a file.
+pub fn require_writable_directory(directory: &Path) -> Result<(), ConfinedReadError> {
+    #[cfg(unix)]
+    {
+        native::require_writable_directory(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Err(ConfinedReadError::UnsupportedHost)
+    }
+}
+
+/// Returns POSIX mode, owner, and group from a no-follow directory handle.
+pub fn directory_posix_identity(directory: &Path) -> Result<[u64; 3], ConfinedReadError> {
+    #[cfg(unix)]
+    {
+        native::directory_posix_identity(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Err(ConfinedReadError::UnsupportedHost)
+    }
+}
+
 #[cfg(unix)]
 mod native {
     use super::*;
-    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, open, openat, statat};
+    use rustix::fs::{Access, accessat};
+    use rustix::fs::{
+        AtFlags, Dir, FileType, Mode, OFlags, Stat, StatVfsMountFlags, fstat, fstatvfs, open,
+        openat, statat,
+    };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use rustix::fs::{RenameFlags, renameat_with};
     use rustix::io::Errno;
@@ -199,8 +262,57 @@ mod native {
 
     pub(super) struct Opened {
         path: PathBuf,
-        file: File,
+        pub(super) file: File,
         before: Stat,
+    }
+
+    pub(super) fn mount_is_read_only(file: &File) -> Result<bool, ConfinedReadError> {
+        Ok(fstatvfs(file)
+            .map_err(io_error)?
+            .f_flag
+            .contains(StatVfsMountFlags::RDONLY))
+    }
+
+    pub(super) fn directory_mount_is_read_only(
+        directory: &Path,
+    ) -> Result<bool, ConfinedReadError> {
+        let handle = directory_handle(directory)?;
+        if fs::canonicalize(directory).ok().as_deref() != Some(directory) {
+            return Err(ConfinedReadError::InvalidPath);
+        }
+        mount_is_read_only(&handle)
+    }
+
+    pub(super) fn require_writable_directory(directory: &Path) -> Result<(), ConfinedReadError> {
+        let handle = directory_handle(directory)?;
+        if fs::canonicalize(directory).ok().as_deref() != Some(directory) {
+            return Err(ConfinedReadError::InvalidPath);
+        }
+        accessat(
+            &handle,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .map_err(io_error)
+    }
+
+    pub(super) fn directory_posix_identity(
+        directory: &Path,
+    ) -> Result<[u64; 3], ConfinedReadError> {
+        let handle = directory_handle(directory)?;
+        if fs::canonicalize(directory).ok().as_deref() != Some(directory) {
+            return Err(ConfinedReadError::InvalidPath);
+        }
+        Ok(posix_identity(&fstat(handle).map_err(io_error)?))
+    }
+
+    fn posix_identity(metadata: &Stat) -> [u64; 3] {
+        [
+            u64::from(metadata.st_mode & 0o7777),
+            u64::from(metadata.st_uid),
+            u64::from(metadata.st_gid),
+        ]
     }
 
     impl Opened {
@@ -223,6 +335,10 @@ mod native {
 
         pub(super) fn is_executable(&self) -> bool {
             self.before.st_mode & 0o111 != 0
+        }
+
+        pub(super) fn posix_identity(&self) -> [u64; 3] {
+            posix_identity(&self.before)
         }
 
         pub(super) fn byte_len(&self) -> u64 {

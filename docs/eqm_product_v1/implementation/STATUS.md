@@ -292,7 +292,12 @@ and approved selector. The owning and standard gates passed 412 and 1119
 executions, respectively, followed by independent acceptance.
 See the [S101 worker result report](reports/S101.md).
 
-There are 101 numbered local acceptances. S102–S211 remain (110 unaccepted steps).
+S102 qualified immutable source and separate output root preparation on
+macOS arm64. Native development remains untrusted and rejects unavailable
+isolation. Owning and standard passed 329 and 1124 executions, respectively,
+followed by independent acceptance. See the [S102 worker roots report](reports/S102.md).
+
+There are 102 numbered local acceptances. S103–S211 remain (109 unaccepted steps).
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
 Extended verification, live product, cryptographic, host, packaging, signing

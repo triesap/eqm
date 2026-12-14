@@ -13,6 +13,7 @@ mod persistence;
 mod reconciliation;
 mod resolution;
 mod substitution;
+mod worker_roots;
 
 pub use adapter::{
     AdapterExecutionAuthority, AdapterInvocationError, MAX_ADAPTER_EXECUTABLE_BYTES, invoke_adapter,
@@ -43,3 +44,6 @@ pub use resolution::{
     resolve_runner,
 };
 pub use substitution::{InvocationBindings, SubstitutionError, substitute_argv};
+pub use worker_roots::{
+    VerifiedWorkerRoots, WorkerRootAuthority, WorkerRootError, capture_worker_source_digest,
+};

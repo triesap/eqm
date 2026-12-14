@@ -41,6 +41,18 @@ through the confined directory handle without overwriting another entry.
 Retirement preserves the captured payload, including bytes visible through
 hard links. A racing replacement stays at the retirement name for recovery.
 
+Isolated worker preparation requires operator-approved source and output roots.
+It verifies a read-only source mount, the exact source-tree digest including
+POSIX ownership and permissions, and a
+separate empty writable output directory outside protected roots. A container
+plan requires independent runtime authority for process isolation and source
+protection. Ordinary native local runs are explicit untrusted development
+work. They reject an isolation request before launch. The operator-selected
+Git executable observes the repository, checkout commit and untracked inputs
+without invoking a repository filesystem monitor or content filters. Missing
+objects fail locally with lazy fetch and Git transports disabled. These
+observations never authorize a clean source-tree claim.
+
 ## Environment and secrets
 
 Clear ambient environment; provide an operator-authorized host PATH and explicitly declared inputs, not a hardcoded Unix PATH on all systems. Resolve secret references through an explicit provider. Redact retained outputs and structured errors with bounded behavior, but do not claim redaction stops a malicious authorized process exfiltrating secrets. Avoid giving untrusted workers secrets at all. Logging, plans, reports and test fixtures must not include production credentials.

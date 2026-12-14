@@ -27,6 +27,15 @@ pub(crate) fn native_environment_source_allowed(
     name.as_str() != "PATH" || matches!(source, EnvironmentSource::TrustedPath)
 }
 
+/// Independently selected protection level for a worker launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerProtection {
+    /// Ordinary native development with ambient OS permissions and network access.
+    Development,
+    /// Verified immutable input and isolated write access are mandatory.
+    Isolated,
+}
+
 /// Operator-supplied scope for the native local-process backend.
 ///
 /// This boundary admits ordinary local processes using the current user's OS
@@ -34,6 +43,10 @@ pub(crate) fn native_environment_source_allowed(
 /// backend that can actually enforce it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalHostPolicy {
+    /// Exact protection level authorized for the execution request.
+    pub protection: WorkerProtection,
+    /// Exact Git executable independently authorized for development provenance.
+    pub development_git: PathBuf,
     /// Exact canonical workspace authorized by the operator.
     pub workspace: PathBuf,
     /// Exact repository-relative target roots authorized for execution.
@@ -60,6 +73,9 @@ impl LocalHostPolicy {
     ) -> Result<(ResolvedRunner, PathBuf), HostExecutionError> {
         if !supports_native_local(definition) {
             return Err(HostExecutionError::UnavailableBackend);
+        }
+        if self.protection != WorkerProtection::Development {
+            return Err(HostExecutionError::IsolationUnavailable);
         }
         if !self.allow_ambient_user_access || !self.allow_ambient_network {
             return Err(HostExecutionError::AmbientAccessDenied);
@@ -92,6 +108,9 @@ impl LocalHostPolicy {
         let RunnerProgram::Repository(program) = definition.program() else {
             return Err(HostExecutionError::UnavailableBackend);
         };
+        if reserved_worker_input(program) {
+            return Err(HostExecutionError::PathDenied);
+        }
         let program_path = canonical.join(program.as_str());
         if program_path.canonicalize().ok().as_ref() != Some(&program_path)
             || !program_path.is_file()
@@ -119,7 +138,8 @@ impl LocalHostPolicy {
         relative: &RepoPath,
     ) -> Result<PathBuf, HostExecutionError> {
         let path = workspace.join(relative.as_str());
-        if self.targets.contains(relative)
+        if !reserved_worker_input(relative)
+            && self.targets.contains(relative)
             && path.canonicalize().ok().as_ref() == Some(&path)
             && path.is_dir()
         {
@@ -130,6 +150,12 @@ impl LocalHostPolicy {
     }
 }
 
+fn reserved_worker_input(path: &RepoPath) -> bool {
+    path.as_str()
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case(".eqm"))
+}
+
 /// Why an execution request did not receive local host admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostExecutionError {
@@ -137,6 +163,8 @@ pub enum HostExecutionError {
     MissingAuthority,
     /// The current local backend cannot provide the requested guarantees.
     UnavailableBackend,
+    /// Ordinary native execution cannot isolate the worker from protected state.
+    IsolationUnavailable,
     /// Ordinary process permissions or network access lack explicit approval.
     AmbientAccessDenied,
     /// A requested environment binding is outside the host policy.
@@ -157,6 +185,9 @@ impl Display for HostExecutionError {
             }
             Self::UnavailableBackend => {
                 f.write_str("local execution lacks the requested backend capability")
+            }
+            Self::IsolationUnavailable => {
+                f.write_str("local execution cannot isolate immutable worker roots")
             }
             Self::AmbientAccessDenied => {
                 f.write_str("local execution requires approval of ambient user and network access")

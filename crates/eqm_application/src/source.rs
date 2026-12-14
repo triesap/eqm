@@ -24,8 +24,9 @@ use eqm_domain::{EvidenceResultBuildError, RepositoryIdentity, SourceCommit};
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Maximum nested populated-repository depth inspected below the owning root.
 const MAX_NESTED_DEPTH: u32 = 16;
@@ -73,6 +74,43 @@ impl SourceProvenance {
     }
 }
 
+/// Mutable development observations. These do not establish a clean working tree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DevelopmentSource {
+    repository: RepositoryIdentity,
+    source_commit: SourceCommit,
+    untracked_inputs: bool,
+}
+
+impl DevelopmentSource {
+    /// Returns the observed repository identity.
+    #[must_use]
+    pub const fn repository(&self) -> &RepositoryIdentity {
+        &self.repository
+    }
+
+    /// Returns the observed checkout commit without asserting working-tree equality.
+    #[must_use]
+    pub const fn source_commit(&self) -> &SourceCommit {
+        &self.source_commit
+    }
+
+    /// Returns whether any observed untracked paths fell outside generated output.
+    #[must_use]
+    pub const fn untracked_inputs(&self) -> bool {
+        self.untracked_inputs
+    }
+
+    /// Requires the same observed identity after execution and merges untracked observations.
+    pub fn confirm(mut self, after: &Self) -> Result<Self, SourceProvenanceError> {
+        if self.repository != after.repository || self.source_commit != after.source_commit {
+            return Err(SourceProvenanceError::ExecutionSourceChanged);
+        }
+        self.untracked_inputs |= after.untracked_inputs;
+        Ok(self)
+    }
+}
+
 /// Source provenance acquisition or normalization failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceProvenanceError {
@@ -88,6 +126,8 @@ pub enum SourceProvenanceError {
     GitUnavailable,
     /// A `git` invocation did not succeed.
     GitFailed,
+    /// A local Git inspection exceeded its bounded output allowance.
+    GitOutputLimit,
     /// A tracked entry is marked assume-unchanged or skip-worktree, so normal
     /// status cannot authorize a clean provenance claim.
     ConcealedIndex,
@@ -100,6 +140,8 @@ pub enum SourceProvenanceError {
     NestedHeadMismatch,
     /// Nested repository traversal exceeded its bound or revisited a path.
     NestedLimit,
+    /// The local repository identity or checkout commit changed during execution.
+    ExecutionSourceChanged,
 }
 
 impl Display for SourceProvenanceError {
@@ -111,6 +153,9 @@ impl Display for SourceProvenanceError {
             Self::Commit(error) => write!(formatter, "source commit is invalid: {error:?}"),
             Self::GitUnavailable => write!(formatter, "git is unavailable"),
             Self::GitFailed => write!(formatter, "git inspection failed"),
+            Self::GitOutputLimit => {
+                write!(formatter, "git inspection exceeded its output allowance")
+            }
             Self::ConcealedIndex => {
                 write!(
                     formatter,
@@ -138,6 +183,8 @@ impl Display for SourceProvenanceError {
                     "nested repository traversal exceeded its bounded inspection"
                 )
             }
+            Self::ExecutionSourceChanged => formatter
+                .write_str("development repository or checkout commit changed during execution"),
         }
     }
 }
@@ -453,11 +500,209 @@ pub fn inspect_source_provenance(root: &Path) -> Result<SourceProvenance, Source
     })
 }
 
+/// Captures only development observations using an independently selected Git.
+/// Plumbing reads the origin, commit, and untracked names without inspecting
+/// file content through status, configured filters, or a filesystem monitor.
+pub fn inspect_development_source(
+    root: &Path,
+    git: &Path,
+) -> Result<DevelopmentSource, SourceProvenanceError> {
+    if !git.is_absolute() || git.canonicalize().ok().as_deref() != Some(git) || !git.is_file() {
+        return Err(SourceProvenanceError::GitUnavailable);
+    }
+    let remote = development_git(
+        git,
+        root,
+        &[
+            "config",
+            "--local",
+            "--no-includes",
+            "--get",
+            "remote.origin.url",
+        ],
+    )?;
+    let remote =
+        std::str::from_utf8(&remote).map_err(|_| SourceProvenanceError::UnsupportedRemote)?;
+    let repository = normalize_repository_identity(remote)?;
+    let commit = development_git(git, root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let commit = std::str::from_utf8(&commit).map_err(|_| SourceProvenanceError::GitFailed)?;
+    let source_commit = commit
+        .trim()
+        .parse()
+        .map_err(SourceProvenanceError::Commit)?;
+    let names = development_git(
+        git,
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--directory",
+            "--no-empty-directory",
+        ],
+    )?;
+    let untracked_inputs = names
+        .split(|byte| *byte == 0)
+        .any(|entry| !entry.is_empty() && !entry.starts_with(b".eqm/"));
+    Ok(DevelopmentSource {
+        repository,
+        source_commit,
+        untracked_inputs,
+    })
+}
+
+fn development_git(
+    git: &Path,
+    root: &Path,
+    arguments: &[&str],
+) -> Result<Vec<u8>, SourceProvenanceError> {
+    let mut child = Command::new(git)
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(arguments)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| SourceProvenanceError::GitUnavailable)?;
+    let limit = eqm_domain::MAX_RAW_EVIDENCE_BYTES;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .ok_or(SourceProvenanceError::GitFailed)
+        .and_then(|pipe| {
+            pipe.take(limit as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| SourceProvenanceError::GitFailed)
+        });
+    if read.is_err() || bytes.len() > limit {
+        let _ = child.kill();
+    }
+    let exit = child.wait().map_err(|_| SourceProvenanceError::GitFailed)?;
+    read?;
+    if bytes.len() > limit {
+        return Err(SourceProvenanceError::GitOutputLimit);
+    }
+    if !exit.success() {
+        return Err(SourceProvenanceError::GitFailed);
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn development_observations_preserve_dirty_status_and_reject_a_changed_checkout()
+    -> Result<(), Box<dyn Error>> {
+        let source = DevelopmentSource {
+            repository: "https://example.com/fixture/worker".parse()?,
+            source_commit: "0123456789012345678901234567890123456789".parse()?,
+            untracked_inputs: false,
+        };
+        let mut dirty = source.clone();
+        dirty.untracked_inputs = true;
+        assert!(source.clone().confirm(&dirty)?.untracked_inputs());
+        assert!(dirty.clone().confirm(&source)?.untracked_inputs());
+        dirty.source_commit = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".parse()?;
+        assert_eq!(
+            source.confirm(&dirty),
+            Err(SourceProvenanceError::ExecutionSourceChanged)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn development_git_does_not_run_the_repository_monitor() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let repository = repository()?;
+        let root = repository.path();
+        let monitor = root.join(".git/monitor-fixture");
+        fs::write(&monitor, b"#!/bin/sh\n/usr/bin/touch monitor-ran\nexit 0\n")?;
+        fs::set_permissions(&monitor, fs::Permissions::from_mode(0o700))?;
+        git(
+            root,
+            &[
+                "config",
+                "core.fsmonitor",
+                monitor.to_str().ok_or("monitor path")?,
+            ],
+        )?;
+        let executable = Path::new("/usr/bin/git").canonicalize()?;
+        let original = inspect_development_source(root, &executable)?;
+        assert!(!original.untracked_inputs());
+        fs::write(root.join("untracked.txt"), "fixture\n")?;
+        let next = inspect_development_source(root, &executable)?;
+        assert!(original.confirm(&next)?.untracked_inputs());
+        assert!(!root.join("monitor-ran").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn development_git_rejects_missing_promised_head_without_transport()
+    -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let repository = repository()?;
+        let root = repository.path().canonicalize()?;
+        let transport = root.join(".git/transport-fixture");
+        fs::write(
+            &transport,
+            b"#!/bin/sh\n/usr/bin/touch \"$0.ran\"\nexit 1\n",
+        )?;
+        fs::set_permissions(&transport, fs::Permissions::from_mode(0o700))?;
+        git(&root, &["config", "core.repositoryformatversion", "1"])?;
+        git(&root, &["config", "extensions.partialClone", "origin"])?;
+        git(&root, &["config", "remote.origin.promisor", "true"])?;
+        git(
+            &root,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://example.invalid/worker",
+            ],
+        )?;
+        git(&root, &["config", "protocol.ext.allow", "always"])?;
+        let rewrite = format!("url.ext::{}.insteadOf", transport.display());
+        git(
+            &root,
+            &["config", &rewrite, "https://example.invalid/worker"],
+        )?;
+        git(
+            &root,
+            &["symbolic-ref", "HEAD", "refs/heads/missing-fixture"],
+        )?;
+        fs::write(
+            root.join(".git/refs/heads/missing-fixture"),
+            b"0123456789012345678901234567890123456789\n",
+        )?;
+        let executable = Path::new("/usr/bin/git").canonicalize()?;
+        assert_eq!(
+            inspect_development_source(&root, &executable),
+            Err(SourceProvenanceError::GitFailed)
+        );
+        assert!(!root.join(".git/transport-fixture.ran").exists());
+        Ok(())
+    }
 
     fn git(root: &Path, arguments: &[&str]) -> Result<(), Box<dyn Error>> {
         let status = Command::new("git")

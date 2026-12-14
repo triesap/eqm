@@ -254,6 +254,8 @@ mod tests {
                 .parse()?,
         );
         let host = LocalHostPolicy {
+            protection: crate::host_execution::WorkerProtection::Development,
+            development_git: PathBuf::from("/usr/bin/git"),
             workspace: PathBuf::from("/fixture"),
             targets: BTreeSet::new(),
             runners: BTreeMap::new(),

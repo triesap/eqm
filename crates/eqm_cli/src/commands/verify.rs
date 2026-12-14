@@ -10,6 +10,7 @@ use eqm_application::acquisition_preview::{
     AcquisitionPreviewInput, MAX_PREVIEW_INVOCATIONS, preview_invocation,
 };
 use eqm_application::host_execution::{HostExecutionError, LocalHostPolicy};
+use eqm_application::source::{DevelopmentSource, inspect_development_source};
 use eqm_domain::{AttemptAggregate, EvidenceKind, Sha256Digest, TrustLevel, UtcInstant};
 use eqm_manifest::confined::{ConfinedFile, ConfinedReadError};
 use eqm_protocol::{
@@ -27,7 +28,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::SystemTime;
 
 /// Executes selected executable evidence specifications or reports a dry-run plan.
@@ -223,6 +223,7 @@ fn execute_with_host(
             return Err(AcquisitionError::Unauthorized.into());
         }
         let runner_id = resolved.definition().id();
+        let before = inspect_development_source(&host.workspace, &host.development_git)?;
         let result_file = stage_result(&host.workspace, &approved.result_path)?;
         let selector = specification.selector().ok_or("executable selector")?;
         let selector_json = serde_json::to_string(&EvidenceSelectorDto::from(selector))?;
@@ -241,6 +242,10 @@ fn execute_with_host(
             return Err(format!("runner `{runner_id}` failed with {:?}", report.outcome).into());
         }
         let normalized = result_file.read(selector)?;
+        let provenance = before.confirm(&inspect_development_source(
+            &host.workspace,
+            &host.development_git,
+        )?)?;
         let minimum = specification
             .minimum_count()
             .unwrap_or(eqm_domain::PositiveCount::ONE);
@@ -277,6 +282,7 @@ fn execute_with_host(
             resolved.digest(),
             &selected_profiles,
             &normalized,
+            &provenance,
         )?;
         let outcome = persist_evidence_result(session.repository_root(), &bytes)?;
         results.insert(outcome.digest.to_string());
@@ -390,9 +396,10 @@ fn evidence_bytes(
     runner_digest: Sha256Digest,
     profiles: &[ProfileValueDto],
     normalized: &eqm_runner::NormalizedTestResult,
+    provenance: &DevelopmentSource,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    let repository = repository_identity(session.repository_root())?;
-    let source_commit = git_output(session.repository_root(), &["rev-parse", "HEAD"])?;
+    let repository = provenance.repository().as_str().to_owned();
+    let source_commit = provenance.source_commit().as_str().to_owned();
     let coordinate = format!("{}:{}", binding.id(), specification.id());
     let coordinate_digest = Sha256Digest::hash_content(coordinate.as_bytes());
     let payload = match specification.kind() {
@@ -443,7 +450,12 @@ fn evidence_bytes(
         runtime_facts_digest: None,
         release_record_digest: None,
         profile_values: profiles.to_vec(),
-        producer: "producer://local/eqm/v1".to_owned(),
+        producer: if provenance.untracked_inputs() {
+            "producer://local/eqm/v1-development-dirty"
+        } else {
+            "producer://local/eqm/v1-development-unverified"
+        }
+        .to_owned(),
         claimed_trust: "untrusted_local".to_owned(),
         observed_at: evaluated_at()?.to_string(),
         payload,
@@ -567,23 +579,6 @@ fn stage_result<'a>(
     Ok(result)
 }
 
-fn repository_identity(root: &Path) -> Result<String, Box<dyn Error>> {
-    Ok(eqm_application::source::repository_identity(root)?
-        .as_str()
-        .to_owned())
-}
-
-fn git_output(root: &Path, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
-    let output = Command::new("git")
-        .args(arguments)
-        .current_dir(root)
-        .output()?;
-    if !output.status.success() {
-        return Err("Git identity acquisition failed".into());
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-}
-
 fn render<S: serde::Serialize, E: serde::Serialize>(
     session: &PreparedSession,
     offline: bool,
@@ -646,6 +641,7 @@ fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>
 mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
+    use std::process::Command;
 
     #[test]
     fn dry_run_returns_an_exact_plan_without_execution_or_writes() -> Result<(), Box<dyn Error>> {
@@ -909,6 +905,8 @@ mod tests {
             maximum_concurrency: PositiveCount::ONE,
         };
         Ok(LocalHostPolicy {
+            protection: eqm_application::host_execution::WorkerProtection::Development,
+            development_git: PathBuf::from("/usr/bin/git").canonicalize()?,
             workspace: root.canonicalize()?,
             targets: BTreeSet::from([RepoPath::new(target)?]),
             runners: BTreeMap::from([(id, authority)]),
@@ -990,6 +988,7 @@ mod tests {
                 "apps/android/gradlew",
                 script.as_bytes(),
             )?;
+            initialize_fixture_git(root)?;
             let approval = fixture_approval(args, root, &host)?;
             let ParseOutcome::Run(parsed) = parse(args)? else {
                 return Err("unexpected help".into());
@@ -1257,6 +1256,9 @@ mod tests {
         fs::write(
             &script,
             r##"#!/bin/sh
+if [ -f ../attempt-protected-write ]; then
+    printf 'modified\n' > ../../protected.fixture || exit 1
+fi
 printf 'android\n' >> ../execution-order || exit 1
 if [ -f ../inject-manifest-replacement ]; then
     /bin/cp ../changed-runner.toml ../../eqm/runners/runner.ios.toml || exit 1
@@ -1285,29 +1287,7 @@ JSON
 "##;
         fs::write(&second_script, second_bytes)?;
         fs::set_permissions(&second_script, fs::Permissions::from_mode(0o700))?;
-        git(root, &["init", "-q"])?;
-        git(
-            root,
-            &[
-                "remote",
-                "add",
-                "origin",
-                "git@github.com:example/project.git",
-            ],
-        )?;
-        git(root, &["add", "."])?;
-        git(
-            root,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "-qm",
-                "fixture",
-            ],
-        )?;
+        initialize_fixture_git(root)?;
         let args = [
             "verify",
             "--unit",
@@ -1352,6 +1332,32 @@ JSON
         );
         assert!(!root.join(".eqm").exists());
         let approval = fixture_approval(args, root, &host)?;
+        let mut isolated_host = host.clone();
+        isolated_host.protection = eqm_application::host_execution::WorkerProtection::Isolated;
+        let isolated_approval = fixture_approval(args, root, &isolated_host)?;
+        let protected = root.join("protected.fixture");
+        let trigger = root.join("apps/attempt-protected-write");
+        fs::write(&protected, b"protected")?;
+        fs::write(&trigger, [])?;
+        let ParseOutcome::Run(isolated) = parse(args)? else {
+            return Err("unexpected help".into());
+        };
+        let denied_isolation = execute_with_host(
+            isolated,
+            root,
+            Some(&isolated_host),
+            Some(&isolated_approval),
+        )
+        .err()
+        .ok_or("unsupported isolated worker ran")?;
+        assert_eq!(
+            denied_isolation.downcast_ref::<HostExecutionError>(),
+            Some(&HostExecutionError::IsolationUnavailable)
+        );
+        assert_eq!(fs::read(protected)?, b"protected");
+        assert!(!root.join("apps/execution-order").exists());
+        assert!(!root.join(".eqm").exists());
+        fs::remove_file(trigger)?;
         let denied = |args: &[&str],
                       authority: &LocalHostPolicy,
                       grant: Option<&LocalPlanApproval>|
@@ -1394,7 +1400,12 @@ JSON
         let results = fs::read_dir(root.join(".eqm/results"))?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(results.len(), 1);
         let bytes = fs::read(results[0].path())?;
-        assert!(EvidenceResultDto::from_json(&bytes).is_ok());
+        let persisted = EvidenceResultDto::from_json(&bytes)?;
+        assert_eq!(persisted.claimed_trust, "untrusted_local");
+        assert_eq!(
+            persisted.producer,
+            "producer://local/eqm/v1-development-dirty"
+        );
         let approved_output = root
             .canonicalize()?
             .join(".eqm/work/binding.android.auth_signup/identifier_behavior/result.json");
@@ -1512,6 +1523,33 @@ JSON
             }
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn initialize_fixture_git(root: &Path) -> Result<(), Box<dyn Error>> {
+        git(root, &["init", "-q"])?;
+        git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:example/project.git",
+            ],
+        )?;
+        git(root, &["add", "."])?;
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        )
     }
 
     #[cfg(unix)]
