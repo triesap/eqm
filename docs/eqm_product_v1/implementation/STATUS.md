@@ -318,12 +318,13 @@ publication receipts on macOS arm64. The owning and standard gates passed
 431 and 1138 executions, respectively, followed by independent acceptance.
 See the [S106 cancellation report](reports/S106.md).
 
-There are 106 numbered local acceptances through S106 at `bba0d2b`. S107–S211
-remain (105 unaccepted steps). The owner approved the two real product
+S107 passed the native process ownership lane and independent source and evidence
+review. See the [S107 report](reports/S107.md).
+
+There are 107 numbered local acceptances. S108–S211 remain (104 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
-S107 remains pending until the exact Q01/Q02 native test and smoke command
-discovery and Q02/Q08/Q13 host admission are recorded under the
-[governing step](COMMIT_SEQUENCE.md#s107). Product runtime, provider and
+S107 completed command discovery and native host admission for the selected
+local scope. Product runtime, provider and
 compatibility results remain pending at their owning gates.
 
 The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 governs the

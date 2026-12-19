@@ -255,10 +255,12 @@ mod native {
 
     fn exited(pid: Pid) -> io::Result<bool> {
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-        match waitid(WaitId::Pid(pid), options) {
-            Ok(status) => Ok(status.is_some()),
-            Err(Errno::INTR) => Ok(false),
-            Err(error) => Err(error.into()),
+        loop {
+            match waitid(WaitId::Pid(pid), options) {
+                Ok(status) => return Ok(status.is_some()),
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
     }
 
@@ -336,25 +338,27 @@ mod native {
         signal: impl FnOnce(Pid) -> io::Result<()>,
     ) -> Result<ExitStatus, ProcessError> {
         let pid = Pid::from_child(child);
-        let group = exited(pid)
-            .map_err(|_| ProcessError::Observe)
-            .and_then(|leader_exited| match signal(pid) {
-                Ok(()) => Ok(()),
-                Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => {
-                    // The waitable leader reserves the group ID. ESRCH with an
-                    // exited leader means no group member remains signalable.
-                    if leader_exited || exited(pid).map_err(|_| ProcessError::Observe)? {
-                        Ok(())
-                    } else {
-                        let _ = child.kill();
-                        Err(ProcessError::Signal)
-                    }
-                }
-                Err(_) => {
+        // Confirm that the custodian still has a waitable child before using
+        // its PID as a group identifier. The local host policy requires the
+        // custodian to remain the only reaper for that child.
+        exited(pid).map_err(|_| ProcessError::Observe)?;
+        let group = match signal(pid) {
+            Ok(()) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => {
+                if exited(pid).map_err(|_| ProcessError::Observe)? {
+                    Ok(())
+                } else {
                     let _ = child.kill();
                     Err(ProcessError::Signal)
                 }
-            });
+            }
+            Err(_) => {
+                if !exited(pid).map_err(|_| ProcessError::Observe)? {
+                    let _ = child.kill();
+                }
+                Err(ProcessError::Signal)
+            }
+        };
         let reaped = child.wait().map_err(|_| ProcessError::Reap);
         group.and(reaped)
     }
@@ -595,6 +599,31 @@ mod native {
                 );
                 assert!(!marker.exists());
             }
+            Ok(())
+        }
+
+        #[test]
+        fn missing_group_after_loss_of_leader_is_an_observation_failure() -> io::Result<()> {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .process_group(0)
+                .spawn()?;
+            let pid = Pid::from_child(&child);
+            let start = Instant::now();
+            while !exited(pid)? {
+                if start.elapsed() >= CLEANUP_WINDOW {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                thread::sleep(SUPERVISION_INTERVAL);
+            }
+            let reaped = stop_and_reap(&mut child, |group| {
+                assert_eq!(group, pid);
+                rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty())?;
+                Err(Errno::SRCH.into())
+            });
+            assert_eq!(reaped.err(), Some(ProcessError::Observe));
             Ok(())
         }
 

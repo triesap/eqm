@@ -20,7 +20,10 @@ directly and closes them on shutdown, even while a writer still holds a pipe.
 The custodian owns the child from launch and signals the group before reaping.
 Cancellation or deadline expiry revokes an unclaimed launch. On macOS, an
 ambiguous group-signal refusal requires a bounded group-status snapshot showing
-only zombies before cleanup can report success.
+only zombies before cleanup can report success. The custodian is the sole reaper
+and checks leader waitability before group signaling. A missing group requires a
+fresh observation of a waitable exited leader. If ownership can no longer be
+observed, cleanup fails without further signaling against that identity.
 The caller waits at most one second for group signaling and reaping after
 closing the pipes. Signal failures or expiration of that cleanup window cause
 an explicit supervision failure. The custodian retains ownership through reaping.

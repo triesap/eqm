@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S107",
+ "next_step": "S108",
  "implementation": "in_progress",
- "local_verification": "S106_allocated_accepted_DEV036_macOS_arm64_Rust1.99_owning431_standard1131workspace_plus7endtoend;106_numbered_accepted;whole_MVP_incomplete",
+ "local_verification": "S107 allocated scope accepted. Native macOS arm64 runner tests and standard check passed. 107 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2574,11 +2574,12 @@
   },
   {
    "id": "S107",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S107.md",
+   "verification": ["native macOS arm64 runner tests: 64 passed", "workspace check and Clippy passed", "standard gate and end-to-end passed", "independent source and admission evidence review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S108",
@@ -3736,7 +3737,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S107 admission pending.",
+ "planning_status": "DEV-037 product scope approved. S107 accepted. S108 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3825,10 +3826,10 @@
    "first_step": "S097",
    "last_step": "S115",
    "status": "in_progress",
-   "completed_steps": 10,
+   "completed_steps": 11,
    "total_steps": 19,
-   "accepted_steps": 10,
-   "next_step": "S107"
+   "accepted_steps": 11,
+   "next_step": "S108"
   },
   {
    "id": "EQM-P08",
@@ -4109,7 +4110,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S107",
+ "next_checkpoint": "S108",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5213,7 +5214,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S107",
+ "first_unfinished_original_step": "S108",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",
