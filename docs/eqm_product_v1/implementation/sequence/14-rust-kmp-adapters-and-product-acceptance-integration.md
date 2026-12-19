@@ -22,7 +22,7 @@ Discover real product targets and native commands.
 Avoid invented Gradle/Xcode selectors and unsupported platform promises.
 
 ### 3. Exact scope of code changes
-Resolve Q01/Q02/Q06/Q12 from authorized repos/owners; record product commits, native tasks, selectors, output artifacts, roles and supported cohorts without editing product code yet.
+Resolve Q01/Q02/Q06/Q12 against both authorized product owners. Pin the selected runtime source, artifacts, providers, native selectors, test and smoke commands, device/SDK/JVM lanes, supported cohorts and evidence owners. Reconcile S107 command discovery with the final subjects before editing product adapters.
 
 ### 4. Files/modules likely involved
 - `docs/eqm_product_v1/implementation/OPEN_QUESTIONS.md`
@@ -30,7 +30,7 @@ Resolve Q01/Q02/Q06/Q12 from authorized repos/owners; record product commits, na
 - `examples/`
 
 ### 5. Unit tests or integration tests required
-Read manifests/help and verify discovered commands in disposable authorized fixtures; distinguish synthetic versus live lanes.
+Verify the selected commands in authorized isolated fixtures and distinguish discovery, exact native execution and product acceptance. Record the real source and output identities and the explicit unavailable inputs.
 
 ### 6. Verification commands
 ```sh
@@ -71,7 +71,7 @@ Define native result adapter contracts.
 Preserve expected selection and subject identity across test frameworks.
 
 ### 3. Exact scope of code changes
-Specify and implement minimal adapters' common normalized result/receipt boundary for native selectors, cases, attempts and artifacts; do not build a new test framework.
+Implement the minimal normalized result and receipt boundary for pinned native selectors, expected and executed cases, assertions, attempts and artifacts. Bind source/build/device/profile/provider/fixture and preserve independent observations through normalization. Use existing product test producers.
 
 ### 4. Files/modules likely involved
 - `crates/eqm_runner/src/normalized.rs`
@@ -79,7 +79,7 @@ Specify and implement minimal adapters' common normalized result/receipt boundar
 - `tests/fixtures/`
 
 ### 5. Unit tests or integration tests required
-Equivalent Rust/Kotlin native fixture results normalize identically; missing cases and wrong subject/attempt reject.
+Equivalent normalized facts from the existing test producers have the same meaning and distinct subjects. Missing, wrong-subject, skipped, filtered, repeated, failed and stale cases retain their correct outcomes and cannot gain coverage.
 
 ### 6. Verification commands
 ```sh
@@ -120,7 +120,7 @@ Integrate the Rust product CLI test adapter.
 Verify the product CLI without confusing it with EQM's binary.
 
 ### 3. Exact scope of code changes
-Bind discovered Rust product tests/inspection/export scenarios to exact EQM selectors and normalized results; implement an authorized adapter or fixture harness without inventing product business logic.
+Author the Rust CLI consumer workspace and bind the installed CLI support result, exact test/smoke selectors and structured output to its own contract. Reuse the existing support runner and implement only the authorized adapter or focused test changes needed for the named assertions.
 
 ### 4. Files/modules likely involved
 - `examples/`
@@ -129,7 +129,7 @@ Bind discovered Rust product tests/inspection/export scenarios to exact EQM sele
 - `authorized product Rust test adapter path discovered in Q01`
 
 ### 5. Unit tests or integration tests required
-Actual fixture/test commands produce bounded subject-bound expected-case results; malformed/missing selection fails.
+The installed native CLI emits subject-bound selected results and typed errors. Reject wrong or malformed selection and verify the original operation identity is available for provider reconciliation.
 
 ### 6. Verification commands
 ```sh
@@ -167,10 +167,10 @@ feat: integrate rust product conformance evidence
 Integrate desktop KMP test evidence.
 
 ### 2. Purpose
-Connect actual control-tower tests to EQM contracts.
+Connect actual packaged desktop account and session tests to EQM contracts.
 
 ### 3. Exact scope of code changes
-Bind discovered desktop tasks/selectors/artifacts and normalize account/task projection/review fixtures; keep business UI and source ownership in the product repo.
+Author and validate the versioned KMP product workspace with iOS, Android and desktop targets, shared source components, contracts, policies, profiles and lock. Bind the packaged desktop QA selectors for account admission, protected-session restoration and sign-out. Record explicit participation for the selected desktop scope and extend the mobile bindings at S195.
 
 ### 4. Files/modules likely involved
 - `docs/integrations/`
@@ -179,7 +179,7 @@ Bind discovered desktop tasks/selectors/artifacts and normalize account/task pro
 - `authorized desktop KMP test adapter path discovered in Q01`
 
 ### 5. Unit tests or integration tests required
-Native desktop lane validates current/stale/conflicting projection fixtures and exact subject/selection mapping; no JVM/native assumption is fabricated.
+Validate the workspace and its distinct target and provider references. Run the packaged account/session flow against the authorized localhost service with the exact selected JVM/build and provider identities. Verify account admission, relaunch restoration, sign-out and exact selected-case coverage.
 
 ### 6. Verification commands
 ```sh
@@ -197,7 +197,7 @@ git diff --check
 **Admission gate:** Q01/Q02/Q06/Q12 are required for real product tasks and acceptance. Missing product repos are explicit blockers for those steps; synthetic EQM fixtures alone do not close live product acceptance. Discover native commands before changing adapter code.
 
 ### 7. Expected result
-Desktop conformance evidence comes from real native tests where access exists.
+Desktop account/session conformance is supported by actual packaged desktop evidence and its approved participation.
 
 ### 8. Commit message
 ```text
@@ -220,7 +220,7 @@ Integrate mobile capture and lifecycle evidence.
 Verify edge behavior through actual platform tests.
 
 ### 3. Exact scope of code changes
-Bind discovered mobile photo/video/voice/annotation/save-restart/permission fixtures and native task selectors; keep media handling out of EQM's engine.
+Bind iOS and Android as distinct shipped targets with their shared and native source components. Author the iOS reference and mobile parity scopes for private-draft recovery and document review. Map native restart, document opening, semantic content inspection and review recording to exact distinct assertions.
 
 ### 4. Files/modules likely involved
 - `docs/integrations/`
@@ -229,7 +229,7 @@ Bind discovered mobile photo/video/voice/annotation/save-restart/permission fixt
 - `authorized mobile test adapter path discovered in Q01`
 
 ### 5. Unit tests or integration tests required
-Supported device/simulator lanes verify acknowledged persistence/interruption and correct normalized expected cases; unsupported platforms stay explicit.
+Run each supported native selector and its device/SDK profile. Prove actual process restart and original-operation recovery. For document review retain each assertion's native and independent content evidence, including the declared accessibility lanes, with unresolved coverage visible.
 
 ### 6. Verification commands
 ```sh
@@ -247,7 +247,7 @@ git diff --check
 **Admission gate:** Q01/Q02/Q06/Q12 are required for real product tasks and acceptance. Missing product repos are explicit blockers for those steps; synthetic EQM fixtures alone do not close live product acceptance. Discover native commands before changing adapter code.
 
 ### 7. Expected result
-Mobile edge evidence is native and lifecycle-aware rather than a parser-only fixture claim.
+The iOS baseline and Android catch-up are measurable against the same approved behaviors with exact per-target evidence.
 
 ### 8. Commit message
 ```text
@@ -270,7 +270,7 @@ Integrate provider and runtime observations.
 Bind shared services and actual exposure to exact subjects.
 
 ### 3. Exact scope of code changes
-Add discovered provider/deployment observation producers and bounded normalization for required sync/exposure facts; distinguish partial from complete trusted inventory.
+Bind each product's actual observed provider dependencies. Adapt document/owner/revision/effect readback for the mobile scenario and API/worker/owner settlement for the CLI scenario. Retain exposure and inventory coverage and distinguish partial from complete independently verified facts.
 
 ### 4. Files/modules likely involved
 - `crates/eqm_runner/src/inventory.rs`
@@ -320,10 +320,10 @@ Read their Given/When/Expected contracts in the referenced regression catalog. T
 Implement the cross-runtime lifecycle scenario.
 
 ### 2. Purpose
-Verify the approved capture-to-review-to-export chain.
+Verify the two approved product lifecycles with exact same-record evidence within each product.
 
 ### 3. Exact scope of code changes
-Orchestrate existing native test operations under one approved scenario/campaign: offline capture, edit, terminate/restart, reconnect/retry, desktop review and CLI inspect/export; use synthetic account/task data.
+Run the mobile-to-authorized-reader/provider current-document scenario and the installed Rust CLI-to-provider support/replay scenario. Execute the selected iOS and Android campaigns with their exact subjects, retain the standalone desktop account/session obligations, and use each product's existing authorized fixture and independent oracle.
 
 ### 4. Files/modules likely involved
 - `tests/fixtures/`
@@ -332,7 +332,7 @@ Orchestrate existing native test operations under one approved scenario/campaign
 - `authorized native integration test paths from Q01`
 
 ### 5. Unit tests or integration tests required
-Intended revision appears exactly once under the correct task with no acknowledged-state loss or cross-account disclosure.
+Mobile, reader and provider agree on task, authorized actor, opened artifact, exact revision and expected logical effects. CLI, worker and independent owner agree on the original settled operation and replay produces zero new sends. Check acknowledged state, access and exact participant coverage where required.
 
 ### 6. Verification commands
 ```sh
@@ -350,7 +350,7 @@ git diff --check
 **Admission gate:** Q01/Q02/Q06/Q12 are required for real product tasks and acceptance. Missing product repos are explicit blockers for those steps; synthetic EQM fixtures alone do not close live product acceptance. Discover native commands before changing adapter code.
 
 ### 7. Expected result
-End-to-end evidence is independently produced for the actual participant set.
+Each product's release scenario has independently produced relational evidence over its actual participant set.
 
 ### 8. Commit message
 ```text
@@ -373,7 +373,7 @@ Add product failure and account-boundary scenarios.
 Exercise failure contracts beyond the happy path.
 
 ### 3. Exact scope of code changes
-Extend the real scenario with approved account switching, permission revocation, concurrent edits, interrupted uploads and stale projections; use owner-defined conflict semantics only.
+Exercise the approved wrong or revoked actor, stale artifact, material correction, interrupted upload, lost reply and conflicting or delayed outcome cases at their product-owned boundaries. Preserve exact owner-approved transitions and denied effects.
 
 ### 4. Files/modules likely involved
 - `tests/fixtures/`
@@ -381,7 +381,7 @@ Extend the real scenario with approved account switching, permission revocation,
 - `docs/eqm_product_v1/specs/ACCEPTANCE_CRITERIA.md`
 
 ### 5. Unit tests or integration tests required
-Each interruption/security case follows explicit product invariants and produces distinct expected outcomes; no invented conflict algorithm.
+The wrong actor or stale artifact cannot record review of a current revision, retained history remains bound to its original revision, interrupted operations reconcile without duplicate logical effects, and invalid or unobserved attempts stay non-authorizing.
 
 ### 6. Verification commands
 ```sh
@@ -422,7 +422,7 @@ Verify approved mixed-version cohorts.
 Demonstrate independently released target compatibility.
 
 ### 3. Exact scope of code changes
-Execute the scenario for the owner-approved old/new client/provider combinations and role occurrences; add explicit relational outcome comparison where required.
+Run the separately approved current and supported mixed mobile-client/provider cohorts. Qualify the CLI/provider current-only policy and reject undeclared combinations. Pin the exact builds, provider, participants and expected relational outcomes.
 
 ### 4. Files/modules likely involved
 - `tests/fixtures/`
@@ -430,7 +430,7 @@ Execute the scenario for the owner-approved old/new client/provider combinations
 - `examples/`
 
 ### 5. Unit tests or integration tests required
-Approved combinations meet declared outcomes; undeclared or mismatched cohorts cannot borrow passing evidence.
+Approved current and supported mixed product subjects meet the declared outcomes. Absent, unsupported or substituted builds cannot reuse another cohort's passing evidence.
 
 ### 6. Verification commands
 ```sh
@@ -471,7 +471,7 @@ Publish a complete consumer integration example.
 Make the intended Rust/KMP adoption reconstructable.
 
 ### 3. Exact scope of code changes
-Add a small copyable synthetic workspace with shared-source roles, bindings, policies, profiles, native adapter contracts and safe dry-run/check instructions; mark real task substitutions explicitly.
+Add a small copyable synthetic workspace with shared-source roles, participation, bindings, policies, profiles and native adapter contracts. Document the iOS baseline, Android comparison and selected desktop subset workflow, using safe validation, inspection, impact, dry-run and evaluated-matrix commands.
 
 ### 4. Files/modules likely involved
 - `examples/`
@@ -480,7 +480,7 @@ Add a small copyable synthetic workspace with shared-source roles, bindings, pol
 - `tools/xtask/src/main.rs`
 
 ### 5. Unit tests or integration tests required
-Example validates and safe fixture smoke tests pass; generated state remains ignored and no fake real-product evidence is committed.
+The example validates and reports missing or changed evidence accurately. Demonstrate that a shared component change reaches its declared dependers and single-target evidence produces a scoped conformance result. Review both actual consumers separately and keep private inputs and generated state out of the public example.
 
 ### 6. Verification commands
 ```sh
@@ -498,7 +498,7 @@ git diff --check
 **Admission gate:** Q01/Q02/Q06/Q12 are required for real product tasks and acceptance. Missing product repos are explicit blockers for those steps; synthetic EQM fixtures alone do not close live product acceptance. Discover native commands before changing adapter code.
 
 ### 7. Expected result
-Consumers can adopt one real slice without duplicating intent or confusing business/conformance evidence.
+Consumers can reconstruct the phased parity workflow and trace an evaluated decision to its product-owned source and evidence.
 
 ### 8. Commit message
 ```text

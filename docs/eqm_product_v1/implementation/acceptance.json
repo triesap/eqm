@@ -18,9 +18,9 @@
       "R02"
     ],
     "title": "Distinct runtime roles",
-    "given": "CLI, desktop, mobile and provider participants are declared.",
+    "given": "A Rust product CLI and its providers and a separate product with iOS, Android, desktop and its providers are declared.",
     "when": "Generate a target/scenario view.",
-    "expected": "Roles and participant occurrences remain distinct from the EQM developer CLI.",
+    "expected": "iOS, Android and desktop remain distinct target occurrences. Each provider participates only in its owning product scope. Product roles and occurrences remain distinct from the EQM developer CLI.",
     "lane": "Unit/integration",
     "status": "not_run",
     "review_regressions": []
@@ -696,9 +696,9 @@
       "R48"
     ],
     "title": "Product lifecycle scenario",
-    "given": "Authorized synthetic or real product fixtures support capture/edit/restart/sync/review/export.",
-    "when": "Run full cross-runtime workflow.",
-    "expected": "Correct revision exactly once under correct task; no loss/disclosure; real acceptance distinguished from fixtures.",
+    "given": "Exact authorized mobile, reader, provider, desktop QA and installed CLI subjects and independently authored product fixture expectations under DEV-037.",
+    "when": "Execute the approved mobile document and restart/recovery cases and the installed CLI support and replay case through their actual product participants. Qualify the desktop account/session lane and the required negative and compatibility cases.",
+    "expected": "Mobile, authorized reader and provider agree on the exact task, actor and current document revision and observe one logical effect per intended operation. The installed CLI and independent provider agree on the original settled operation and replay adds zero sends. Retained acknowledged state and access boundaries are verified in scope. Native evidence accounts for all required subjects and assertions.",
     "lane": "Native/product integration",
     "status": "not_run",
     "review_regressions": [

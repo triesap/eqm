@@ -10,6 +10,37 @@ Deviation ID/date/author; affected step and requirement IDs; actual HEAD; precis
 
 Missing product repositories/hosts/credentials are explicit gates, not proof that requirements are obsolete. Optional-native steps remain unactivated outside the mandatory sequence unless approved; that is a declared scope boundary rather than a silent skip.
 
+## DEV-037 — Real product workspaces and scoped lifecycle qualification
+
+Codex recorded this amendment on 2026-12-19 against S106 at
+`bba0d2bd7b1004dd9169b8e39da78655b6f2ea14`. The owner approved both readiness
+recommendations and requested the execution-plan and tracker update. Qualification is pending.
+The amendment affects S107 admission, S191–S200 integration and dependent cycle
+and release gates, R02/R48, AC002/AC048 and Q01/Q02/Q06/Q12. Retain RA19 and
+all original identities and step order.
+
+**Source evidence:** The mobile variants have native draft-recovery and document
+review selectors sharing product fixtures and an independent oracle. The native
+PDF selectors cover different content assertions. The desktop product supports
+packaged account/session behavior in the selected scope. The installed Rust CLI
+has structured support results, a settled original operation and a controlled
+replay test. The desktop product and CLI do not share a business record or a
+document service. Exact source and command coordinates belong to the authorized
+product admission record.
+
+**Approved replacement:** Bind the actual product lifecycles and the desktop
+account/session lane as defined by the [governing amendment](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
+Keep real native and provider observations, exact actor/revision joins and
+negative controls. Treat mobile-only participation and current-only CLI/provider
+policy as explicit product decisions. Execute supported mixed-version product
+cohorts with exact subject evidence. Later product workflows require their own
+scope selection and evidence.
+
+**Verification and continuation:** Check the amended plan package in structure-only
+mode and retain the delivered checksum manifest as provenance. Product and release
+proof is pending. S107 is the next mandatory step and keeps its existing admission
+and independent review requirements.
+
 ## DEV-036 — Initial macOS arm64 host matrix
 
 Owner approval on 2026-12-14 supersedes the original Q02 host matrix in ADR-0012 and the host scope in ADR-0014. Reviewed predecessor is `e457b2854a5d1b6516b8f64f1b1ccc0a23863dd5`. macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.

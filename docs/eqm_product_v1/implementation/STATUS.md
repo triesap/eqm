@@ -1,6 +1,6 @@
 # Implementation status
 
-DEV-035 in COMMIT_SEQUENCE.md governs the active implementation sequence.
+DEV-035, DEV-036 and DEV-037 in [COMMIT_SEQUENCE.md](COMMIT_SEQUENCE.md) govern the active implementation sequence.
 Implementation, tests, planning and green local commits continue through all
 eligible S211 work. Every step requires an independent review that its
 implementer cannot supply.
@@ -318,12 +318,16 @@ publication receipts on macOS arm64. The owning and standard gates passed
 431 and 1138 executions, respectively, followed by independent acceptance.
 See the [S106 cancellation report](reports/S106.md).
 
-There are 106 numbered local acceptances. S107–S211 remain (105 unaccepted steps).
-S107 requires the exact native host and product command discovery defined in
-the [governing plan](COMMIT_SEQUENCE.md#s107). The authorized Q01 product
-repositories and revisions and the separate Q02 product matrix are pending.
+There are 106 numbered local acceptances through S106 at `bba0d2b`. S107–S211
+remain (105 unaccepted steps). The owner approved the two real product
+lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
+S107 remains pending until the exact Q01/Q02 native test and smoke command
+discovery and Q02/Q08/Q13 host admission are recorded under the
+[governing step](COMMIT_SEQUENCE.md#s107). Product runtime, provider and
+compatibility results remain pending at their owning gates.
 
-The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 updates Q02.
+The 64 R/AC, 21 RA and Q01–Q15 retain their traceability. DEV-036 governs the
+EQM host and DEV-037 governs the selected product integration.
 Extended verification, live product, cryptographic, host, packaging, signing
 and operational readiness remain with their owning gates.
 No push, publication, deployment or signing is authorized.

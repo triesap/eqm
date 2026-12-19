@@ -4,29 +4,65 @@
 
 Initial EQM runs in developer tooling and CI. The Rust product CLI and the desktop/mobile KMP apps are targets under test. Test adapters and selected runtime observation producers bridge native tools to EQM's normalized evidence. These adapters do not make the business app depend on EQM's internal crates.
 
-Actual product repositories, build tasks, platform minimums, desktop JVM/native choice, device matrix, provider APIs and compatibility windows were not supplied. Discover them read-only where accessible and record them before implementing real adapters. Repository-local synthetic fixtures are appropriate for validating EQM, but cannot be labeled proof of actual mobile persistence/sync behavior.
+DEV-037 selects the real product owners and scopes below. Record their exact source, build and provider subjects, test and smoke commands, platform minimums, desktop JVM configuration, device matrix and current compatibility policy at the admission and qualification steps. Repository-local synthetic fixtures can exercise EQM infrastructure. Product qualification executes the actual runtime with authorized fixture inputs.
 
 Rust: link the shared EQM application service into EQM's own CLI. A product CLI needs a direct Rust dependency only for an actual local conformance feature; otherwise use it as a producer/consumer in test tooling. Keep EQM's package/binary distinct from the product's CLI.
 
 KMP: represent shared source sets separately from shipped target outputs. `commonMain` changes invalidate all dependent outputs. Native tests retain their frameworks and explicit selectors. Adapter discovery is not permission to execute build scripts. Result normalization binds exact build/selection/attempt IDs and expected inventory; missing cases cannot vanish.
 
-## Product contracts to author first
+## Initial qualification under DEV-037
 
-Shared invariants: correct account/task association, authorization boundaries, valid transitions, evidence revision identity and operation idempotency. Mobile-specific contracts: offline durable capture, interrupted photo/video/voice workflows, permission denial, editable annotations/revisions and resumable/recoverable uploads. Desktop-specific contracts: correct projections, visible stale/offline state, review history, conflict visibility and paginated large-account views. CLI contracts: inspection/export/automation behavior actually supported by the product. Cross-runtime scenarios link these roles and providers.
+### Consumer workspaces and participation
 
-These are acceptance themes approved in the conversation, not invented endpoint names, storage models, UI designs, conflict algorithms or legal guarantees. The product owner must define the exact conflict, deletion, authorization and supported-format rules; EQM can then test them.
+Each product keeps its own versioned EQM workspace, contracts, bindings, policies,
+profiles, lock and thin adapters. Use existing manifest schemas. Declare iOS,
+Android and desktop as distinct targets and attach the Kotlin and Rust source
+components each consumes. The CLI workspace declares its own product CLI and
+consumed providers. Bind requirement IDs to repo-relative implementation paths
+and symbols, exact native selectors, expected assertions and product ownership.
+Derive affected obligations from declared dependencies and retain unresolved
+changes conservatively. Use released tooling for both workspaces and keep
+generated state and private fixtures in approved locations.
 
-## Canonical first scenario
+Pin the approved iOS contract and build for the selected baseline. Record iOS
+conformance in its own scope. Compare the iOS and Android builds using the same
+logical profile and exact approved outcomes when both participate. Track missing
+bindings and evidence distinctly from deliberate product exclusions. Add desktop
+participation requirement by requirement. The initial desktop lane proves
+email-code account admission, protected session restoration after app relaunch,
+and sign-out against the exact packaged local QA candidate and localhost provider.
 
-1. With synthetic authorized account/task fixtures, capture business evidence offline on mobile.
-2. Edit the approved annotation/revision metadata; terminate the application after a save acknowledgment.
-3. Restart and verify the acknowledged state survives.
-4. Reconnect and retry interrupted synchronization.
-5. Verify desktop reviews the intended revision exactly once under the correct task.
-6. Verify CLI inspection/export observes the same approved logical revision.
-7. Assert no duplicate logical record, cross-account disclosure or silent loss of acknowledged state.
+### Actual lifecycle evidence
 
-Extend with account switching, permission revocation, concurrent edits, interrupted uploads, stale projections, backend upgrades and older supported clients. Do not promise a particular consistency algorithm; the contract specifies permitted offline observations and post-reconciliation invariants.
+1. **Mobile draft recovery.** Execute the approved private-draft fixture on iOS
+   and Android through each native producer. Hold a committed response, prove the
+   process stops and restarts, then reconcile the original operation to one
+   logical draft for the correct owner. Verify retained acknowledged state on
+   paths that promise it and keep that assertion distinct from lost-reply recovery.
+2. **Mobile, document provider and authorized reader.** Execute the actual current
+   document journey using the product's canonical fixture and independent ledger.
+   Join each mobile execution to its own same-record provider and authorized
+   guest-reader observations. Verify task, permitted actor, exact document revision,
+   and review receipt. Prove exactly one logical effect per selected operation.
+   Track open, semantic content inspection and record-review assertions separately.
+   Supply current/corrected values and exact opened bytes from the product oracle.
+3. **Installed CLI and support providers.** Execute the controlled support case
+   through the installed product CLI, API and worker with independent owner readback.
+   Join the structured result, receipts and settled provider state on the original
+   operation. Check the replay outcome and confirm there are zero new sends.
+
+Apply the product's existing correction and stale-review rules, wrong or revoked
+actor checks, interrupted upload and lost-reply recovery to the approved cases.
+Record which actor, task, artifact/revision, operation and logical effect each
+assertion verifies. Normalize only reviewed presentation or transport variation.
+Keep identity, disclosed fields, cardinality and retained attempt outcomes exact.
+Test the actual supported mixed mobile-client/provider combination and the CLI
+product's approved current-only combination. Unknown, unsupported or substituted
+subjects cannot borrow evidence. Record real source, artifact, device, provider,
+fixture, selector, expectation, run and attempt identities and independent receipts.
+
+Additional media modalities, new desktop workflows and broader runtime coverage
+enter through the owning product's selection and an exact qualification scope.
 
 ## Optional native embedding (R49)
 

@@ -8,7 +8,7 @@
   {
     "id": "R02",
     "title": "Runtime roles",
-    "requirement": "Treat the Rust product CLI, KMP desktop control tower, KMP mobile edge, and relevant providers as distinct participants; the EQM CLI is a separate developer tool.",
+    "requirement": "Treat the Rust product CLI, the KMP desktop and distinct iOS/Android edge targets, and their respective product providers as distinct participants. The EQM CLI is a separate developer tool.",
     "contract": "specs/PRODUCT_SPEC.md"
   },
   {
@@ -284,7 +284,7 @@
   {
     "id": "R48",
     "title": "Cross-runtime fixtures",
-    "requirement": "Verify mobile offline capture/edit/restart/sync, desktop correct revision, and CLI inspect/export with no duplicates or cross-account disclosure; include failure and compatibility cases.",
+    "requirement": "Verify the approved mobile/provider/authorized-reader document and recovery lifecycle and the installed CLI/provider original-operation and replay lifecycle with exact identity, acknowledged-state, authorization and logical effect proof. Include packaged desktop account/session, scoped failure cases and approved compatibility cohorts under DEV-037.",
     "contract": "specs/RUNTIME_INTEGRATION.md"
   },
   {

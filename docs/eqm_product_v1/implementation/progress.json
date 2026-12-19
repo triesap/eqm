@@ -3736,7 +3736,16 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV035_S052_A_B_C_then_S053_S211_original_gates",
+ "planning_status": "DEV-037 product scope approved. S107 admission pending.",
+ "current_scope_amendment": {
+  "id": "DEV-037",
+  "approved_on": "2026-12-19",
+  "governing_document": "implementation/COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification",
+  "last_accepted_step": "S106",
+  "last_accepted_commit": "bba0d2bd7b1004dd9169b8e39da78655b6f2ea14",
+  "admission_pending": ["Q01", "Q02", "Q08", "Q13"],
+  "product_qualification": "not_run"
+ },
  "approval": {
   "date": "2026-09-26",
   "owner_instruction": "All recommendations are approved; create/update the durable execution plans to implement the refactor in full and list every unfinished cycle.",
@@ -3745,7 +3754,7 @@
   "limits": "Approval settles recommended direction; it does not supply undisclosed product repositories, business policies, operational identities or access. Optional embedding remains inactive; publication/deployment and live enforcement remain separately authorized."
  },
  "next_cycle": "EQM-P07",
- "active_step": "S098",
+ "active_step": null,
  "cycles": [
   {
    "id": "EQM-P01",
@@ -4100,7 +4109,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S083",
+ "next_checkpoint": "S107",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -4111,7 +4120,7 @@
   "next_checkpoint": "S064",
   "release_candidate": false
  },
- "execution_target": "pfc all: P04-R4B1/P04-R4B2/P04-R4C then S052–S211; original independent gates retained",
+ "execution_target": "S107 through S211 under DEV-036 and DEV-037 after admission. Land one independently reviewed green local EQM commit per step.",
  "supervisor_findings": [
   {
    "id": "RF01",
@@ -5204,7 +5213,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S047",
+ "first_unfinished_original_step": "S107",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

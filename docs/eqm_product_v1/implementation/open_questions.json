@@ -3,25 +3,25 @@
     "id": "Q01",
     "title": "Real product repositories and workflows",
     "kind": "Owner/access decision",
-    "gap": "Actual repository paths, commits, owners, tasks, selectors and outputs.",
-    "resolution": "Discover actual authorized Rust CLI, KMP desktop/mobile and provider repositories/tasks; no synthetic substitute for live acceptance. Record concrete evidence at the owning step; do not re-request settled direction.",
+    "gap": "Exact execution commits, owner and evidence references, selected native test and smoke commands, output paths and provider configuration.",
+    "resolution": "Complete required command discovery before S107. Freeze the real product source/build/provider subjects, native selectors and outputs at S191, then record actual execution at the owning integration steps.",
     "safe_behavior": "Generic EQM adapters/fixtures can be built; live product acceptance remains blocked.",
     "status": "discovery_required",
-    "approved_direction": "Discover actual authorized Rust CLI, KMP desktop/mobile and provider repositories/tasks; no synthetic substitute for live acceptance.",
-    "remaining_inputs": "Actual repository paths, commits, owners, tasks, selectors and outputs.",
-    "approval_reference": "decisions/ADR-0012-approved-review-closure.md"
+    "approved_direction": "DEV-037 selects two authorized product owners, actual CLI, iOS, Android, desktop and provider roles, and bounded consumer manifests, adapters, test changes and isolated native qualification.",
+    "remaining_inputs": "Exact execution commits, owner and evidence references, selected native test and smoke commands, output paths and provider configuration.",
+    "approval_reference": "implementation/COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification"
   },
   {
     "id": "Q02",
     "title": "Supported hosts and native matrix",
     "kind": "Owner decision",
-    "gap": "Native host evidence plus actual product OS/architecture/SDK/device/JVM-native matrix.",
-    "resolution": "DEV-036 records the owner decision of 2026-12-14. Record native macOS arm64 evidence and the separate product matrix at their owning steps.",
+    "gap": "Required S107 native host evidence and exact product OS/architecture/SDK/device/JVM-native lanes, artifact identities and availability.",
+    "resolution": "DEV-036 governs the EQM host. DEV-037 selects the product scope. Record required command/host constraints before S107 and exact product execution at its owning steps.",
     "safe_behavior": "Do not claim unsupported execution/storage/native readiness; portable contracts remain implementable.",
     "status": "direction_approved_evidence_pending",
     "approved_direction": "macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.",
-    "remaining_inputs": "Native host evidence plus actual product OS/architecture/SDK/device/JVM-native matrix.",
-    "approval_reference": "decisions/ADR-0012-approved-review-closure.md"
+    "remaining_inputs": "Required S107 native host evidence and exact product OS/architecture/SDK/device/JVM-native lanes, artifact identities and availability.",
+    "approval_reference": "implementation/COMMIT_SEQUENCE.md#dev-036--initial-macos-arm64-host-matrix"
   },
   {
     "id": "Q03",
@@ -63,13 +63,13 @@
     "id": "Q06",
     "title": "Supported mixed-version combinations",
     "kind": "Product owner decision",
-    "gap": "Actual mixed-version support matrix and scenario expectations.",
-    "resolution": "Use only explicitly approved participant/build cohorts; no invented compatibility window. Record concrete evidence at the owning step; do not re-request settled direction.",
+    "gap": "Exact supported predecessor, candidate and service artifacts, roles, scenario expectations and available evidence per approved combination.",
+    "resolution": "Pin supported combinations at S191 and execute at S199. An unavailable required cohort remains pending and cannot be replaced by an invented old client.",
     "safe_behavior": "Model general subject manifests; do not promise a particular compatibility window.",
     "status": "discovery_required",
-    "approved_direction": "Use only explicitly approved participant/build cohorts; no invented compatibility window.",
-    "remaining_inputs": "Actual mixed-version support matrix and scenario expectations.",
-    "approval_reference": "decisions/ADR-0012-approved-review-closure.md"
+    "approved_direction": "Use the approved supported predecessor mobile client/service combination and declared current cohort, and the CLI product's current-only policy. Require exact participant/build cohorts and refusal of unsupported combinations.",
+    "remaining_inputs": "Exact supported predecessor, candidate and service artifacts, roles, scenario expectations and available evidence per approved combination.",
+    "approval_reference": "implementation/COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification"
   },
   {
     "id": "Q07",
@@ -135,13 +135,13 @@
     "id": "Q12",
     "title": "Business revision/conflict/normalization rules",
     "kind": "Product decision",
-    "gap": "Approved business revision/conflict/normalization/authorization rules and expected scenarios.",
-    "resolution": "Derive executable scenarios from actual product behavior; EQM does not invent business media/edit/sync/auth rules. Record concrete evidence at the owning step; do not re-request settled direction.",
+    "gap": "Exact versioned oracle and native assertions, independent provider observations and reviewed normalization for the selected actors, tasks, artifacts, revisions and operations.",
+    "resolution": "Bind and verify product-owned revision, conflict and authorization rules at their owning steps. Normalize only approved presentation or transport variation and preserve logical identity, effects and permission outcomes.",
     "safe_behavior": "Use labeled synthetic scenarios; real business conformance cannot be claimed until rules and adapters exist.",
     "status": "discovery_required",
-    "approved_direction": "Derive executable scenarios from actual product behavior; EQM does not invent business media/edit/sync/auth rules.",
-    "remaining_inputs": "Approved business revision/conflict/normalization/authorization rules and expected scenarios.",
-    "approval_reference": "decisions/ADR-0012-approved-review-closure.md"
+    "approved_direction": "Apply DEV-037's authorized product lifecycles and the products' own fixture oracles for exact document/review/recovery and original CLI operation/replay.",
+    "remaining_inputs": "Exact versioned oracle and native assertions, independent provider observations and reviewed normalization for the selected actors, tasks, artifacts, revisions and operations.",
+    "approval_reference": "implementation/COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification"
   },
   {
     "id": "Q13",

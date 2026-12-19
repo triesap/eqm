@@ -16,7 +16,7 @@ Execution/security: argv boundaries, explicit environment, absent secret authori
 
 Cryptographic: real fixture signatures plus tampered bytes, wrong identity/issuer/builder/source/artifact/configuration/attempt, missing required verification material, trust rotation/expiry and forged receipt fields. Test exact statement signatures for failed/unknown as well as passing results. Live signer activation is separate from fixture validity.
 
-Product/native: actual discovered Rust/KMP/provider tasks test capture/edit/save acknowledgment/kill/restart/reconnect/retry/review/export, account switching, revocation, concurrent edits, interrupted uploads, stale state and approved mixed-version cohorts. Product-owned business rules define expected conflict/revision semantics; EQM does not invent them.
+Product/native: execute the [DEV-037 product scenarios](../specs/RUNTIME_INTEGRATION.md#initial-qualification-under-dev-037) with pinned native/CLI selectors and independent provider readback. Verify draft process restart and recovery, exact document review and authorization, desktop account/session continuity, and CLI original-operation settlement and replay. Cover the selected correction, interruption, revocation and stale-subject cases and each approved compatibility cohort. Use the product's independent oracle for exact values and logical effect counts.
 
 Performance: populated cold/warm/delta evaluation, source sharing, realistic evidence histories, large profiles/matrices, verification overhead, storage contention, report serialization and activated native boundary. Benchmark correctness and reference parity before timing; document hardware and distributions. Existing constants are not accepted measurements.
 

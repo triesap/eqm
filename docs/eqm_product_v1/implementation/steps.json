@@ -11708,13 +11708,13 @@
     {
       "title": "Discover real product targets and native commands",
       "purpose": "Avoid invented Gradle/Xcode selectors and unsupported platform promises.",
-      "scope": "Resolve Q01/Q02/Q06/Q12 from authorized repos/owners; record product commits, native tasks, selectors, output artifacts, roles and supported cohorts without editing product code yet.",
+      "scope": "Resolve Q01/Q02/Q06/Q12 against both authorized product owners. Pin the selected runtime source, artifacts, providers, native selectors, test and smoke commands, device/SDK/JVM lanes, supported cohorts and evidence owners. Reconcile S107 command discovery with the final subjects before editing product adapters.",
       "files": [
         "docs/eqm_product_v1/implementation/OPEN_QUESTIONS.md",
         "docs/integrations/",
         "examples/"
       ],
-      "tests": "Read manifests/help and verify discovered commands in disposable authorized fixtures; distinguish synthetic versus live lanes.",
+      "tests": "Verify the selected commands in authorized isolated fixtures and distinguish discovery, exact native execution and product acceptance. Record the real source and output identities and the explicit unavailable inputs.",
       "expected": "Real integration has exact known inputs or an explicit blocker instead of fabricated tasks.",
       "commit_message": "docs: record native product integration contracts",
       "requirements": [
@@ -11774,13 +11774,13 @@
     {
       "title": "Define native result adapter contracts",
       "purpose": "Preserve expected selection and subject identity across test frameworks.",
-      "scope": "Specify and implement minimal adapters' common normalized result/receipt boundary for native selectors, cases, attempts and artifacts; do not build a new test framework.",
+      "scope": "Implement the minimal normalized result and receipt boundary for pinned native selectors, expected and executed cases, assertions, attempts and artifacts. Bind source/build/device/profile/provider/fixture and preserve independent observations through normalization. Use existing product test producers.",
       "files": [
         "crates/eqm_runner/src/normalized.rs",
         "crates/eqm_protocol/src/",
         "tests/fixtures/"
       ],
-      "tests": "Equivalent Rust/Kotlin native fixture results normalize identically; missing cases and wrong subject/attempt reject.",
+      "tests": "Equivalent normalized facts from the existing test producers have the same meaning and distinct subjects. Missing, wrong-subject, skipped, filtered, repeated, failed and stale cases retain their correct outcomes and cannot gain coverage.",
       "expected": "Native producers can supply exact conformance evidence independently of UI frameworks.",
       "commit_message": "feat: define native evidence adapter contracts",
       "requirements": [
@@ -11840,14 +11840,14 @@
     {
       "title": "Integrate the Rust product CLI test adapter",
       "purpose": "Verify the product CLI without confusing it with EQM's binary.",
-      "scope": "Bind discovered Rust product tests/inspection/export scenarios to exact EQM selectors and normalized results; implement an authorized adapter or fixture harness without inventing product business logic.",
+      "scope": "Author the Rust CLI consumer workspace and bind the installed CLI support result, exact test/smoke selectors and structured output to its own contract. Reuse the existing support runner and implement only the authorized adapter or focused test changes needed for the named assertions.",
       "files": [
         "examples/",
         "tests/fixtures/",
         "crates/eqm_runner tests",
         "authorized product Rust test adapter path discovered in Q01"
       ],
-      "tests": "Actual fixture/test commands produce bounded subject-bound expected-case results; malformed/missing selection fails.",
+      "tests": "The installed native CLI emits subject-bound selected results and typed errors. Reject wrong or malformed selection and verify the original operation identity is available for provider reconciliation.",
       "expected": "Rust product CLI evidence participates in the common conformance model.",
       "commit_message": "feat: integrate rust product conformance evidence",
       "requirements": [
@@ -11906,16 +11906,16 @@
     },
     {
       "title": "Integrate desktop KMP test evidence",
-      "purpose": "Connect actual control-tower tests to EQM contracts.",
-      "scope": "Bind discovered desktop tasks/selectors/artifacts and normalize account/task projection/review fixtures; keep business UI and source ownership in the product repo.",
+      "purpose": "Connect actual packaged desktop account and session tests to EQM contracts.",
+      "scope": "Author and validate the versioned KMP product workspace with iOS, Android and desktop targets, shared source components, contracts, policies, profiles and lock. Bind the packaged desktop QA selectors for account admission, protected-session restoration and sign-out. Record explicit participation for the selected desktop scope and extend the mobile bindings at S195.",
       "files": [
         "docs/integrations/",
         "examples/",
         "tests/fixtures/",
         "authorized desktop KMP test adapter path discovered in Q01"
       ],
-      "tests": "Native desktop lane validates current/stale/conflicting projection fixtures and exact subject/selection mapping; no JVM/native assumption is fabricated.",
-      "expected": "Desktop conformance evidence comes from real native tests where access exists.",
+      "tests": "Validate the workspace and its distinct target and provider references. Run the packaged account/session flow against the authorized localhost service with the exact selected JVM/build and provider identities. Verify account admission, relaunch restoration, sign-out and exact selected-case coverage.",
+      "expected": "Desktop account/session conformance is supported by actual packaged desktop evidence and its approved participation.",
       "commit_message": "feat: integrate desktop kmp conformance evidence",
       "requirements": [
         "R01",
@@ -11974,15 +11974,15 @@
     {
       "title": "Integrate mobile capture and lifecycle evidence",
       "purpose": "Verify edge behavior through actual platform tests.",
-      "scope": "Bind discovered mobile photo/video/voice/annotation/save-restart/permission fixtures and native task selectors; keep media handling out of EQM's engine.",
+      "scope": "Bind iOS and Android as distinct shipped targets with their shared and native source components. Author the iOS reference and mobile parity scopes for private-draft recovery and document review. Map native restart, document opening, semantic content inspection and review recording to exact distinct assertions.",
       "files": [
         "docs/integrations/",
         "examples/",
         "tests/fixtures/",
         "authorized mobile test adapter path discovered in Q01"
       ],
-      "tests": "Supported device/simulator lanes verify acknowledged persistence/interruption and correct normalized expected cases; unsupported platforms stay explicit.",
-      "expected": "Mobile edge evidence is native and lifecycle-aware rather than a parser-only fixture claim.",
+      "tests": "Run each supported native selector and its device/SDK profile. Prove actual process restart and original-operation recovery. For document review retain each assertion's native and independent content evidence, including the declared accessibility lanes, with unresolved coverage visible.",
+      "expected": "The iOS baseline and Android catch-up are measurable against the same approved behaviors with exact per-target evidence.",
       "commit_message": "feat: integrate mobile edge conformance evidence",
       "requirements": [
         "R01",
@@ -12041,7 +12041,7 @@
     {
       "title": "Integrate provider and runtime observations",
       "purpose": "Bind shared services and actual exposure to exact subjects.",
-      "scope": "Add discovered provider/deployment observation producers and bounded normalization for required sync/exposure facts; distinguish partial from complete trusted inventory.",
+      "scope": "Bind each product's actual observed provider dependencies. Adapt document/owner/revision/effect readback for the mobile scenario and API/worker/owner settlement for the CLI scenario. Retain exposure and inventory coverage and distinguish partial from complete independently verified facts.",
       "files": [
         "crates/eqm_runner/src/inventory.rs",
         "examples/",
@@ -12118,16 +12118,16 @@
     },
     {
       "title": "Implement the cross-runtime lifecycle scenario",
-      "purpose": "Verify the approved capture-to-review-to-export chain.",
-      "scope": "Orchestrate existing native test operations under one approved scenario/campaign: offline capture, edit, terminate/restart, reconnect/retry, desktop review and CLI inspect/export; use synthetic account/task data.",
+      "purpose": "Verify the two approved product lifecycles with exact same-record evidence within each product.",
+      "scope": "Run the mobile-to-authorized-reader/provider current-document scenario and the installed Rust CLI-to-provider support/replay scenario. Execute the selected iOS and Android campaigns with their exact subjects, retain the standalone desktop account/session obligations, and use each product's existing authorized fixture and independent oracle.",
       "files": [
         "tests/fixtures/",
         "examples/",
         "crates/eqm_application tests",
         "authorized native integration test paths from Q01"
       ],
-      "tests": "Intended revision appears exactly once under the correct task with no acknowledged-state loss or cross-account disclosure.",
-      "expected": "End-to-end evidence is independently produced for the actual participant set.",
+      "tests": "Mobile, reader and provider agree on task, authorized actor, opened artifact, exact revision and expected logical effects. CLI, worker and independent owner agree on the original settled operation and replay produces zero new sends. Check acknowledged state, access and exact participant coverage where required.",
+      "expected": "Each product's release scenario has independently produced relational evidence over its actual participant set.",
       "commit_message": "test: verify the evidence lifecycle across runtimes",
       "requirements": [
         "R01",
@@ -12186,13 +12186,13 @@
     {
       "title": "Add product failure and account-boundary scenarios",
       "purpose": "Exercise failure contracts beyond the happy path.",
-      "scope": "Extend the real scenario with approved account switching, permission revocation, concurrent edits, interrupted uploads and stale projections; use owner-defined conflict semantics only.",
+      "scope": "Exercise the approved wrong or revoked actor, stale artifact, material correction, interrupted upload, lost reply and conflicting or delayed outcome cases at their product-owned boundaries. Preserve exact owner-approved transitions and denied effects.",
       "files": [
         "tests/fixtures/",
         "authorized product integration test paths from Q01",
         "docs/eqm_product_v1/specs/ACCEPTANCE_CRITERIA.md"
       ],
-      "tests": "Each interruption/security case follows explicit product invariants and produces distinct expected outcomes; no invented conflict algorithm.",
+      "tests": "The wrong actor or stale artifact cannot record review of a current revision, retained history remains bound to its original revision, interrupted operations reconcile without duplicate logical effects, and invalid or unobserved attempts stay non-authorizing.",
       "expected": "Product assurance covers the approved lifecycle failure boundaries.",
       "commit_message": "test: cover cross-runtime failure and account boundaries",
       "requirements": [
@@ -12252,13 +12252,13 @@
     {
       "title": "Verify approved mixed-version cohorts",
       "purpose": "Demonstrate independently released target compatibility.",
-      "scope": "Execute the scenario for the owner-approved old/new client/provider combinations and role occurrences; add explicit relational outcome comparison where required.",
+      "scope": "Run the separately approved current and supported mixed mobile-client/provider cohorts. Qualify the CLI/provider current-only policy and reject undeclared combinations. Pin the exact builds, provider, participants and expected relational outcomes.",
       "files": [
         "tests/fixtures/",
         "authorized product integration test paths from Q01",
         "examples/"
       ],
-      "tests": "Approved combinations meet declared outcomes; undeclared or mismatched cohorts cannot borrow passing evidence.",
+      "tests": "Approved current and supported mixed product subjects meet the declared outcomes. Absent, unsupported or substituted builds cannot reuse another cohort's passing evidence.",
       "expected": "Compatibility assurance is tied to tested exact cohorts, not a global same-version assumption.",
       "commit_message": "test: verify approved runtime compatibility cohorts",
       "requirements": [
@@ -12318,15 +12318,15 @@
     {
       "title": "Publish a complete consumer integration example",
       "purpose": "Make the intended Rust/KMP adoption reconstructable.",
-      "scope": "Add a small copyable synthetic workspace with shared-source roles, bindings, policies, profiles, native adapter contracts and safe dry-run/check instructions; mark real task substitutions explicitly.",
+      "scope": "Add a small copyable synthetic workspace with shared-source roles, participation, bindings, policies, profiles and native adapter contracts. Document the iOS baseline, Android comparison and selected desktop subset workflow, using safe validation, inspection, impact, dry-run and evaluated-matrix commands.",
       "files": [
         "examples/",
         "docs/integrations/",
         "docs/getting-started.md",
         "tools/xtask/src/main.rs"
       ],
-      "tests": "Example validates and safe fixture smoke tests pass; generated state remains ignored and no fake real-product evidence is committed.",
-      "expected": "Consumers can adopt one real slice without duplicating intent or confusing business/conformance evidence.",
+      "tests": "The example validates and reports missing or changed evidence accurately. Demonstrate that a shared component change reaches its declared dependers and single-target evidence produces a scoped conformance result. Review both actual consumers separately and keep private inputs and generated state out of the public example.",
+      "expected": "Consumers can reconstruct the phased parity workflow and trace an evaluated decision to its product-owned source and evidence.",
       "commit_message": "docs: publish the multi-runtime integration example",
       "requirements": [
         "R01",

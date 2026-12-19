@@ -12,11 +12,11 @@ The new eqm_application crate initially owns application authority/storage/trust
 
 **Kind:** Owner/access decision. **Status:** discovery_required.
 
-**Approved direction:** Discover actual authorized Rust CLI, KMP desktop/mobile and provider repositories/tasks; no synthetic substitute for live acceptance.
+**Approved direction:** DEV-037 selects two authorized product owners, their actual CLI, iOS, Android, desktop and provider roles, and bounded consumer manifests, adapters, test changes and isolated native qualification.
 
-**Remaining inputs:** Actual repository paths, commits, owners, tasks, selectors and outputs.
+**Remaining inputs:** Exact execution commits, owner and evidence references, selected native test and smoke commands, output paths and provider configuration. Candidate coordinates and approved repositories are recorded privately.
 
-**Resolution:** Discover actual authorized Rust CLI, KMP desktop/mobile and provider repositories/tasks; no synthetic substitute for live acceptance. Record concrete evidence at the owning step; do not re-request settled direction.
+**Resolution:** Complete required command discovery before S107. Freeze the real product source/build/provider subjects, native selectors and outputs at S191, then record actual execution at the owning integration steps.
 
 **Safe behavior:** Generic EQM adapters/fixtures can be built; live product acceptance remains blocked.
 
@@ -26,9 +26,9 @@ The new eqm_application crate initially owns application authority/storage/trust
 
 **Approved direction:** macOS arm64 on the approved workstation is the sole initial EQM host for support, qualification, and release. Linux code and tests are optional portability work. Product targets are separate.
 
-**Remaining inputs:** Native host evidence plus actual product OS/architecture/SDK/device/JVM-native matrix.
+**Remaining inputs:** Required S107 native host evidence and exact product OS/architecture/SDK/device/JVM-native lanes, artifact identities and availability. Apply the owning product's support floors and physical-device dispositions to the selected assertions.
 
-**Resolution:** [DEV-036](COMMIT_SEQUENCE.md#dev-036--initial-macos-arm64-host-matrix) records the owner decision of 2026-12-14. Record native macOS arm64 evidence and the separate product matrix at their owning steps.
+**Resolution:** [DEV-036](COMMIT_SEQUENCE.md#dev-036--initial-macos-arm64-host-matrix) governs the EQM host. [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification) selects the product scope. Record required command/host constraints before S107 and exact product execution at its owning steps.
 
 **Safe behavior:** Do not claim unsupported execution/storage/native readiness; portable contracts remain implementable.
 
@@ -77,11 +77,11 @@ values, publish placeholder schemas or claim S015 complete before its checks.
 
 **Kind:** Product owner decision. **Status:** discovery_required.
 
-**Approved direction:** Use only explicitly approved participant/build cohorts; no invented compatibility window.
+**Approved direction:** Use the mobile product's approved supported predecessor-client/service combination and declared current cohort, and the CLI product's current-only policy. Require exact participant/build cohorts and refusal of unsupported combinations.
 
-**Remaining inputs:** Actual mixed-version support matrix and scenario expectations.
+**Remaining inputs:** Exact supported predecessor, candidate and service artifacts, roles, scenario expectations and available evidence per approved combination.
 
-**Resolution:** Use only explicitly approved participant/build cohorts; no invented compatibility window. Record concrete evidence at the owning step; do not re-request settled direction.
+**Resolution:** Pin supported combinations at S191 and execute at S199. An unavailable required cohort remains pending and cannot be replaced by an invented old client.
 
 **Safe behavior:** Model general subject manifests; do not promise a particular compatibility window.
 
@@ -153,11 +153,11 @@ libsqlite3-sys 0.41.0. It records the durability and checkpoint policy.
 
 **Kind:** Product decision. **Status:** discovery_required.
 
-**Approved direction:** Derive executable scenarios from actual product behavior; EQM does not invent business media/edit/sync/auth rules.
+**Approved direction:** Apply DEV-037's authorized product lifecycles and the products' own fixture oracles for exact document/review/recovery and original CLI operation/replay.
 
-**Remaining inputs:** Approved business revision/conflict/normalization/authorization rules and expected scenarios.
+**Remaining inputs:** Exact versioned oracle and native assertions, independent provider observations and reviewed normalization for the selected actors, tasks, artifacts, revisions and operations.
 
-**Resolution:** Derive executable scenarios from actual product behavior; EQM does not invent business media/edit/sync/auth rules. Record concrete evidence at the owning step; do not re-request settled direction.
+**Resolution:** Bind and verify product-owned revision, conflict and authorization rules at their owning steps. Normalize only approved presentation or transport variation and preserve logical identity, effects and permission outcomes.
 
 **Safe behavior:** Use labeled synthetic scenarios; real business conformance cannot be claimed until rules and adapters exist.
 

@@ -16,11 +16,11 @@ Code-complete, locally verified, supported-platform verified and operationally a
 
 ## AC002 — Distinct runtime roles (R02)
 
-**Given:** CLI, desktop, mobile and provider participants are declared.
+**Given:** A Rust product CLI and its providers and a separate product with iOS, Android, desktop and its providers are declared.
 
 **When:** Generate a target/scenario view.
 
-**Required result:** Roles and participant occurrences remain distinct from the EQM developer CLI.
+**Required result:** iOS, Android and desktop remain distinct target occurrences. Each provider participates only in its owning product scope. Product roles and occurrences remain distinct from the EQM developer CLI.
 
 **Evidence lane:** Unit/integration. **Initial status:** not run.
 
@@ -476,11 +476,11 @@ Code-complete, locally verified, supported-platform verified and operationally a
 
 ## AC048 — Product lifecycle scenario (R48)
 
-**Given:** Authorized synthetic or real product fixtures support capture/edit/restart/sync/review/export.
+**Given:** Exact authorized mobile, reader, provider, desktop QA and installed CLI subjects and independently authored product fixture expectations under DEV-037.
 
-**When:** Run full cross-runtime workflow.
+**When:** Execute the approved mobile document and restart/recovery cases and the installed CLI support and replay case through their actual product participants. Qualify the desktop account/session lane and the required negative and compatibility cases.
 
-**Required result:** Correct revision exactly once under correct task; no loss/disclosure; real acceptance distinguished from fixtures.
+**Required result:** Mobile, authorized reader and provider agree on the exact task, actor and current document revision and observe one logical effect per intended operation. The installed CLI and independent provider agree on the original settled operation and replay adds zero sends. Retained acknowledged state and access boundaries are verified in scope. Native evidence accounts for all required subjects and assertions.
 
 **Evidence lane:** Native/product integration. **Initial status:** not run.
 

@@ -6,7 +6,7 @@ Status: approved intent. Requirement IDs R01–R64 are stable traceability keys,
 
 EquivalenceMatrix is a local-first graph of shared product contracts, target-specific bindings, policy/profiles, independently produced evidence, and deterministic conformance/equivalence decisions. Developers, test/release engineers, and authorized operators use it to identify missing work and establish appropriately scoped assurance. It is not a source generator and does not require native targets to share implementations.
 
-The user's product has a Rust command-line application, a Kotlin Multiplatform desktop control tower where users view account/task state and review workflows, and a Kotlin Multiplatform mobile edge application where users add/edit business evidence using photo/video/voice and related annotations. Relevant backend/shared providers participate where cross-runtime contracts depend on them. Exact operating systems, supported versions, source repositories, product API routes, and business rules were not supplied.
+Initial qualification uses a real Rust product CLI and a separate Kotlin Multiplatform product with iOS, Android and desktop targets. The mobile apps act as edge clients, the initial desktop scope is account/session behavior, and the CLI exercises its own support lifecycle. Relevant backend and shared providers participate through exact dependencies within each product. Further desktop review and mobile media participation follow the owning product's approved requirements. See the [DEV-037 scope](RUNTIME_INTEGRATION.md#initial-qualification-under-dev-037).
 
 Business evidence belongs to the product's authorization, storage, revision and synchronization domain. Conformance evidence belongs to EQM. Do not store raw user media in the conformance engine or treat a content hash as proof of a real-world assertion. A user account ID or task ID in a synthetic scenario is not a new EQM account/task data model.
 
@@ -32,7 +32,7 @@ Pull request: use trusted invocation/protected baseline as required; compare can
 
 Release readiness: select protected authority and a candidate subject manifest, complete all required target/provider/scenario obligations, verify every mandatory input, decide readiness, optionally sign the decision, and separately authorize promotion. Post-deployment conformance uses observations that exist after deployment; it cannot be a circular prerequisite for the first deployment.
 
-Product integration: adopt one real capture/edit/sync/review/export slice before multiplying features. Bind real native test selections, runtime observations and build outputs. Synthetic fixtures establish EQM semantics, not actual product readiness.
+Product integration: qualify one bounded lifecycle per product under DEV-037 before expanding coverage. Bind real native test selections, runtime observations and build outputs. Use approved product fixtures as inputs to the actual runtime and keep infrastructure-only fixtures distinct from product evidence.
 
 ## Non-goals and conditional work
 
