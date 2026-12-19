@@ -28,6 +28,10 @@ The caller waits at most one second for group signaling and reaping after
 closing the pipes. Signal failures or expiration of that cleanup window cause
 an explicit supervision failure. The custodian retains ownership through reaping.
 
+The initial host matrix excludes Windows. Local execution requests on Windows
+fail capability admission before worker staging or launch. A future Windows
+backend requires native ownership and shutdown evidence under a separate matrix.
+
 Acquisition commands use one cancellation token for their worker and evidence
 publication. The CLI forwards SIGINT, SIGTERM, and SIGHUP to that token on Unix
 and returns exit 130 with an acquisition cancellation diagnostic. A

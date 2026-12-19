@@ -13,11 +13,22 @@ use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn supports_native_local(definition: &RunnerDefinition) -> bool {
-    cfg!(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    )) && matches!(definition.backend(), RunnerBackend::Local)
+    supports_local_host(std::env::consts::OS, std::env::consts::ARCH)
+        && matches!(definition.backend(), RunnerBackend::Local)
         && definition.guarantees().is_empty()
+}
+
+fn supports_local_host(os: &str, arch: &str) -> bool {
+    matches!((os, arch), ("macos", "aarch64") | ("linux", "x86_64"))
+}
+
+#[cfg(test)]
+#[test]
+fn local_host_matrix_declines_windows_execution() {
+    assert!(supports_local_host("macos", "aarch64"));
+    assert!(supports_local_host("linux", "x86_64"));
+    assert!(!supports_local_host("windows", "aarch64"));
+    assert!(!supports_local_host("windows", "x86_64"));
 }
 
 pub(crate) fn native_environment_source_allowed(

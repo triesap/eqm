@@ -321,7 +321,10 @@ See the [S106 cancellation report](reports/S106.md).
 S107 passed the native process ownership lane and independent source and evidence
 review. See the [S107 report](reports/S107.md).
 
-There are 107 numbered local acceptances. S108–S211 remain (104 steps). The owner approved the two real product
+S108 qualified the unsupported Windows disposition under DEV-036 and the shared
+capability denial. See the [S108 report](reports/S108.md).
+
+There are 108 numbered local acceptances. S109–S211 remain (103 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and
