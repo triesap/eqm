@@ -96,6 +96,14 @@ pub fn diagnostic_registry() -> Result<Vec<DiagnosticDescriptor>, DiagnosticBuil
             remediation: "Supply exact scenario bindings and declared provider/participation authority with complete profile context; protected modes require the independent protected inputs.",
         },
         DiagnosticDescriptor {
+            code: code(502)?,
+            severity: Severity::Warning,
+            title: "matrix assessment is unavailable",
+            authority: "docs/cli.md",
+            explanation: "The matrix lacks an independently checked comparison or exact release assessment for the displayed scope.",
+            remediation: "Provide the exact subject and current independently verified inputs for the selected assessment.",
+        },
+        DiagnosticDescriptor {
             code: code(700)?,
             severity: Severity::Error,
             title: "adapter discovery failed",
@@ -136,7 +144,7 @@ mod tests {
         let registry = diagnostic_registry()?;
         validate_diagnostic_registry(&registry)?;
         let emitted = [
-            1, 100, 200, 300, 301, 302, 303, 304, 305, 500, 501, 700, 701,
+            1, 100, 200, 300, 301, 302, 303, 304, 305, 500, 501, 502, 700, 701,
         ]
         .into_iter()
         .map(|number| DiagnosticCode::from_number(number).ok_or("invalid emitted code"))

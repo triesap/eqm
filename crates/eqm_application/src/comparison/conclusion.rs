@@ -39,9 +39,16 @@ pub struct CheckedComparisonConclusion<'a> {
     relations: BTreeMap<ObligationKey, Option<FacetStatus>>,
     assessments: BTreeMap<OccurrenceId, &'a CompleteParticipantConformance>,
     missing_occurrences: BTreeSet<OccurrenceId>,
+    universe: &'a eqm_engine::RequiredUniverse,
 }
 
 impl<'a> CheckedComparisonConclusion<'a> {
+    /// Exact frozen universe against which this conclusion was admitted.
+    #[must_use]
+    pub const fn universe(&self) -> &'a eqm_engine::RequiredUniverse {
+        self.universe
+    }
+
     /// Approved shared comparison context.
     #[must_use]
     pub const fn context_digest(&self) -> ComparisonContextDigest {
@@ -98,7 +105,7 @@ impl<'a> CheckedComparisonConclusion<'a> {
 /// no release authority.
 pub fn conclude_checked_comparison<'a>(
     checked: &CheckedComparisonOutcome,
-    prepared: &PreparedObligationIdentities,
+    prepared: &'a PreparedObligationIdentities,
     assessments: BTreeMap<OccurrenceId, &'a CompleteParticipantConformance>,
     authority: &dyn ComparisonRuleAuthority,
     extra_targets: &BTreeSet<TargetId>,
@@ -294,6 +301,7 @@ pub fn conclude_checked_comparison<'a>(
         relations,
         assessments,
         missing_occurrences,
+        universe,
     })
 }
 

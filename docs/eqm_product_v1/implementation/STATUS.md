@@ -445,7 +445,10 @@ with explicit outcome, freshness, trust, and scope results. See the
 S146 qualified conformance and evidence matrices over the same complete
 evaluated scope as check. See the [S146 report](reports/S146.md).
 
-There are 146 numbered local acceptances. S147–S211 remain (65 steps). The owner approved the two real product
+S147 qualified the selected-cohort comparison and the exposure and release
+matrices. See the [S147 report](reports/S147.md).
+
+There are 147 numbered local acceptances. S148–S211 remain (64 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

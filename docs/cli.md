@@ -68,6 +68,17 @@ write. Collision checks and writes are atomic.
 records may be omitted with `truncated` and `omitted_bytes` set. A budget that
 cannot hold the obligations and findings returns a limit error.
 
+The `equivalence` matrix shows checked relational conclusions across the
+complete selected cohort. `--target` selects which units to display. A missing
+checked context, participant or end-to-end observation leaves the comparison
+unknown with a diagnostic.
+
+`matrix exposure` and `matrix release` accept `--release-record PATH` to name
+the exact release subject, using the same protected checks as `release check`.
+Exposure reports verified runtime comparisons by surface. The release row
+reports the exact target-wide verdict. Unavailable subjects or verification
+leave the corresponding cells unknown.
+
 `obligations` supports human and JSON output. It lists required coordinates as
 `pending`, with every unresolved reason retained as `unknown` or justified
 `not_applicable`. It does not read evidence or infer satisfaction, missing evidence,

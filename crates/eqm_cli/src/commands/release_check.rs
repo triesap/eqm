@@ -48,41 +48,157 @@ fn execute_with_authority(
         .to_owned();
     let request = SessionRequest::at(parsed.global, parsed.command.name, now);
     let session = prepare(&request, start)?;
-    let (record_dto, record, record_bytes) = read_release_record(&session, &record_path)?;
-    let target_configuration =
-        eqm_application::prepare_target_configuration(&session, record.target())?
-            .digest()
-            .as_digest();
     let input =
         evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
+    let assessed = assess_release(&session, &input, &record_path, authority)?;
+    release_execution(
+        &session,
+        assessed.record,
+        assessed.status,
+        assessed.conformance,
+        assessed.exposure,
+        now,
+        offline,
+    )
+}
+
+pub(super) struct ReleaseAssessment {
+    record: ReleaseRecordDto,
+    status: ReleaseGateStatus,
+    conformance: Option<TargetConformance>,
+    exposure: &'static str,
+    runtime: BTreeMap<String, ReleaseCheck>,
+    scope: Option<eqm_engine::CompleteParticipantConformance>,
+    subject: ReleaseRecord,
+    unavailability: Option<&'static str>,
+}
+
+impl ReleaseAssessment {
+    pub(super) fn describes_column(&self, column: &eqm_engine::MatrixAxisKey) -> bool {
+        matches!(column, eqm_engine::MatrixAxisKey::Target(target) if target == self.subject.target())
+    }
+
+    pub(super) fn unavailable_reason(&self) -> &'static str {
+        self.unavailability
+            .unwrap_or("The exact release assessment lacks required verified input for this cell.")
+    }
+}
+
+pub(super) fn project_release_assessment(
+    kind: eqm_engine::MatrixKind,
+    universe: &eqm_engine::RequiredUniverse,
+    assessment: Option<&ReleaseAssessment>,
+    unit: Option<&eqm_domain::UnitId>,
+    target: Option<&TargetId>,
+) -> Result<eqm_engine::Matrix, eqm_engine::MatrixError> {
+    use eqm_engine::{AuthorityOrigin, EvaluationMode, MatrixAxisKey, MatrixError, MatrixStatus};
+
+    let exact = assessment.and_then(|assessment| {
+        assessment
+            .scope
+            .as_ref()
+            .map(|scope| (assessment, scope.resolution().universe()))
+    });
+    if exact.is_some_and(|(assessment, scope)| {
+        scope.mode() != EvaluationMode::Release
+            || scope.authority_origin() != AuthorityOrigin::ProtectedBaseline
+            || scope.release_context() != Some(assessment.subject.record_digest())
+            || !scope
+                .policy()
+                .required_targets()
+                .contains(assessment.subject.target())
+            || assessment.record.target != assessment.subject.target().as_str()
+    }) {
+        return Err(MatrixError::ForeignAssessmentContext);
+    }
+    let mut matrix = eqm_engine::prepare_release_matrix(
+        kind,
+        exact.map_or(universe, |(_, scope)| scope),
+        unit,
+        target,
+    )?;
+    if let Some(assessment) = assessment {
+        for column in &mut matrix.columns {
+            if assessment.describes_column(&column.key) {
+                column.label = format!("{} ({})", column.label, assessment.subject.record_digest())
+                    .into_boxed_str();
+            }
+        }
+    }
+    if let Some((assessment, _)) = exact {
+        for cell in &mut matrix.cells {
+            if !assessment.describes_column(&cell.column) {
+                continue;
+            }
+            cell.value.status = match &cell.row {
+                MatrixAxisKey::ReleaseGate => match assessment.status {
+                    ReleaseGateStatus::Pass => MatrixStatus::Pass,
+                    ReleaseGateStatus::Conditional => MatrixStatus::Conditional,
+                    ReleaseGateStatus::Fail => MatrixStatus::Fail,
+                    ReleaseGateStatus::Unknown => MatrixStatus::Unknown,
+                },
+                MatrixAxisKey::Unit(unit) => match assessment.runtime.get(unit.as_str()) {
+                    Some(ReleaseCheck::Match) => MatrixStatus::Pass,
+                    Some(ReleaseCheck::Waived) => MatrixStatus::Conditional,
+                    Some(ReleaseCheck::Mismatch) => MatrixStatus::Fail,
+                    Some(ReleaseCheck::Unknown) | None => MatrixStatus::Unknown,
+                },
+                _ => return Err(MatrixError::UnsupportedResolutionKind),
+            };
+        }
+    }
+    Ok(matrix)
+}
+
+pub(super) fn assess_release_for_matrix(
+    session: &PreparedSession,
+    input: &eqm_application::PolicySelectionRequest,
+    record_path: &str,
+) -> Result<ReleaseAssessment, Box<dyn Error>> {
+    assess_release(session, input, record_path, &UnconfiguredTrust)
+}
+
+fn assess_release(
+    session: &PreparedSession,
+    input: &eqm_application::PolicySelectionRequest,
+    record_path: &str,
+    authority: &impl ReleaseTrustAuthority,
+) -> Result<ReleaseAssessment, Box<dyn Error>> {
+    let now = session.evaluation_time();
+    let (record_dto, record, record_bytes) = read_release_record(session, record_path)?;
+    let target_configuration =
+        eqm_application::prepare_target_configuration(session, record.target())?
+            .digest()
+            .as_digest();
     let prepared = match eqm_application::prepare_protected_obligations(
         session.finalized(),
         eqm_engine::EvaluationMode::Release,
-        &input,
+        input,
         authority.graph_provider(),
         Some(record.record_digest()),
     ) {
         Ok(prepared) => prepared,
         Err(eqm_application::ProtectedPreparationError::Authority(_)) => {
-            return release_execution(
-                &session,
-                record_dto,
-                ReleaseGateStatus::Unknown,
-                None,
-                "protected_authority:unknown",
-                now,
-                offline,
-            );
+            return Ok(ReleaseAssessment {
+                record: record_dto,
+                status: ReleaseGateStatus::Unknown,
+                conformance: None,
+                exposure: "protected_authority:unknown",
+                runtime: BTreeMap::new(),
+                scope: None,
+                subject: record,
+                unavailability: Some("Independent protected release authority is unavailable."),
+            });
         }
         Err(error) => return Err(error.into()),
     };
     let selection = prepared.selection();
     let obligations = prepared.derivation();
     // The protected denominator is fixed before any evidence is read or filtered.
-    let paths = attest::evidence_paths(&session, &BTreeSet::new())?;
-    let evidence = attest::read_evidence_originals(&session, &paths)?;
+    let paths = attest::evidence_paths(session, &BTreeSet::new())?;
+    let evidence = attest::read_evidence_originals(session, &paths)?;
     let evidence_originals = unique_evidence_originals(&evidence);
-    let runtime_facts = read_runtime_facts(&session)?;
+    let runtime_facts = read_runtime_facts(session)?;
     let profile_values = super::attest::selected_profile_values(selection)?;
     let matching = evidence
         .iter()
@@ -92,7 +208,7 @@ fn execute_with_authority(
                 && value.subject.source_commit == record.source_commit().as_str()
                 && value.release_record_digest.as_deref() == Some(&record_dto.record_digest)
                 && obligations.obligations.keys().any(|key| {
-                    evidence_coordinate_matches(&session, key, value, &record_dto, &profile_values)
+                    evidence_coordinate_matches(session, key, value, &record_dto, &profile_values)
                 })
         })
         .collect::<Vec<_>>();
@@ -102,7 +218,7 @@ fn execute_with_authority(
     let evidence_set_digest = evidence_set_digest(&matching);
     let referenced_runtime_digest = common_runtime_digest(&matching);
     let runtime = exact_runtime_snapshot(
-        &session,
+        session,
         &record_dto,
         &profile_values,
         referenced_runtime_digest,
@@ -120,7 +236,7 @@ fn execute_with_authority(
         evidence_set_digest,
         runtime_facts_digest: runtime_digest
             .unwrap_or_else(|| Sha256Digest::hash_content(b"missing")),
-        trust_config_digest: attest::trust_config_digest(&session),
+        trust_config_digest: attest::trust_config_digest(session),
         release_record_digest: record.record_digest(),
         evaluated_at: now,
     };
@@ -188,7 +304,7 @@ fn execute_with_authority(
         &EvidenceEvaluationContext {
             verification: &verification,
             originals: &evidence_originals,
-            session: &session,
+            session,
             record: &record_dto,
             runtime_digest,
             release_trust: record_trust,
@@ -237,12 +353,28 @@ fn execute_with_authority(
                     runtime_digest,
                 )
         });
-    let exposure = runtime
+    let runtime_comparison = runtime
         .filter(|_| runtime_trust.is_some())
-        .zip(authority.expected_runtime_facts())
-        .map_or(ReleaseCheck::Unknown, |((snapshot, _), expected)| {
-            compare_runtime_exposure(snapshot, expected)
+        .zip(authority.expected_runtime_facts());
+    let exposure = runtime_comparison.map_or(ReleaseCheck::Unknown, |((snapshot, _), expected)| {
+        compare_runtime_exposure(snapshot, expected)
+    });
+    let runtime = runtime_comparison
+        .filter(|_| context_complete && runtime_trust == Some(TrustLevel::SignedCi))
+        .map_or_else(BTreeMap::new, |((snapshot, _), expected)| {
+            compare_runtime_exposure_by_surface(snapshot, expected)
         });
+    let unavailability = if !context_complete || runtime_trust != Some(TrustLevel::SignedCi) {
+        Some(
+            "Current, independently verified runtime facts for the exact release context are unavailable.",
+        )
+    } else if runtime_comparison.is_none_or(|(_, expected)| expected.is_empty()) {
+        Some("The independently approved runtime expectation is unavailable.")
+    } else if exposure == ReleaseCheck::Unknown {
+        Some("A required runtime fact is absent from the checked observation.")
+    } else {
+        None
+    };
     let waivers = BTreeSet::new();
     let input = ReleaseGateInput {
         expected_subject: ReleaseSubject::from(&record),
@@ -258,19 +390,20 @@ fn execute_with_authority(
         empty_scope_authorized: false,
     };
     let status = evaluate_release_gate(&input);
-    release_execution(
-        &session,
-        record_dto,
+    Ok(ReleaseAssessment {
+        record: record_dto,
         status,
-        Some(conformance),
-        match exposure {
+        conformance: Some(conformance),
+        exposure: match exposure {
             ReleaseCheck::Match => "runtime_facts:match",
             ReleaseCheck::Mismatch => "runtime_facts:mismatch",
             ReleaseCheck::Unknown | ReleaseCheck::Waived => "runtime_facts:unknown",
         },
-        now,
-        offline,
-    )
+        runtime,
+        scope: Some(participants),
+        subject: record,
+        unavailability,
+    })
 }
 
 fn release_execution(
@@ -405,22 +538,50 @@ fn compare_runtime_exposure(
     if expected.is_empty() {
         return ReleaseCheck::Unknown;
     }
-    let mut comparison = ReleaseCheck::Match;
+    expected
+        .iter()
+        .map(|wanted| compare_runtime_fact(snapshot, wanted))
+        .fold(ReleaseCheck::Match, summarize_runtime_comparison)
+}
+
+fn compare_runtime_exposure_by_surface(
+    snapshot: &RuntimeFactsDto,
+    expected: &[RuntimeFactDto],
+) -> BTreeMap<String, ReleaseCheck> {
+    let mut values = BTreeMap::new();
     for wanted in expected {
-        let Ok(index) = snapshot.facts.binary_search_by(|value| {
-            (&value.surface, &value.dimension, &value.key).cmp(&(
-                &wanted.surface,
-                &wanted.dimension,
-                &wanted.key,
-            ))
-        }) else {
-            return ReleaseCheck::Unknown;
-        };
-        if snapshot.facts[index].value != wanted.value {
-            comparison = ReleaseCheck::Mismatch;
-        }
+        let comparison = compare_runtime_fact(snapshot, wanted);
+        values
+            .entry(wanted.surface.clone())
+            .and_modify(|existing| *existing = summarize_runtime_comparison(*existing, comparison))
+            .or_insert(comparison);
     }
-    comparison
+    values
+}
+
+fn compare_runtime_fact(snapshot: &RuntimeFactsDto, wanted: &RuntimeFactDto) -> ReleaseCheck {
+    let Ok(index) = snapshot.facts.binary_search_by(|value| {
+        (&value.surface, &value.dimension, &value.key).cmp(&(
+            &wanted.surface,
+            &wanted.dimension,
+            &wanted.key,
+        ))
+    }) else {
+        return ReleaseCheck::Unknown;
+    };
+    if snapshot.facts[index].value == wanted.value {
+        ReleaseCheck::Match
+    } else {
+        ReleaseCheck::Mismatch
+    }
+}
+
+fn summarize_runtime_comparison(left: ReleaseCheck, right: ReleaseCheck) -> ReleaseCheck {
+    match (left, right) {
+        (ReleaseCheck::Unknown, _) | (_, ReleaseCheck::Unknown) => ReleaseCheck::Unknown,
+        (ReleaseCheck::Mismatch, _) | (_, ReleaseCheck::Mismatch) => ReleaseCheck::Mismatch,
+        _ => ReleaseCheck::Match,
+    }
 }
 
 fn read_release_record(
@@ -1225,6 +1386,176 @@ pub(crate) mod tests {
             SessionRequest::new(Default::default(), crate::cli::CommandName::ReleaseCheck);
         let session = prepare(&request, root)?;
         assert!(read_release_record(&session, "eqm.lock").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn matrix_assessments_share_release_and_runtime_verdicts() -> Result<(), Box<dyn Error>> {
+        use eqm_engine::{MatrixKind, MatrixStatus};
+
+        let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
+        let root = repository.path();
+        let now = "2026-08-08T12:00:00Z".parse()?;
+        let mut authority = checked_release_authority(root, now)?;
+        let invocation = release_invocation("pass")?;
+        let path = option(&invocation, "--release-record")
+            .ok_or("release fixture path")?
+            .to_owned();
+        let selection = evaluation::selection_request_with_scopes(
+            invocation.global.policy.as_deref(),
+            &invocation.global.profiles,
+            &invocation.global.scenarios,
+        )?;
+        let session = prepare(
+            &SessionRequest::at(invocation.global, invocation.command.name, now),
+            root,
+        )?;
+        let unit = "account.create.signup.otp".parse()?;
+        let target = TargetId::new("web")?;
+        let exact_runtime = authority.runtime_expectations.clone();
+        for (check, surface, expected) in [
+            (Some(true), "account.create.signup.otp", MatrixStatus::Pass),
+            (Some(false), "account.create.signup.otp", MatrixStatus::Fail),
+            (
+                Some(true),
+                "account.create.signup.identifier",
+                MatrixStatus::Unknown,
+            ),
+            (None, "account.create.signup.otp", MatrixStatus::Unknown),
+        ] {
+            authority.runtime_expectations = check
+                .into_iter()
+                .map(|expected| {
+                    let mut value = exact_runtime[0].clone();
+                    value.surface = surface.to_owned();
+                    value.value = eqm_protocol::FactValueDto::Boolean(expected);
+                    value
+                })
+                .collect();
+            let mut assessed = assess_release(&session, &selection, &path, &authority)?;
+            let resolution = assessed
+                .scope
+                .as_ref()
+                .ok_or("protected fixture scope")?
+                .resolution();
+            let runtime = project_release_assessment(
+                MatrixKind::Exposure,
+                resolution.universe(),
+                Some(&assessed),
+                Some(&unit),
+                Some(&target),
+            )?;
+            let release = project_release_assessment(
+                MatrixKind::Release,
+                resolution.universe(),
+                Some(&assessed),
+                Some(&unit),
+                Some(&target),
+            )?;
+            let [exposure_cell] = runtime.cells.as_slice() else {
+                return Err("one runtime comparison cell".into());
+            };
+            let [release_cell] = release.cells.as_slice() else {
+                return Err("one release gate cell".into());
+            };
+            assert_eq!(exposure_cell.value.status, expected);
+            assert_eq!(release_cell.value.status, expected);
+            let retained = assessed.subject.clone();
+            assessed.subject = ReleaseRecord::new(
+                target.clone(),
+                retained.app_version().clone(),
+                retained.build_number().clone(),
+                retained.source_commit().clone(),
+                retained.artifact_digest(),
+                retained.channel(),
+                retained.released_at(),
+                retained.producer().clone(),
+                retained.claimed_trust(),
+                Sha256Digest::hash_content(b"foreign same-target release record"),
+            );
+            assert!(matches!(
+                project_release_assessment(
+                    MatrixKind::Exposure,
+                    resolution.universe(),
+                    Some(&assessed),
+                    Some(&unit),
+                    Some(&target),
+                ),
+                Err(eqm_engine::MatrixError::ForeignAssessmentContext)
+            ));
+            let other_target = TargetId::new("ios")?;
+            assert!(
+                resolution
+                    .universe()
+                    .policy()
+                    .required_targets()
+                    .contains(&other_target)
+            );
+            assessed.subject = ReleaseRecord::new(
+                other_target,
+                retained.app_version().clone(),
+                retained.build_number().clone(),
+                retained.source_commit().clone(),
+                retained.artifact_digest(),
+                retained.channel(),
+                retained.released_at(),
+                retained.producer().clone(),
+                retained.claimed_trust(),
+                retained.record_digest(),
+            );
+            assert!(matches!(
+                project_release_assessment(
+                    MatrixKind::Release,
+                    resolution.universe(),
+                    Some(&assessed),
+                    Some(&unit),
+                    None,
+                ),
+                Err(eqm_engine::MatrixError::ForeignAssessmentContext)
+            ));
+        }
+        let unverified = assess_release_for_matrix(&session, &selection, &path)?;
+        assert_eq!(unverified.status, ReleaseGateStatus::Unknown);
+        assert!(unverified.runtime.is_empty());
+        use crate::cli::{ParseOutcome, parse};
+        for kind in ["exposure", "release"] {
+            let ParseOutcome::Run(parsed) = parse([
+                "--policy",
+                "consumer.critical_flow@1",
+                "--profile",
+                "audience.default@1=region:us",
+                "matrix",
+                kind,
+                "--release-record",
+                &path,
+                "--target",
+                "web",
+                "--format",
+                "json",
+            ])?
+            else {
+                return Err("matrix release fixture request".into());
+            };
+            let output = super::super::matrix::execute(parsed, root)?.payload.json;
+            assert_eq!(output["context"]["mode"], "release");
+            assert_eq!(output["result"]["cells"][0]["status"], "unknown");
+            assert!(
+                output["result"]["columns"][0]["label"]
+                    .as_str()
+                    .is_some_and(|label| label.contains(&unverified.record.record_digest))
+            );
+            assert!(
+                output["diagnostics"]
+                    .as_array()
+                    .ok_or("matrix diagnostics")?
+                    .iter()
+                    .any(|entry| {
+                        entry["code"] == "EQM-E0502"
+                            && entry["message"]
+                                == "Independent protected release authority is unavailable."
+                    })
+            );
+        }
         Ok(())
     }
 

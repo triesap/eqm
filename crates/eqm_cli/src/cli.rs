@@ -350,6 +350,11 @@ where
                     takes_value: true,
                     repeatable: false,
                 },
+                OptionSpec {
+                    name: "--release-record",
+                    takes_value: true,
+                    repeatable: false,
+                },
             ],
         ),
         "obligations" => (
@@ -719,6 +724,14 @@ fn validate_command(
         )
     {
         return Err(usage("invalid matrix kind"));
+    }
+    if name == CommandName::Matrix
+        && one(options, "--release-record").is_some()
+        && !matches!(operands[0].as_str(), "exposure" | "release")
+    {
+        return Err(usage(
+            "`--release-record` requires an exposure or release matrix",
+        ));
     }
     for (option, minimum, maximum) in [
         ("--max-bytes", 1_024u64, 1_048_576u64),

@@ -1,8 +1,8 @@
 //! Stable exhaustive matrix construction for evaluation views.
 
 use crate::{
-    CompletePolicyResolution, FacetStatus, ObligationKey, ScopeSubject, UnresolvedCoordinate,
-    UnresolvedReason,
+    CompletePolicyResolution, FacetStatus, ObligationKey, RequiredUniverse, ScopeSubject,
+    UnresolvedCoordinate, UnresolvedReason,
 };
 use eqm_domain::{DiagnosticCode, Facet, LocalRequirementId, SurfaceId, TargetId, UnitId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +33,10 @@ pub enum MatrixAxisKey {
     Unit(UnitId),
     /// Independently evaluated facet.
     Facet(Facet),
+    /// The complete required target cohort of the selected policy.
+    RequiredCohort,
+    /// The exact release gate, which is assessed per release subject.
+    ReleaseGate,
 }
 
 /// One matrix row or column descriptor.
@@ -392,6 +396,93 @@ impl From<FacetStatus> for MatrixStatus {
     }
 }
 
+/// Enumerates a release or exposure view's exact display coordinates.
+/// This operation supplies no observations or assurance verdicts.
+pub fn prepare_release_matrix(
+    kind: MatrixKind,
+    universe: &RequiredUniverse,
+    unit: Option<&UnitId>,
+    target: Option<&TargetId>,
+) -> Result<Matrix, MatrixError> {
+    let required_targets = universe.policy().required_targets();
+    let unit_membership = unit.filter(|_| kind == MatrixKind::Release).map(|unit| {
+        let participating: BTreeSet<_> = universe
+            .coordinates()
+            .iter()
+            .filter(|key| &key.unit == unit)
+            .flat_map(|key| key.subject.targets())
+            .collect();
+        let unresolved: Vec<_> = universe
+            .unresolved()
+            .iter()
+            .filter(|key| &key.unit == unit)
+            .collect();
+        (participating, unresolved)
+    });
+    if unit_membership.as_ref().is_some_and(|(_, unresolved)| {
+        required_targets.len().saturating_mul(unresolved.len()) > crate::MAX_COMPLETE_COVERAGE_WORK
+    }) {
+        return Err(MatrixError::Limit);
+    }
+    let columns: BTreeMap<_, _> = required_targets
+        .iter()
+        .filter(|value| target.is_none_or(|target| *value == target))
+        .filter(|value| {
+            unit_membership
+                .as_ref()
+                .is_none_or(|(participating, unresolved)| {
+                    participating.contains(*value)
+                        || unresolved.iter().any(|key| unresolved_affects(key, value))
+                })
+        })
+        .map(|target| {
+            (
+                MatrixAxisKey::Target(target.clone()),
+                target.to_string().into_boxed_str(),
+            )
+        })
+        .collect();
+    let rows: BTreeMap<_, _> = match kind {
+        MatrixKind::Release => {
+            BTreeMap::from([(MatrixAxisKey::ReleaseGate, "Exact release gate".into())])
+        }
+        MatrixKind::Exposure => {
+            let mut units: BTreeSet<_> = universe
+                .coordinates()
+                .iter()
+                .map(|key| key.unit.clone())
+                .chain(universe.unresolved().iter().map(|value| value.unit.clone()))
+                .collect();
+            for binding in universe.context.graph.bindings().values() {
+                if !universe
+                    .policy()
+                    .required_targets()
+                    .contains(binding.target())
+                {
+                    continue;
+                }
+                for exposure in binding.exposures() {
+                    let surface = UnitId::new(exposure.surface().as_str())
+                        .map_err(|_| MatrixError::UnresolvedRequirement)?;
+                    units.insert(surface);
+                }
+            }
+            units
+                .into_iter()
+                .filter(|value| unit.is_none_or(|unit| value == unit))
+                .map(|unit| {
+                    (
+                        MatrixAxisKey::Unit(unit.clone()),
+                        unit.to_string().into_boxed_str(),
+                    )
+                })
+                .collect()
+        }
+        _ => return Err(MatrixError::UnsupportedResolutionKind),
+    };
+    generate_matrix(kind, rows, columns, BTreeMap::new())
+}
+
 /// Generates a complete stable matrix from explicit required axes and known values.
 pub fn generate_matrix(
     kind: MatrixKind,
@@ -405,6 +496,9 @@ pub fn generate_matrix(
     if rows.values().any(|label| label.is_empty()) || columns.values().any(|label| label.is_empty())
     {
         return Err(MatrixError::EmptyLabel);
+    }
+    if rows.len().saturating_mul(columns.len()) > crate::MAX_COMPLETE_COVERAGE_WORK {
+        return Err(MatrixError::Limit);
     }
     if values
         .keys()
@@ -463,6 +557,8 @@ pub enum MatrixError {
     Limit,
     /// A retained unresolved coordinate lacks its frozen requirement definition.
     UnresolvedRequirement,
+    /// An assessed verdict belongs to a different or unavailable frozen scope.
+    ForeignAssessmentContext,
 }
 
 impl Display for MatrixError {

@@ -614,10 +614,20 @@ fn comparison_requires_the_same_cohort_and_observed_relational_rule() -> Result<
             ..verification
         },
     )?;
+    let failed_result = conclude(&cohort, &failed, &declarations)?;
     assert_eq!(
-        conclude(&cohort, &failed, &declarations)?.result().status,
+        failed_result.result().status,
         EquivalenceStatus::NotEquivalent
     );
+    assert!(matches!(
+        eqm_application::query::generate_comparison_matrix(
+            failed.resolution(),
+            Some(&result),
+            Some(&key.unit),
+            None,
+        ),
+        Err(eqm_engine::MatrixError::ForeignAssessmentContext)
+    ));
 
     let missing_campaign = assess_authorized_campaign(universe, expected, Some(&policy), &[])?;
     let missing_executable = assess_executable_selections(universe, expected, &[])?;
@@ -633,6 +643,32 @@ fn comparison_requires_the_same_cohort_and_observed_relational_rule() -> Result<
         },
     )?;
     let missing_result = conclude(&cohort, &missing, &declarations)?;
+    for (snapshot, conclusion, expected) in [
+        (&accepted, &result, eqm_engine::MatrixStatus::Pass),
+        (&failed, &failed_result, eqm_engine::MatrixStatus::Fail),
+        (&missing, &missing_result, eqm_engine::MatrixStatus::Unknown),
+    ] {
+        let matrix = eqm_application::query::generate_comparison_matrix(
+            snapshot.resolution(),
+            Some(conclusion),
+            Some(&key.unit),
+            None,
+        )?;
+        let [cell] = matrix.cells.as_slice() else {
+            return Err("one checked comparison cell".into());
+        };
+        assert_eq!(cell.value.status, expected);
+        assert!(cell.value.obligations.contains(&key));
+        assert_eq!(
+            matrix,
+            eqm_application::query::generate_comparison_matrix(
+                snapshot.resolution(),
+                Some(conclusion),
+                Some(&key.unit),
+                Some(&scope.target),
+            )?
+        );
+    }
     assert_eq!(missing_result.result().status, EquivalenceStatus::Unknown);
     assert_eq!(
         missing_result.relations().get(&key),

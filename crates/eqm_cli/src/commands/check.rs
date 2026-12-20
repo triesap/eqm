@@ -596,6 +596,13 @@ mod tests {
                 .ok_or("filtered evidence cells")?
                 .contains(cell)
         );
+        let cohort = run("equivalence", &[])?;
+        assert_eq!(cohort, run("equivalence", &["--target", "android"])?);
+        assert_eq!(cohort["cells"][0]["status"], "unknown");
+        assert_eq!(
+            cohort["cells"][0]["obligations"].as_array().map(Vec::len),
+            Some(2)
+        );
         Ok(())
     }
 
