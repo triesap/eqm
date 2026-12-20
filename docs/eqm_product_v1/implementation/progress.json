@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S143",
+ "next_step": "S144",
  "implementation": "in_progress",
- "local_verification": "S142 accepted. Native macOS arm64 bounded decision change polling, full standard gate and independent review passed. 142 numbered steps accepted.",
+ "local_verification": "S143 and EQM-P09 accepted. Native macOS arm64 checked evidence lifecycle, snapshot queries and replay, schema and named security checks, full standard gate and independent review passed. 143 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2890,7 +2890,7 @@
   {
    "id": "S142",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "0148d8d422f9736269083bf4989c2ef5585db97b",
    "report": "implementation/reports/S142.md",
    "verification": ["exact feed, publication sequence and decision snapshot identity; unchanged, contiguous transition and explicit resync", "bounded retention for slow or canceled polling, no replay on digest reuse or across feeds, and fail-closed sequence exhaustion", "native application and protocol owning, standard, package structure and independent source and evidence gates passed"],
    "baseline_exceptions": [],
@@ -2898,11 +2898,12 @@
   },
   {
    "id": "S143",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S143.md",
+   "verification": ["exact checked file import to committed original and frozen decision, with wrong context and substituted original refused", "same-snapshot byte parity across live and archived views and pages, visible missing and stale facts, separate historical replay and current eligibility", "native application owning, schemas, named security, full standard, package structure and independent local EQM-P09 exit review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S144",
@@ -3772,7 +3773,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S142 accepted. S143 pending.",
+ "planning_status": "DEV-037 product scope approved. S143 and EQM-P09 accepted. S144 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3789,7 +3790,7 @@
   "scope": "All 64 requirements and acceptance cases, F01-F20, RA01-RA21, the ordered 15-cycle sequence and DEV-001.",
   "limits": "Approval settles recommended direction; it does not supply undisclosed product repositories, business policies, operational identities or access. Optional embedding remains inactive; publication/deployment and live enforcement remain separately authorized."
  },
- "next_cycle": "EQM-P09",
+ "next_cycle": "EQM-P10",
  "active_step": null,
  "cycles": [
   {
@@ -3878,19 +3879,20 @@
    "id": "EQM-P09",
    "first_step": "S132",
    "last_step": "S143",
-   "status": "in_progress",
-   "completed_steps": 11,
+   "status": "complete",
+   "completed_steps": 12,
    "total_steps": 12,
-   "accepted_steps": 11,
-   "next_step": "S143"
+   "accepted_steps": 12
   },
   {
    "id": "EQM-P10",
    "first_step": "S144",
    "last_step": "S157",
-   "status": "pending",
+   "status": "in_progress",
    "completed_steps": 0,
-   "total_steps": 14
+   "total_steps": 14,
+   "accepted_steps": 0,
+   "next_step": "S144"
   },
   {
    "id": "EQM-P11",
@@ -4147,7 +4149,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S143",
+ "next_checkpoint": "S144",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5251,7 +5253,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S143",
+ "first_unfinished_original_step": "S144",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

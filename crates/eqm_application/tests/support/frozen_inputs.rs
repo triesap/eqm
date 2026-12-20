@@ -11,8 +11,8 @@ use eqm_application::storage::{
     open_read_only_store,
     sqlite::{
         DecisionArchiveError, FreezeEvaluationError, FreezeEvaluationRequest,
-        FrozenEvaluationInputs, FrozenSupportingInput, FrozenVerificationInput,
-        ReadOnlyEvidenceIndex, StoreEvidenceIndex, SupportingRecordError,
+        FrozenEvaluationInputs, FrozenSupportingInput, FrozenVerificationInput, ImportDelivery,
+        IndexPublicationError, ReadOnlyEvidenceIndex, StoreEvidenceIndex, SupportingRecordError,
         SupportingRecordExpectation,
     },
     stage_evidence_object,
@@ -75,19 +75,6 @@ pub(super) struct Fixture<'a> {
         &'a dyn Fn(&VerificationRequest<'_>, bool) -> Result<(), VerificationError>,
     pub(super) facet_expectations: &'a [CompleteCoverageExpectation],
     pub(super) facet_deliveries: &'a [CompleteEvidenceDelivery<'a>],
-}
-
-#[derive(Default)]
-struct AcquisitionSpy(std::cell::Cell<usize>);
-
-impl eqm_application::Executor for AcquisitionSpy {
-    fn execute(
-        &self,
-        _: &eqm_application::AcquisitionRequest,
-    ) -> Result<eqm_application::AcquisitionReceipt, eqm_application::AcquisitionError> {
-        self.0.set(self.0.get() + 1);
-        Err(eqm_application::AcquisitionError::Failed)
-    }
 }
 
 fn compare_evaluators<'a, 'v>(
@@ -366,6 +353,86 @@ fn install<'a>(
     Ok(install_staged_evidence_object(&staged)?)
 }
 
+fn assert_query_bytes(
+    live: &PreparedDecisionQuery,
+    archived: &PreparedDecisionQuery,
+    obligation: Sha256Digest,
+) -> Result<(), Box<dyn Error>> {
+    fn encoded(
+        query: &PreparedDecisionQuery,
+        obligation: Sha256Digest,
+    ) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&(
+            query.scope(),
+            query.obligations(),
+            query.explain(obligation),
+            query.findings(),
+            query.provenance(),
+            query.inventory_and_exposure(),
+            query.waivers(),
+            query.summary(),
+        ))
+    }
+    assert_eq!(encoded(live, obligation)?, encoded(archived, obligation)?);
+    Ok(())
+}
+
+fn check_lifecycle_pages(
+    original: &PreparedDecisionQuery,
+    archived: &PreparedDecisionQuery,
+    changed: &PreparedDecisionQuery,
+) -> Result<(), Box<dyn Error>> {
+    let filter = DecisionPageFilterV2 {
+        view: DecisionPageViewV2::Obligations,
+        unit: None,
+        target: None,
+        states: CanonicalSet::empty(),
+    };
+    let limits = DecisionPageLimits::new(1, MAX_REPORT_JSON_BYTES)?;
+    let order = DecisionPageOrderV2::ObligationAscending;
+    let bytes = original.obligation_page(&filter, order, None, limits)?;
+    let first = eqm_protocol::parse_strict_limited(&bytes, limits.bytes())?;
+    assert_eq!(first["outcome"], "page");
+    assert_eq!(
+        first["context"],
+        serde_json::to_value(original.scope().context)?
+    );
+    assert_eq!(first["result"]["records"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        archived.obligation_page(&filter, order, None, limits)?,
+        bytes
+    );
+    let cursor = serde_json::to_vec(
+        first
+            .get("result")
+            .and_then(|result| result.get("next_cursor"))
+            .ok_or("multi-record lifecycle cursor")?,
+    )?;
+    let live_next = original.obligation_page(&filter, order, Some(&cursor), limits)?;
+    let archived_next = archived.obligation_page(&filter, order, Some(&cursor), limits)?;
+    assert_eq!(live_next, archived_next);
+    let continued = eqm_protocol::parse_strict_limited(&live_next, limits.bytes())?;
+    let ordered = original.obligations();
+    let second = ordered.result.get(1).ok_or("second saved obligation")?;
+    assert_eq!(continued["outcome"], "page");
+    assert_eq!(continued["context"], first["context"]);
+    assert_eq!(
+        continued["result"]["records"][0]["reference"],
+        second.reference
+    );
+    assert_eq!(continued["result"]["omitted_before"], 1);
+    let error = changed.obligation_page(&filter, order, Some(&cursor), limits)?;
+    let error = eqm_protocol::parse_strict_limited(&error, limits.bytes())?;
+    assert_eq!(error["outcome"], "error");
+    assert_eq!(error["code"], "cursor_context_mismatch");
+    assert_eq!(
+        error["context"],
+        serde_json::to_value(changed.scope().context)?
+    );
+    assert!(error.get("result").is_none());
+    Ok(())
+}
+
 pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let repository = directory.path().canonicalize()?;
@@ -411,14 +478,53 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         mode: SubjectMatchMode::Completeness,
     };
     let installed_subjects = install(&store, &subject_bytes)?;
-    let installed_evidence = install(&store, fixture.admitted.raw_bytes())?;
+    let mut submitted_evidence = tempfile::tempfile()?;
+    submitted_evidence.write_all(fixture.admitted.raw_bytes())?;
+    let limit = NonZeroUsize::new(fixture.admitted.raw_bytes().len()).ok_or("import byte bound")?;
+    let staged = stage_evidence_object(&store, &submitted_evidence, limit)?;
+    let exact_original = staged.read_original()?;
+    let readmitted = eqm_application::admit_evidence_bytes(
+        exact_original.bytes(),
+        fixture.admitted.lineage(),
+        fixture.admitted.execution(),
+        fixture.context,
+    )?;
+    assert_eq!(readmitted.raw_identity(), fixture.admitted.raw_identity());
+    assert_eq!(
+        readmitted.semantic_identity(),
+        fixture.admitted.semantic_identity()
+    );
+    let wrong_context = EvidenceAdmissionContext {
+        contract_digest: eqm_domain::ContractDigest::hash_content(b"another import context"),
+        ..fixture.context.clone()
+    };
+    assert!(matches!(
+        eqm_application::admit_evidence_bytes(
+            exact_original.bytes(),
+            fixture.admitted.lineage(),
+            fixture.admitted.execution(),
+            &wrong_context,
+        ),
+        Err(eqm_application::EvidenceConversionError::Admission(
+            eqm_protocol::EvidenceAdmissionError::DigestMismatch
+        ))
+    ));
+    let installed_evidence = install_staged_evidence_object(&staged)?;
+    drop(staged);
     let installed_runtime = install(&store, fixture.runtime.1)?;
     let runtime_expectation = || SupportingRecordExpectation::RuntimeV1 {
         subject,
         digest: fixture.runtime.0,
     };
     let mut writer = StoreEvidenceIndex::open(&store)?;
-    writer.commit_original(&installed_evidence, fixture.admitted)?;
+    assert!(matches!(
+        writer.commit_original(&installed_evidence, fixture.reencoded),
+        Err(IndexPublicationError::ForeignOriginal)
+    ));
+    let committed = writer.commit_original(&installed_evidence, &readmitted)?;
+    assert_eq!(committed.delivery(), ImportDelivery::NewAssertion);
+    assert_eq!(committed.raw(), exact_original.digest());
+    assert_eq!(committed.semantic(), readmitted.semantic_identity());
     assert!(writer.commit_supporting_original(&installed_subjects, &subject_expectation())?);
     let receipt = writer.commit_checked_verification(fixture.request, fixture.report)?;
     let runtime = [FrozenSupportingInput {
@@ -431,6 +537,9 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     )?];
     let campaigns = [fixture.campaign.clone()];
     let coordinate = &fixture.campaign.coordinate;
+    let obligation = fixture.identities.identities()[coordinate]
+        .digest()
+        .as_digest();
     let runtime_binding = VerificationBinding {
         object: VerificationObject::Runtime(fixture.runtime.0),
         ..fixture.request.binding().clone()
@@ -484,10 +593,23 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         fixture.request.binding().evaluated_at
     );
 
+    let saved = &frozen.evidence()[0];
+    let captured_admission = eqm_application::admit_evidence_bytes(
+        saved.original().bytes(),
+        saved.lineage(),
+        fixture.admitted.execution(),
+        fixture.context,
+    )?;
+    let [expectation] = fixture.facet_deliveries else {
+        return Err("one exact delivery from the original capture".into());
+    };
+    let mut captured_delivery = *expectation;
+    captured_delivery.delivery.admitted = &captured_admission;
+    let captured_deliveries = [captured_delivery];
     let trust = fixture.request.binding().trust_configuration;
     let facet = || AdmittedFacetRequest {
         expected: fixture.facet_expectations,
-        deliveries: fixture.facet_deliveries,
+        deliveries: &captured_deliveries,
         campaign: Some(&fixture.campaign),
         references: None,
     };
@@ -529,21 +651,9 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     let mut full_request = request()?;
     full_request.verification = &full_verification;
     let full_capture = writer.freeze_evaluation_inputs(full_request)?;
-    let acquisition = AcquisitionSpy::default();
-    let capabilities = eqm_application::Capabilities::new().with_executor(&acquisition);
     let before_calls = fixture.verifier_calls.get();
     let full_result = compare_evaluators(&full_capture, facets, trust, &full_reports, &mandatory)?;
     assert_eq!(fixture.verifier_calls.get(), before_calls);
-    assert_eq!(acquisition.0.get(), 0);
-    assert_eq!(
-        capabilities
-            .executor()?
-            .execute(&eqm_application::AcquisitionRequest::new(
-                Sha256Digest::hash_content(b"fixture acquisition spy control"),
-            )),
-        Err(eqm_application::AcquisitionError::Failed)
-    );
-    assert_eq!(acquisition.0.get(), 1);
     let decision = &full_result.conformance().resolution().decisions()[coordinate];
     assert_eq!(decision.status(), fixture.expected_status, "{decision:?}");
     assert_eq!(decision.verification().len(), full_reports.len());
@@ -683,7 +793,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         fixture.alternate_report.assessment()
     );
     let without_evidence = |reports| -> Result<_, Box<dyn Error>> {
-        let snapshot = evaluate_decision_snapshot(
+        Ok(evaluate_decision_snapshot(
             fixture.graph,
             prepare_frozen_participant_inputs(
                 &full_capture,
@@ -702,21 +812,42 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
                 },
             )?,
             None,
-        )?;
-        Ok((
-            snapshot.digest(),
-            serde_json::from_slice::<serde_json::Value>(snapshot.bytes())?,
-        ))
+        )?)
     };
-    let (primary_digest, primary) = without_evidence(&full_reports)?;
-    let (alternate_digest, mut alternate) = without_evidence(&alternate_reports)?;
-    assert_ne!(primary_digest, alternate_digest);
+    let before_missing_calls = fixture.verifier_calls.get();
+    let missing_snapshot = without_evidence(&full_reports)?;
+    let alternate_snapshot = without_evidence(&alternate_reports)?;
+    assert_ne!(missing_snapshot.digest(), alternate_snapshot.digest());
+    let primary: serde_json::Value = serde_json::from_slice(missing_snapshot.bytes())?;
+    let mut alternate: serde_json::Value = serde_json::from_slice(alternate_snapshot.bytes())?;
     assert_ne!(
         alternate["inputs"]["selected_receipts"],
         primary["inputs"]["selected_receipts"]
     );
     alternate["inputs"]["selected_receipts"] = primary["inputs"]["selected_receipts"].clone();
     assert_eq!(alternate, primary);
+    let missing_query = PreparedDecisionQuery::from_snapshot(&missing_snapshot)?;
+    let missing_explanation = missing_query.explain(obligation);
+    assert_eq!(
+        missing_explanation.context.denominator.required.get() as usize,
+        fixture.identities.universe().coordinates().len()
+    );
+    let unavailable = missing_explanation
+        .result
+        .ok_or("missing required obligation")?;
+    assert_eq!(
+        unavailable.state,
+        eqm_protocol::DecisionFacetStateV2::Unavailable
+    );
+    assert!(
+        missing_query
+            .findings()
+            .result
+            .obligations
+            .iter()
+            .any(|value| std::ptr::eq(*value, unavailable))
+    );
+    assert_eq!(fixture.verifier_calls.get(), before_missing_calls);
     let verification = |reports| FrozenVerificationReports {
         reports,
         future_skew: None,
@@ -825,7 +956,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
             ConformanceError::UnexpectedCoordinate
         ))
     ));
-    let mut another_transport = fixture.facet_deliveries[0];
+    let mut another_transport = captured_delivery;
     another_transport.delivery.admitted = fixture.reencoded;
     let other_deliveries = [another_transport];
     let mut substituted = facets();
@@ -1028,9 +1159,9 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     let installed_retry = install(&store, retry.raw_bytes())?;
     writer.commit_original(&installed_retry, &retry)?;
     let with_retry = writer.freeze_evaluation_inputs(request()?)?;
-    let mut retry_delivery = fixture.facet_deliveries[0];
+    let mut retry_delivery = captured_delivery;
     retry_delivery.delivery.admitted = &retry;
-    let both_deliveries = [fixture.facet_deliveries[0], retry_delivery];
+    let both_deliveries = [captured_delivery, retry_delivery];
     let unstable = compare_evaluators(
         &with_retry,
         || {
@@ -1152,9 +1283,6 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         scope.context.denominator.required.get() as usize,
         obligations.result.len()
     );
-    let obligation = fixture.identities.identities()[coordinate]
-        .digest()
-        .as_digest();
     let explained = views.explain(obligation);
     assert!(std::ptr::eq(explained.context, scope.context));
     let explained = explained.result.ok_or("exact retry explanation")?;
@@ -1201,7 +1329,6 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         scope.context.denominator.required.get()
     );
     assert_eq!(fixture.verifier_calls.get(), view_verifier_calls);
-    assert_eq!(acquisition.0.get(), 1);
     assert!(
         unstable.conformance().resolution().decisions()[coordinate]
             .reasons()
@@ -1214,7 +1341,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         Err(AdmittedParticipantError::FrozenInput)
     ));
     retry_delivery.coordinate = None;
-    let unmapped_deliveries = [fixture.facet_deliveries[0], retry_delivery];
+    let unmapped_deliveries = [captured_delivery, retry_delivery];
     let mut unmapped = facets();
     unmapped.insert(
         coordinate.clone(),
@@ -1333,6 +1460,32 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert_eq!(archived_inputs["inputs"], record["inputs"]);
     let archived_views = PreparedDecisionQuery::from_archive(&opened)?;
     let original_views = PreparedDecisionQuery::from_snapshot(&original_snapshot)?;
+    let stale_views = PreparedDecisionQuery::from_snapshot(&stale_snapshot)?;
+    let before = original_views.explain(obligation);
+    assert_eq!(
+        before.result.ok_or("original saved explanation")?.state,
+        eqm_protocol::DecisionFacetStateV2::Satisfied
+    );
+    let later = stale_views.explain(obligation);
+    assert_eq!(before.context.denominator, later.context.denominator);
+    assert_ne!(before.context.snapshot, later.context.snapshot);
+    let finding = later.result.ok_or("stale saved explanation")?;
+    assert!(finding.state.is_finding());
+    assert!(
+        finding.assessment["reasons"]
+            .as_array()
+            .ok_or("saved stale reasons")?
+            .iter()
+            .any(|reason| reason["kind"] == "freshness" && reason["state"] == "stale")
+    );
+    assert!(
+        stale_views
+            .findings()
+            .result
+            .obligations
+            .iter()
+            .any(|value| std::ptr::eq(*value, finding))
+    );
     let invocation = serde_json::to_value(archived_views.provenance().result.invocation)?;
     for field in [
         "evaluator",
@@ -1342,18 +1495,10 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     ] {
         assert_eq!(invocation[field], record[field]);
     }
-    assert_eq!(
-        serde_json::to_vec(&archived_views.scope())?,
-        serde_json::to_vec(&original_views.scope())?
-    );
-    assert_eq!(
-        serde_json::to_vec(&archived_views.provenance())?,
-        serde_json::to_vec(&original_views.provenance())?
-    );
-    assert_eq!(
-        serde_json::to_vec(&archived_views.summary())?,
-        serde_json::to_vec(&original_views.summary())?
-    );
+    assert_query_bytes(&original_views, &archived_views, obligation)?;
+    if fixture.stronger.is_none() {
+        check_lifecycle_pages(&original_views, &archived_views, &views)?;
+    }
     let archived_request = || -> Result<_, Box<dyn Error>> {
         let mut archived_request = request()?;
         archived_request.verification = &full_verification;
@@ -1365,6 +1510,16 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         historical.evidence()[0].original(),
         frozen.evidence()[0].original()
     );
+    let saved = &historical.evidence()[0];
+    let historical_admission = eqm_application::admit_evidence_bytes(
+        saved.original().bytes(),
+        saved.lineage(),
+        fixture.admitted.execution(),
+        fixture.context,
+    )?;
+    let mut historical_delivery = captured_delivery;
+    historical_delivery.delivery.admitted = &historical_admission;
+    let historical_deliveries = [historical_delivery];
     let mut present_request = archived_request()?;
     present_request.evaluated_at = "2026-08-01T05:00:00Z".parse()?;
     assert_ne!(present_request.evaluated_at, opened.evaluated_at()?);
@@ -1405,11 +1560,21 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         recheck(runtime_report.0, false)?,
     ];
     assert_eq!(fixture.verifier_calls.get(), calls + receipts.len());
-    let prepared_history = || HistoricalReplayRequest {
-        frozen: &historical,
-        facets: facets(),
-        trust_configuration: trust,
-        receipts: &receipts,
+    let prepared_history = || {
+        let mut historical_facets = facets();
+        historical_facets.insert(
+            coordinate.clone(),
+            Some(AdmittedFacetRequest {
+                deliveries: &historical_deliveries,
+                ..facet()
+            }),
+        );
+        HistoricalReplayRequest {
+            frozen: &historical,
+            facets: historical_facets,
+            trust_configuration: trust,
+            receipts: &receipts,
+        }
     };
     let evaluator = fixture
         .preparation
