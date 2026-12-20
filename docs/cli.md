@@ -61,12 +61,21 @@ write. Collision checks and writes are atomic.
 | `obligations [--unit ID] [--target ID] [--status STATUS]` | Inspect complete pre-evidence scope |
 | `diff [--candidate ID]` | Compare exact baseline and candidate graphs |
 | `affected [--path PATH]` | Derive conservative change impact |
-| `explain EQM-CODE` | Explain a stable diagnostic and remediation |
+| `explain EQM-CODE` or `explain OBLIGATION-REFERENCE` | Explain a diagnostic or an evaluated obligation in the selected workspace |
 | `doctor` | Inspect configuration, pins, names, generated state, and toolchain |
 
 `context --max-bytes` limits the full response, including framing. Optional
 records may be omitted with `truncated` and `omitted_bytes` set. A budget that
 cannot hold the obligations and findings returns a limit error.
+The obligations and findings use the captured development evaluation. Evidence
+details report whether each considered local original was admitted, stale,
+rejected, or unavailable. The exact obligation reference can be passed to
+`explain` with the same policy and profiles to inspect the reasons and original
+references.
+Copy `authority.capture.identity` from `context` into `explain --capture ID`
+to require the same capture. Its evaluation instant is retained for the
+read-only explanation. A changed selection, observation, or decision makes
+the requested capture unavailable.
 
 The `equivalence` matrix shows checked relational conclusions across the
 complete selected cohort. `--target` selects which units to display. A missing

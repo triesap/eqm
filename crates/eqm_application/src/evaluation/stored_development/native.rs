@@ -1,9 +1,12 @@
 //! Read-only development evaluation of retained local acquisition results.
 
-use super::{StoredDevelopmentEvaluation, local_acquisition_profiles};
+use super::{
+    StoredDevelopmentEvaluation, StoredEvidenceDisposition, StoredEvidenceReceipt,
+    local_acquisition_profiles,
+};
 use crate::acquisition_preview::digest_executable;
 use crate::source::inspect_development_identity;
-use crate::storage::sqlite::{LocalAcquisition, ReadOnlyEvidenceIndex};
+use crate::storage::sqlite::ReadOnlyEvidenceIndex;
 use crate::{PreparedObligations, PreparedSession};
 use eqm_domain::{
     AttemptAggregate, AttemptOutcome, Binding, DurationMillis, EvidenceSelector,
@@ -19,9 +22,10 @@ use eqm_protocol::{EvidencePayloadDto, EvidenceResultDto, ProfileValueDto, Scope
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::Path;
+use std::sync::Arc;
 
 struct Publication {
-    receipt: LocalAcquisition,
+    receipt: Arc<StoredEvidenceReceipt>,
     result: EvidenceResultDto,
     outcomes: Option<Vec<AttemptOutcome>>,
 }
@@ -78,7 +82,16 @@ fn load_local_results(
             .entry(receipt.selection.clone())
             .or_default()
             .push(Publication {
-                receipt,
+                receipt: Arc::new(StoredEvidenceReceipt {
+                    digest: receipt.digest,
+                    plan: receipt.plan,
+                    plan_digest: receipt.plan_digest,
+                    campaign: receipt.campaign,
+                    run: receipt.run,
+                    selection: receipt.selection,
+                    expected_cases: receipt.expected_cases,
+                    complete: receipt.complete,
+                }),
                 result,
                 outcomes,
             });
@@ -127,6 +140,7 @@ fn observe_runner(
 pub(super) fn evaluate(
     session: &PreparedSession,
     prepared: &PreparedObligations<'_>,
+    retain_audit: bool,
 ) -> Result<StoredDevelopmentEvaluation, Box<dyn Error>> {
     if prepared.selection().mode() != eqm_engine::EvaluationMode::Development
         || !prepared.universe().matches_graph(session.finalized())
@@ -146,6 +160,8 @@ pub(super) fn evaluate(
         .collect();
     let mut inputs = BTreeMap::new();
     let mut evidence = BTreeMap::new();
+    let mut evidence_observations = BTreeMap::new();
+    let mut audit_budget = retain_audit.then_some(eqm_protocol::MAX_REPORT_JSON_BYTES);
     let workspace = session.workspace_digest().to_string();
     let mut work = eqm_engine::MAX_COMPLETE_COVERAGE_WORK;
     for (coordinate, obligation) in &prepared.derivation().obligations {
@@ -157,6 +173,7 @@ pub(super) fn evaluate(
         if let Some((results, binding)) = results.as_ref().zip(binding) {
             let mut observations = Vec::new();
             let mut references = BTreeSet::new();
+            let mut examined = BTreeMap::new();
             let mut campaigns = BTreeSet::new();
             work = work
                 .checked_sub(binding.evidence().len())
@@ -181,6 +198,11 @@ pub(super) fn evaluate(
                         matches_specification(results, binding, specification, candidate)
                     })
                     .collect();
+                if let Some(remaining) = &mut audit_budget {
+                    for candidate in candidates {
+                        retain_observation(&mut examined, remaining, &candidate.receipt)?;
+                    }
+                }
                 if let Some(id) = specification.runner().filter(|_| !scoped.is_empty())
                     && let std::collections::btree_map::Entry::Vacant(entry) =
                         runners.entry(id.clone())
@@ -194,6 +216,15 @@ pub(super) fn evaluate(
                     .runner()
                     .and_then(|id| runners.get(id))
                     .and_then(Option::as_deref);
+                for candidate in &scoped {
+                    if let Some(disposition) = examined.get_mut(&candidate.receipt) {
+                        *disposition = if runner.is_some() {
+                            StoredEvidenceDisposition::Stale
+                        } else {
+                            StoredEvidenceDisposition::Unavailable
+                        };
+                    }
+                }
                 let current: Vec<_> = scoped
                     .iter()
                     .copied()
@@ -221,8 +252,22 @@ pub(super) fn evaluate(
                     references.extend(current.iter().map(|candidate| candidate.receipt.digest));
                     if let [candidate] = current.as_slice() {
                         campaigns.insert((&candidate.receipt.plan, &candidate.receipt.campaign));
-                        assess_current_publication(session, specification, obligation, candidate)?
+                        let facts = assess_current_publication(
+                            session,
+                            specification,
+                            obligation,
+                            candidate,
+                        )?;
+                        if let Some(disposition) = examined.get_mut(&candidate.receipt) {
+                            *disposition = evidence_disposition(&facts);
+                        }
+                        facts
                     } else {
+                        for candidate in &current {
+                            if let Some(disposition) = examined.get_mut(&candidate.receipt) {
+                                *disposition = StoredEvidenceDisposition::Ambiguous;
+                            }
+                        }
                         unavailable_facts()
                     }
                 };
@@ -230,21 +275,74 @@ pub(super) fn evaluate(
             }
             if campaigns.len() > 1 {
                 facts = unavailable_facts();
+                for disposition in examined.values_mut() {
+                    if *disposition == StoredEvidenceDisposition::Admitted {
+                        *disposition = StoredEvidenceDisposition::Ambiguous;
+                    }
+                }
             } else if !observations.is_empty() {
                 facts = combine_observations(&observations);
             }
             if !references.is_empty() {
                 evidence.insert(coordinate.clone(), references);
             }
+            if !examined.is_empty() {
+                evidence_observations.insert(coordinate.clone(), examined);
+            }
         }
         inputs.insert(coordinate.clone(), facts);
+    }
+    let mut input_context = BTreeMap::new();
+    if let Some(results) = results {
+        input_context.insert(
+            "repository".to_owned(),
+            results.repository.as_str().to_owned(),
+        );
+        input_context.insert("commit".to_owned(), results.commit.as_str().to_owned());
+    }
+    for (runner, identity) in runners {
+        input_context.insert(
+            format!("runner:{runner}"),
+            identity.unwrap_or_else(|| "unavailable".to_owned()),
+        );
     }
     Ok(StoredDevelopmentEvaluation {
         conformance: crate::evaluation::evaluate_prepared_participant_conformance(
             prepared, inputs,
         )?,
         evidence,
+        observations: evidence_observations,
+        input_context,
     })
+}
+
+fn retain_observation(
+    examined: &mut BTreeMap<Arc<StoredEvidenceReceipt>, StoredEvidenceDisposition>,
+    remaining: &mut usize,
+    receipt: &Arc<StoredEvidenceReceipt>,
+) -> Result<(), eqm_protocol::BoundedJsonError> {
+    *remaining = remaining
+        .checked_sub(receipt.json_size_bound())
+        .ok_or(eqm_protocol::BoundedJsonError::LimitExceeded)?;
+    examined.insert(
+        Arc::clone(receipt),
+        StoredEvidenceDisposition::RejectedContext,
+    );
+    Ok(())
+}
+
+fn evidence_disposition(facts: &FacetEvaluationInput) -> StoredEvidenceDisposition {
+    if !facts.context_valid || facts.freshness == FreshnessStatus::Unknown {
+        StoredEvidenceDisposition::Unavailable
+    } else if facts.freshness == FreshnessStatus::Stale {
+        StoredEvidenceDisposition::Stale
+    } else if facts.trust == TrustEvaluation::Insufficient {
+        StoredEvidenceDisposition::InsufficientTrust
+    } else if facts.coverage != CoverageStatus::Covered {
+        StoredEvidenceDisposition::InsufficientCoverage
+    } else {
+        StoredEvidenceDisposition::Admitted
+    }
 }
 
 fn empty_facts() -> FacetEvaluationInput {
@@ -438,5 +536,39 @@ fn combine_observations(observations: &[FacetEvaluationInput]) -> FacetEvaluatio
             .find(|trust| any_trust(*trust))
             .unwrap_or(TrustEvaluation::Sufficient),
         ..empty_facts()
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn shared_large_receipt_consumes_one_budget_across_obligations() -> Result<(), Box<dyn Error>> {
+        let receipt = Arc::new(StoredEvidenceReceipt {
+            digest: Sha256Digest::hash_content(b"synthetic original"),
+            plan: "local.fixture".parse()?,
+            plan_digest: Sha256Digest::hash_content(b"synthetic plan"),
+            campaign: "campaign.fixture".parse()?,
+            run: "run.fixture".parse()?,
+            selection: "fixture:receipt".to_owned(),
+            expected_cases: (0..256)
+                .map(|index| format!("{index}-{}", "a".repeat(480)))
+                .collect(),
+            complete: true,
+        });
+        let mut first_obligation = BTreeMap::new();
+        let mut second_obligation = BTreeMap::new();
+        let mut remaining = receipt.json_size_bound() + 1024;
+        retain_observation(&mut first_obligation, &mut remaining, &receipt)?;
+        assert_eq!(remaining, 1024);
+        assert_eq!(Arc::strong_count(&receipt), 2);
+        assert!(matches!(
+            retain_observation(&mut second_obligation, &mut remaining, &receipt),
+            Err(eqm_protocol::BoundedJsonError::LimitExceeded)
+        ));
+        assert!(second_obligation.is_empty());
+        assert_eq!(Arc::strong_count(&receipt), 2);
+        Ok(())
     }
 }

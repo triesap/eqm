@@ -200,10 +200,9 @@ fn parse_revision(value: &str) -> Result<Revision, Box<dyn Error>> {
     Ok(Revision::new(revision)?)
 }
 
-/// Converts one current obligation to its stable missing-evidence query shape.
-pub fn obligation_dto(
-    prepared: &PreparedQueryDerivation,
+fn obligation_with_reference(
     obligation: &Obligation,
+    reference: String,
 ) -> Result<ObligationDto, Box<dyn Error>> {
     let scope = match &obligation.key.subject {
         ScopeSubject::Target(_) => "each_target",
@@ -224,7 +223,7 @@ pub fn obligation_dto(
         }
     }
     Ok(ObligationDto {
-        id: obligation_id(prepared, obligation)?,
+        id: reference,
         policy: format!(
             "{}@{}",
             obligation.key.policy, obligation.key.policy_revision
@@ -242,6 +241,60 @@ pub fn obligation_dto(
         evidence: BTreeSet::new(),
         waiver: None,
     })
+}
+
+pub(super) fn evaluated_obligation_dto(
+    obligation: &Obligation,
+    evaluated: &eqm_application::query::DevelopmentExplanation<'_>,
+) -> Result<ObligationDto, Box<dyn Error>> {
+    if &obligation.key != evaluated.coordinate {
+        return Err("obligation and decision coordinates differ".into());
+    }
+    let mut dto = obligation_with_reference(obligation, evaluated.reference.clone())?;
+    dto.status = facet_status(evaluated.decision.status());
+    dto.evidence = evaluated
+        .observations
+        .into_iter()
+        .flatten()
+        .filter(|(_, disposition)| {
+            **disposition == eqm_application::evaluation::StoredEvidenceDisposition::Admitted
+        })
+        .map(|(receipt, _)| receipt.digest.to_string())
+        .collect();
+    dto.waiver =
+        eqm_application::query::contributing_waiver(evaluated.decision).map(ToString::to_string);
+    Ok(dto)
+}
+
+pub(super) const fn facet_status(status: eqm_engine::FacetStatus) -> FacetStatusDto {
+    match status {
+        eqm_engine::FacetStatus::Satisfied => FacetStatusDto::Satisfied,
+        eqm_engine::FacetStatus::Failed => FacetStatusDto::Failed,
+        eqm_engine::FacetStatus::Missing => FacetStatusDto::Missing,
+        eqm_engine::FacetStatus::Stale => FacetStatusDto::Stale,
+        eqm_engine::FacetStatus::Unknown => FacetStatusDto::Unknown,
+        eqm_engine::FacetStatus::Unstable => FacetStatusDto::Unstable,
+        eqm_engine::FacetStatus::Waived => FacetStatusDto::Waived,
+        eqm_engine::FacetStatus::NotApplicable => FacetStatusDto::NotApplicable,
+    }
+}
+
+pub(super) fn structural_finding(
+    binding: &eqm_domain::Binding,
+    finding: &eqm_engine::StructureFinding,
+) -> eqm_protocol::FindingDto {
+    let status = if finding.kind == eqm_engine::StructureFindingKind::RoleUnknown {
+        FacetStatusDto::Unknown
+    } else {
+        FacetStatusDto::Failed
+    };
+    eqm_protocol::FindingDto {
+        diagnostic_code: "EQM-E0200".to_owned(),
+        obligation: Some(format!("structure:{}:{}", binding.id(), finding.artifact)),
+        status,
+        evidence: None,
+        waiver: None,
+    }
 }
 
 /// Returns the complete versioned reference from this immutable prepared query.

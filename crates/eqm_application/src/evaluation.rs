@@ -54,8 +54,10 @@ pub use replay::{
 ))]
 pub use snapshot::{DecisionSnapshot, DecisionSnapshotError, evaluate_decision_snapshot};
 mod stored_development;
+pub(crate) use stored_development::capture_stored_development;
 pub use stored_development::{
-    StoredDevelopmentEvaluation, evaluate_stored_development, local_acquisition_profiles,
+    StoredDevelopmentEvaluation, StoredEvidenceDisposition, StoredEvidenceReceipt,
+    evaluate_stored_development, local_acquisition_profiles,
 };
 
 use eqm_domain::{EvidenceResult, EvidenceSpecId, SelectorText, UtcInstant};

@@ -63,7 +63,7 @@ pub fn execute_cancellable(
         CommandName::Verify => verify::execute_cancellable(parsed, start, cancellation),
         CommandName::Attest => attest::execute(parsed, start),
         CommandName::ReleaseCheck => release_check::execute(parsed, start),
-        CommandName::Explain => explain::execute(parsed),
+        CommandName::Explain => explain::execute_workspace(parsed, start),
         CommandName::Doctor => doctor::execute(parsed, start),
         CommandName::LockUpdate => lock::execute(parsed, start),
         CommandName::McpServe => Err("MCP serve requires the stdio dispatcher".into()),

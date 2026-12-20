@@ -4,9 +4,11 @@ use super::{CommandExecution, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
+use eqm_application::query::prepare_development_decision;
+use eqm_domain::UtcInstant;
 use eqm_manifest::{
     project_binding, project_capability, project_journey, project_policy, project_profile,
-    project_surface, project_waiver,
+    project_surface,
 };
 use eqm_protocol::{
     CommandIdentity, ContextResultDto, EvaluationModeDto, FacetStatusDto, FindingDto,
@@ -23,6 +25,14 @@ const MARKDOWN_TAIL: &str = "\n```";
 
 /// Builds one bounded read-only context document.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_at(parsed, start, None)
+}
+
+pub(crate) fn execute_at(
+    parsed: ParsedCli,
+    start: &Path,
+    instant: Option<UtcInstant>,
+) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
     let profiles = parsed.global.profiles.clone();
     let scenarios = parsed.global.scenarios.clone();
@@ -37,9 +47,13 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         .checked_sub(MARKDOWN_HEAD.len() + MARKDOWN_TAIL.len())
         .ok_or(eqm_protocol::BoundedJsonError::LimitExceeded)?;
     let depth = number_option(&parsed, "--max-depth", 4)?;
-    let request = SessionRequest::new(parsed.global, parsed.command.name);
+    let request = match instant {
+        Some(instant) => SessionRequest::at(parsed.global, parsed.command.name, instant),
+        None => SessionRequest::new(parsed.global, parsed.command.name),
+    };
     let session = prepare(&request, start)?;
     let graph = session.finalized().graph();
+    evaluation::validate_scope_filters(graph, [unit.as_str()], target.as_deref())?;
     let bindings = graph
         .bindings()
         .values()
@@ -50,11 +64,11 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
                     .is_none_or(|value| binding.target().as_str() == value)
         })
         .collect::<Vec<_>>();
-    if bindings.is_empty() {
-        return Err("context unit did not resolve to a binding".into());
-    }
-    let (selection, derived) =
-        evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)?;
+    let request =
+        evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
+    let evaluated = prepare_development_decision(&session, &request)?;
+    let selection = evaluated.scope().selection();
+    let derived = evaluated.scope().derivation();
 
     let mut authority_candidates = Vec::new();
     if let Some(surface) = graph
@@ -90,8 +104,20 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
 
     let mut product_records = Vec::new();
     let mut evidence_records = Vec::new();
+    let mut findings = BTreeSet::new();
+    let structure = evaluated.structure();
     for binding in &bindings {
         authority_candidates.push((1, authority_record("binding", project_binding(binding))));
+        let report = structure
+            .reports()
+            .get(binding.id())
+            .ok_or("binding structure")?;
+        findings.extend(
+            report
+                .findings
+                .iter()
+                .map(|finding| evaluation::structural_finding(binding, finding)),
+        );
         for artifact in binding.artifacts().values().values() {
             product_records.push(json!({
                 "trust": "untrusted_product_path",
@@ -113,30 +139,68 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             }));
         }
     }
-    let obligations = derived
-        .obligations
-        .values()
-        .filter(|value| {
-            value.key.unit.as_str() == unit && subject_matches(value, target.as_deref())
-        })
-        .map(|value| evaluation::obligation_dto(&derived, value))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    let findings = obligations
-        .iter()
-        .map(|obligation| FindingDto {
-            diagnostic_code: "EQM-E0500".to_owned(),
-            obligation: Some(obligation.id.clone()),
-            status: FacetStatusDto::Missing,
-            evidence: None,
-            waiver: None,
-        })
-        .collect();
-    let waiver_records = graph
-        .waivers()
-        .values()
-        .filter(|waiver| waiver.scope().unit().as_str() == unit)
-        .map(|waiver| authority_record("waiver", project_waiver(waiver)))
-        .collect::<Vec<_>>();
+    let mut obligations = BTreeSet::new();
+    let mut waiver_records = Vec::new();
+    let mut visible_explanations = Vec::new();
+    for obligation in derived.obligations.values().filter(|value| {
+        value.key.unit.as_str() == unit && subject_matches(value, target.as_deref())
+    }) {
+        let explanation = evaluated
+            .explain(&obligation.key)
+            .ok_or("evaluated obligation is unavailable")?;
+        let dto = evaluation::evaluated_obligation_dto(obligation, &explanation)?;
+        if !matches!(
+            dto.status,
+            FacetStatusDto::Satisfied | FacetStatusDto::Waived | FacetStatusDto::NotApplicable
+        ) {
+            findings.insert(FindingDto {
+                diagnostic_code: "EQM-E0500".to_owned(),
+                obligation: Some(dto.id.clone()),
+                status: dto.status,
+                evidence: explanation
+                    .references
+                    .and_then(|values| values.first())
+                    .map(ToString::to_string),
+                waiver: dto.waiver.clone(),
+            });
+        }
+        if let Some(waiver) = &dto.waiver {
+            waiver_records.push(
+                json!({"trust":"checked_contributing_waiver", "id":waiver, "obligation":dto.id}),
+            );
+        }
+        visible_explanations.push(explanation);
+        obligations.insert(dto);
+    }
+    for coordinate in &derived.unresolved {
+        if coordinate.unit.as_str() == unit
+            && !matches!(
+                coordinate.reason,
+                eqm_engine::UnresolvedReason::NotApplicable
+                    | eqm_engine::UnresolvedReason::UnmatchedPolicy
+            )
+            && target.as_deref().is_none_or(|target| {
+                coordinate.subject.as_ref().is_none_or(|subject| {
+                    subject
+                        .targets()
+                        .iter()
+                        .any(|value| value.as_str() == target)
+                        || coordinate.reason == eqm_engine::UnresolvedReason::UnknownParticipation
+                })
+            })
+        {
+            findings.insert(FindingDto {
+                diagnostic_code: "EQM-E0501".to_owned(),
+                obligation: Some(evaluation::unresolved_label(coordinate)),
+                status: FacetStatusDto::Unknown,
+                evidence: None,
+                waiver: None,
+            });
+        }
+    }
+    if bindings.is_empty() && obligations.is_empty() && findings.is_empty() {
+        return Err("context unit did not resolve to selected scope".into());
+    }
     let mut omitted = 0u64;
     let mut authority_records = Vec::new();
     for (distance, record) in authority_candidates {
@@ -151,17 +215,21 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         kind: CommandIdentity::Context,
         unit: unit.clone(),
         target: target.clone(),
-        authority: json!({"trust":"procedural_authority","records":[]}),
+        authority: json!({"trust":"procedural_authority","capture":evaluated.capture(),"records":[]}),
         product_data: json!({"trust":"untrusted_product_data","records":[]}),
         obligations,
-        evidence: json!({"trust":"unverified_evidence","records":[]}),
+        evidence: json!({"trust":"labeled_evidence","records":[]}),
         findings,
-        waivers: json!({"trust":"protected_authority_candidate","records":[]}),
+        waivers: json!({"trust":"checked_waiver_decisions","authority":"unavailable_in_development_capture","records":[]}),
         truncated: false,
         omitted_bytes: u64::MAX,
     };
-    let context = invocation(offline)?;
-    let diagnostics: Vec<_> = evaluation::scope_diagnostics(&derived)?
+    let context = invocation(
+        offline,
+        session.evaluation_time(),
+        eqm_application::evaluation::local_acquisition_profiles(selection).unwrap_or_default(),
+    )?;
+    let diagnostics: Vec<_> = evaluation::scope_diagnostics(derived)?
         .iter()
         .map(eqm_protocol::DiagnosticDto::from_domain)
         .collect();
@@ -176,26 +244,52 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     };
     // Reserve the complete envelope and required scope first. The initial
     // fields reserve the longest possible representations of the omission state.
-    let required_json = to_bounded_json(&envelope(result.clone())?, json_budget)?.len();
-    let required_markdown = to_bounded_json(&result, markdown_budget)?.len();
-    let mut remaining = (json_budget - required_json).min(markdown_budget - required_markdown);
-    for (section, records) in [
-        (&mut result.authority, authority_records),
-        (&mut result.waivers, waiver_records),
-        (&mut result.evidence, evidence_records),
-        (&mut result.product_data, product_records),
-    ] {
-        retain_records(section, records, &mut remaining, &mut omitted)?;
-    }
+    let required = to_bounded_json(&envelope(result.clone())?, markdown_budget)?.len();
+    let mut remaining = markdown_budget - required;
+    retain_records(
+        &mut result.authority,
+        authority_records,
+        &mut remaining,
+        &mut omitted,
+    )?;
+    retain_records(
+        &mut result.waivers,
+        waiver_records,
+        &mut remaining,
+        &mut omitted,
+    )?;
+    let observed_records = visible_explanations.iter().flat_map(|explanation| {
+        explanation
+            .observations
+            .into_iter()
+            .flatten()
+            .map(|(receipt, disposition)| {
+                let mut record = receipt.describe(*disposition);
+                record["obligation"] = json!(explanation.reference);
+                record
+            })
+    });
+    retain_records(
+        &mut result.evidence,
+        observed_records.chain(evidence_records),
+        &mut remaining,
+        &mut omitted,
+    )?;
+    retain_records(
+        &mut result.product_data,
+        product_records,
+        &mut remaining,
+        &mut omitted,
+    )?;
     result.truncated = omitted > 0;
     result.omitted_bytes = omitted;
-    let compact = String::from_utf8(to_bounded_json(&result, markdown_budget)?)?;
+    let bytes = to_bounded_json(&envelope(result)?, markdown_budget)?;
+    let compact = std::str::from_utf8(&bytes)?;
     let markdown = format!("{MARKDOWN_HEAD}{compact}{MARKDOWN_TAIL}");
-    let json = to_bounded_json(&envelope(result)?, json_budget)?;
     Ok(CommandExecution {
         payload: OutputPayload {
             human: format!("context for {unit}"),
-            json: serde_json::from_slice(&json)?,
+            json: serde_json::from_slice(&bytes)?,
             sarif: None,
             markdown: Some(markdown),
         },
@@ -204,7 +298,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
 }
 
 fn authority_record(kind: &str, entity: Value) -> Value {
-    json!({"kind":kind,"provenance":"authored_semantic_authority","entity":entity})
+    json!({"kind":kind,"provenance":"authored_semantic_authority","embedded_text_trust":"untrusted_product_data","entity":entity})
 }
 
 fn subject_matches(obligation: &eqm_engine::Obligation, target: Option<&str>) -> bool {
@@ -220,7 +314,7 @@ fn subject_matches(obligation: &eqm_engine::Obligation, target: Option<&str>) ->
 
 fn retain_records(
     section: &mut Value,
-    records: Vec<Value>,
+    records: impl IntoIterator<Item = Value>,
     remaining: &mut usize,
     omitted: &mut u64,
 ) -> Result<(), Box<dyn Error>> {
@@ -249,11 +343,14 @@ fn number_option(parsed: &ParsedCli, name: &str, default: usize) -> Result<usize
     option_value(parsed, name).map_or(Ok(default), |value| Ok(value.parse()?))
 }
 
-fn invocation(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let instant = eqm_application::host_evaluation_second()?;
+fn invocation(
+    offline: bool,
+    instant: UtcInstant,
+    profiles: Vec<eqm_protocol::ProfileValueDto>,
+) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
-        Vec::new(),
+        profiles,
         None,
         None,
         offline,
@@ -299,6 +396,19 @@ mod tests {
         let markdown = result.payload.markdown.as_ref().ok_or("markdown")?;
         assert!(markdown.contains("procedural_authority"));
         assert!(markdown.contains("untrusted_product_data"));
+        let document = markdown
+            .strip_prefix(MARKDOWN_HEAD)
+            .and_then(|value| value.strip_suffix(MARKDOWN_TAIL))
+            .ok_or("bounded Markdown envelope")?;
+        let markdown: Value = serde_json::from_str(document)?;
+        assert_eq!(markdown, result.payload.json);
+        assert!(
+            markdown["diagnostics"]
+                .as_array()
+                .ok_or("scope diagnostics")?
+                .iter()
+                .any(|item| item["code"] == "EQM-E0501")
+        );
         let complete = example_context(root, "65536")?;
         let bounded = &result.payload.json["result"];
         let complete = &complete.payload.json["result"];

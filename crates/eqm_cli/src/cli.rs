@@ -489,7 +489,17 @@ where
                 repeatable: false,
             }],
         ),
-        "explain" => (CommandName::Explain, 0, 1, Some(1), vec![]),
+        "explain" => (
+            CommandName::Explain,
+            0,
+            1,
+            Some(1),
+            vec![OptionSpec {
+                name: "--capture",
+                takes_value: true,
+                repeatable: false,
+            }],
+        ),
         "doctor" => (CommandName::Doctor, 0, 0, Some(0), vec![]),
         "lock" => (
             CommandName::LockUpdate,
@@ -733,6 +743,19 @@ fn validate_command(
             "`--release-record` requires an exposure or release matrix",
         ));
     }
+    if name == CommandName::Explain {
+        let obligation = operands[0].strip_prefix("eqm:v2:obligation:");
+        if obligation.is_some_and(|digest| digest.parse::<eqm_domain::Sha256Digest>().is_err()) {
+            return Err(usage("invalid canonical obligation reference"));
+        }
+        if one(options, "--capture")
+            .is_some_and(|capture| obligation.is_none() || parse_capture_time(capture).is_none())
+        {
+            return Err(usage(
+                "`--capture` requires an exact obligation and canonical capture identity",
+            ));
+        }
+    }
     for (option, minimum, maximum) in [
         ("--max-bytes", 1_024u64, 1_048_576u64),
         ("--max-depth", 1, 16),
@@ -747,6 +770,13 @@ fn validate_command(
         }
     }
     Ok(())
+}
+
+pub(crate) fn parse_capture_time(value: &str) -> Option<eqm_domain::UtcInstant> {
+    let (digest, at) = value.split_once('@')?;
+    digest.parse::<eqm_domain::Sha256Digest>().ok()?;
+    let instant = at.parse::<eqm_domain::UtcInstant>().ok()?;
+    (instant.to_string() == at).then_some(instant)
 }
 
 fn build_globals(

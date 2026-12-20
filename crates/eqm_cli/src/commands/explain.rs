@@ -1,14 +1,112 @@
 //! Stable workspace-independent diagnostic registry query.
 
-use super::CommandExecution;
-use crate::cli::ParsedCli;
+use super::{CommandExecution, evaluation};
+use crate::cli::{ParsedCli, parse_capture_time};
 use crate::renderer::OutputPayload;
+use crate::session::{SessionRequest, prepare};
+use eqm_application::query::prepare_development_decision;
 use eqm_domain::{DiagnosticCode, UtcInstant};
 use eqm_engine::explain_diagnostic;
 use eqm_protocol::{
     CommandIdentity, EvaluationModeDto, ExplainResultDto, InvocationContextDto, ReportEnvelope,
 };
 use std::error::Error;
+use std::path::Path;
+
+const MAX_EXPLANATION_DETAIL_BYTES: usize = 32_768;
+
+/// Explains an exact obligation in the selected workspace or a diagnostic code.
+pub fn execute_workspace(
+    parsed: ParsedCli,
+    start: &Path,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    let Some((reference, digest)) = parsed.command.operands.first().and_then(|value| {
+        value
+            .strip_prefix("eqm:v2:obligation:")
+            .map(|digest| (value, digest))
+    }) else {
+        return execute(parsed);
+    };
+    digest.parse::<eqm_domain::Sha256Digest>()?;
+    let reference = reference.clone();
+    let offline = parsed.global.offline;
+    let input = evaluation::selection_request_with_scopes(
+        parsed.global.policy.as_deref(),
+        &parsed.global.profiles,
+        &parsed.global.scenarios,
+    )?;
+    let capture = parsed
+        .command
+        .options
+        .get("--capture")
+        .and_then(|value| value.first())
+        .and_then(Option::as_deref);
+    let request = if let Some(capture) = capture {
+        let instant = parse_capture_time(capture).ok_or("invalid canonical capture identity")?;
+        SessionRequest::at(parsed.global, parsed.command.name, instant)
+    } else {
+        SessionRequest::new(parsed.global, parsed.command.name)
+    };
+    let session = prepare(&request, start)?;
+    let evaluated = prepare_development_decision(&session, &input)?;
+    if capture.is_some_and(|capture| evaluated.capture()["identity"].as_str() != Some(capture)) {
+        return Err("captured development evaluation is unavailable for the current inputs".into());
+    }
+    let explanation = evaluated
+        .explain_reference(&reference)
+        .ok_or("obligation reference is unavailable in the exact selected scope")?;
+    let obligation = evaluated
+        .scope()
+        .derivation()
+        .obligations
+        .get(explanation.coordinate)
+        .ok_or("evaluated obligation is missing from the frozen scope")?;
+    if explanation.observations.is_some_and(|records| {
+        records
+            .keys()
+            .try_fold(MAX_EXPLANATION_DETAIL_BYTES, |remaining, receipt| {
+                remaining.checked_sub(receipt.json_size_bound())
+            })
+            .is_none()
+    }) {
+        return Err(eqm_protocol::BoundedJsonError::LimitExceeded.into());
+    }
+    let dto = evaluation::evaluated_obligation_dto(obligation, &explanation)?;
+    let observations = explanation
+        .observations
+        .into_iter()
+        .flatten()
+        .map(|(receipt, disposition)| receipt.describe(*disposition))
+        .collect::<Vec<_>>();
+    let detail = serde_json::json!({
+        "obligation": dto,
+        "capture": evaluated.capture(),
+        "reasons": format!("{:?}", explanation.decision.reasons()),
+        "observations": observations,
+    });
+    let explanation = String::from_utf8(eqm_protocol::to_bounded_json(
+        &detail,
+        MAX_EXPLANATION_DETAIL_BYTES,
+    )?)?;
+    finish(
+        &reference,
+        Some(session.workspace_digest()),
+        offline,
+        session.evaluation_time(),
+        eqm_application::evaluation::local_acquisition_profiles(evaluated.scope().selection())
+            .unwrap_or_default(),
+        Some(ExplainResultDto {
+            kind: CommandIdentity::Explain,
+            code: reference.clone(),
+            title: "Evaluated obligation".to_owned(),
+            authority: "selected development policy and captured local evidence".to_owned(),
+            explanation,
+            remediation:
+                "Review the exact obligation and evidence dispositions shown in the decision."
+                    .to_owned(),
+        }),
+    )
+}
 
 /// Explains one exact allocated and registered diagnostic code.
 pub fn execute(parsed: ParsedCli) -> Result<CommandExecution, Box<dyn Error>> {
@@ -29,16 +127,33 @@ pub fn execute(parsed: ParsedCli) -> Result<CommandExecution, Box<dyn Error>> {
         explanation: value.explanation.to_owned(),
         remediation: value.remediation.to_owned(),
     });
-    let evaluated_at = evaluated_at()?;
+    finish(
+        raw,
+        None,
+        parsed.global.offline,
+        evaluated_at()?,
+        Vec::new(),
+        result,
+    )
+}
+
+fn finish(
+    raw: &str,
+    workspace: Option<eqm_domain::Sha256Digest>,
+    offline: bool,
+    evaluated_at: UtcInstant,
+    profiles: Vec<eqm_protocol::ProfileValueDto>,
+    result: Option<ExplainResultDto>,
+) -> Result<CommandExecution, Box<dyn Error>> {
     let envelope = ReportEnvelope::new(
         CommandIdentity::Explain,
-        None,
+        workspace,
         InvocationContextDto::<(), ()>::new(
             EvaluationModeDto::Development,
-            Vec::new(),
+            profiles,
             None,
             None,
-            parsed.global.offline,
+            offline,
             evaluated_at,
         )?,
         result.clone(),
@@ -94,6 +209,23 @@ mod tests {
         }
         assert_eq!(execute(parsed("EQM-E0400"))?.exit_code, 2);
         assert_eq!(execute(parsed("invalid"))?.exit_code, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_obligation_reference_from_another_scope_is_unavailable()
+    -> Result<(), Box<dyn Error>> {
+        let repository = crate::test_support::example_repository()?;
+        let digest = eqm_domain::Sha256Digest::hash_content(b"unrelated obligation scope");
+        let reference = format!("eqm:v2:obligation:{digest}");
+        let result = execute_workspace(parsed(&reference), repository.path());
+        match result {
+            Ok(_) => return Err("an unrelated obligation reference obtained a decision".into()),
+            Err(error) => assert_eq!(
+                error.to_string(),
+                "obligation reference is unavailable in the exact selected scope"
+            ),
+        }
         Ok(())
     }
 }

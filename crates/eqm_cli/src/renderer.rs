@@ -390,8 +390,12 @@ mod tests {
         else {
             return Err("unexpected help".into());
         };
-        let mut context = commands::context::execute(parsed, repository.path())?.payload;
-        context.json["context"]["evaluated_at"] = Value::String("<evaluated_at>".to_owned());
+        let context = commands::context::execute_at(
+            parsed,
+            repository.path(),
+            Some("2026-08-08T12:00:00Z".parse()?),
+        )?
+        .payload;
         for (format, name) in [
             (OutputFormat::Human, "context.human"),
             (OutputFormat::Json, "context.json"),
@@ -528,7 +532,11 @@ mod tests {
             let ParseOutcome::Run(parsed) = parse(arguments)? else {
                 return Err(format!("{name}: unexpected help").into());
             };
-            let execution = commands::execute(parsed, root)?;
+            let execution = if name == "context" {
+                commands::context::execute_at(parsed, root, Some("2026-08-08T12:00:00Z".parse()?))?
+            } else {
+                commands::execute(parsed, root)?
+            };
             let mut payload = execution.payload;
             normalize_volatile(&mut payload.json);
             let document = render(&payload, OutputFormat::Json)?;

@@ -157,7 +157,9 @@ pub struct RecordedInvocation {
 
 pub(crate) struct LocalAcquisition {
     pub(crate) plan: PlanId,
+    pub(crate) plan_digest: Sha256Digest,
     pub(crate) campaign: CampaignId,
+    pub(crate) run: RunId,
     pub(crate) selection: String,
     pub(crate) expected_cases: Vec<String>,
     pub(crate) digest: Sha256Digest,
@@ -854,6 +856,13 @@ impl ReadOnlyEvidenceIndex<'_> {
         let mut publications = Vec::new();
         let mut remaining = eqm_domain::MAX_RAW_EVIDENCE_BYTES;
         for plan in plans {
+            let plan_bytes =
+                plan_digest_of(&transaction, &plan)?.ok_or(CampaignHistoryError::CorruptRecord)?;
+            let plan_digest = Sha256Digest::from_bytes(
+                plan_bytes
+                    .try_into()
+                    .map_err(|_| CampaignHistoryError::CorruptRecord)?,
+            );
             let selected = selected_campaign(&transaction, &plan)?;
             let campaigns = campaign_history(&transaction, &plan)?;
             for campaign in campaigns {
@@ -884,7 +893,9 @@ impl ReadOnlyEvidenceIndex<'_> {
                         .ok_or(CampaignHistoryError::LimitExceeded)?;
                     publications.push(LocalAcquisition {
                         plan: plan.clone(),
+                        plan_digest,
                         campaign: campaign.campaign.clone(),
+                        run: run.run,
                         selection: invocation.selection,
                         expected_cases: invocation.expected_cases,
                         digest,

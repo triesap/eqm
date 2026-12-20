@@ -674,12 +674,14 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         assert_eq!(snapshot.result().conformance(), full_result.conformance());
         let value: serde_json::Value = serde_json::from_slice(snapshot.bytes())?;
         if fixture.expected_status == FacetStatus::Waived {
+            let applied_id = eqm_application::query::contributing_waiver(decision)
+                .ok_or("checked explanation contributing waiver")?;
             assert!(
                 value["outcome"]["facets"]
                     .as_array()
                     .ok_or("snapshot facets")?
                     .iter()
-                    .any(|facet| facet["waiver"]["applied"].is_string())
+                    .any(|facet| facet["waiver"]["applied"] == applied_id.as_str())
             );
             let views = PreparedDecisionQuery::from_snapshot(&snapshot)?;
             let waiver = views.waivers();

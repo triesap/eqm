@@ -224,7 +224,7 @@ fn verification(assessment: &VerificationAssessment) -> Result<Value, DecisionSn
     Ok(record)
 }
 
-fn waiver(report: &FacetWaiverReport) -> Value {
+fn waiver(report: &FacetWaiverReport, applied: Option<&eqm_domain::WaiverId>) -> Value {
     let mut record = json!({
         "context_valid": report.context_valid,
         "provisional": facet_status(report.provisional),
@@ -234,7 +234,7 @@ fn waiver(report: &FacetWaiverReport) -> Value {
             json!({"id": id.as_str(), "reasons": reasons.iter().map(|value| waiver_reason(*value)).collect::<Vec<_>>()})
         }).collect::<Vec<_>>(),
     });
-    if let Some(id) = &report.contributing {
+    if let Some(id) = applied {
         record["applied"] = json!(id.as_str());
     }
     record
@@ -454,7 +454,7 @@ pub(super) fn outcome(
             "verification": decision.verification().iter().map(verification).collect::<Result<Vec<_>, _>>()?,
         });
         if let Some(value) = decision.waiver() {
-            facet["waiver"] = waiver(value);
+            facet["waiver"] = waiver(value, crate::query::contributing_waiver(decision));
         }
         if let Some(value) = result.campaigns().get(key) {
             facet["campaign"] = campaign(value)?;

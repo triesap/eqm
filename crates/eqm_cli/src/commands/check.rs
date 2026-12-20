@@ -8,7 +8,7 @@ use crate::session::{SessionRequest, prepare};
 use eqm_application::evaluation::evaluate_stored_development;
 use eqm_application::{prepare_development_scope, prepare_structural_observations};
 use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
-use eqm_engine::{FacetStatus, ScopeSubject, StructureFindingKind, diagnostic_registry};
+use eqm_engine::{ScopeSubject, diagnostic_registry};
 use eqm_protocol::{
     CheckResultDto, CommandIdentity, DiagnosticDto, EvaluationModeDto, FacetStatusDto, FindingDto,
     InvocationContextDto, ReportEnvelope, ResultStatusDto, SarifLogDto,
@@ -67,24 +67,17 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         let visible = (units.is_empty() || units.contains(binding.unit().as_str()))
             && (targets.is_empty() || targets.contains(binding.target().as_str()));
         for finding in &report.findings {
-            let structural_status = if finding.kind == StructureFindingKind::RoleUnknown {
-                FacetStatusDto::Unknown
-            } else {
-                FacetStatusDto::Failed
-            };
+            let projected = evaluation::structural_finding(binding, finding);
+            let structural_status = projected.status;
             *counts.entry(structural_status).or_insert(0) += 1;
             blocking += 1;
             if !visible {
                 continue;
             }
-            let coordinate = format!("structure:{}:{}", binding.id(), finding.artifact);
-            findings.insert(FindingDto {
-                diagnostic_code: "EQM-E0200".to_owned(),
-                obligation: Some(coordinate.clone()),
-                status: structural_status,
-                evidence: None,
-                waiver: None,
-            });
+            let coordinate = projected
+                .obligation
+                .as_deref()
+                .ok_or("structural finding coordinate")?;
             diagnostics.push(Diagnostic::new(
                 DiagnosticCode::from_number(200).ok_or("diagnostic code")?,
                 Severity::Error,
@@ -95,12 +88,13 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
                     "Correct artifact structure and provide independent role observations.".into(),
                 ),
             )?);
+            findings.insert(projected);
         }
     }
 
     let evaluation = evaluate_stored_development(&session, &prepared)?;
     for (coordinate, decision) in evaluation.conformance().resolution().decisions() {
-        let status = facet_status(decision.status());
+        let status = evaluation::facet_status(decision.status());
         *counts.entry(status).or_insert(0) += 1;
         if matches!(
             status,
@@ -215,19 +209,6 @@ fn subject_matches(subject: &ScopeSubject, targets: &BTreeSet<String>) -> bool {
         .targets()
         .iter()
         .any(|target| targets.contains(target.as_str()))
-}
-
-fn facet_status(status: FacetStatus) -> FacetStatusDto {
-    match status {
-        FacetStatus::Satisfied => FacetStatusDto::Satisfied,
-        FacetStatus::Failed => FacetStatusDto::Failed,
-        FacetStatus::Missing => FacetStatusDto::Missing,
-        FacetStatus::Stale => FacetStatusDto::Stale,
-        FacetStatus::Unknown => FacetStatusDto::Unknown,
-        FacetStatus::Unstable => FacetStatusDto::Unstable,
-        FacetStatus::Waived => FacetStatusDto::Waived,
-        FacetStatus::NotApplicable => FacetStatusDto::NotApplicable,
-    }
 }
 
 fn context(
@@ -542,11 +523,105 @@ mod tests {
                 );
             }
             assert_stored_matrix_views(root, status)?;
+            let disposition = if minimum != "untrusted_local" {
+                "insufficient_trust"
+            } else {
+                match status {
+                    "stale" => "stale",
+                    "unknown" => "rejected_context",
+                    _ => "admitted",
+                }
+            };
+            assert_stored_context_and_explanation(root, status, &digest.to_string(), disposition)?;
             assert_eq!(fs::read(index)?, before);
             assert!(!root.join("apps/android/runner-invoked").exists());
             assert!(!root.join("runner-invoked").exists());
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_stored_context_and_explanation(
+        root: &Path,
+        status: &str,
+        digest: &str,
+        disposition: &str,
+    ) -> Result<(String, String), Box<dyn Error>> {
+        let ParseOutcome::Run(parsed) = parse([
+            "context",
+            "account.create.signup.identifier",
+            "--target",
+            "android",
+            "--format",
+            "json",
+        ])?
+        else {
+            return Err("context fixture command".into());
+        };
+        let result = super::super::context::execute(parsed, root)?.payload.json["result"].clone();
+        let obligations = result["obligations"]
+            .as_array()
+            .ok_or("context obligations")?;
+        let [obligation] = obligations.as_slice() else {
+            return Err("one scoped context obligation".into());
+        };
+        let reference = obligation["id"]
+            .as_str()
+            .ok_or("context obligation identity")?;
+        let capture = result["authority"]["capture"]["identity"]
+            .as_str()
+            .ok_or("context capture identity")?;
+        assert_eq!(obligation["status"], status);
+        assert_eq!(
+            obligation["evidence"],
+            if disposition == "admitted" {
+                serde_json::json!([digest])
+            } else {
+                serde_json::json!([])
+            }
+        );
+        assert!(
+            result["evidence"]["records"]
+                .as_array()
+                .ok_or("context evidence")?
+                .iter()
+                .any(|record| {
+                    record["digest"] == digest
+                        && record["disposition"] == disposition
+                        && record["obligation"] == reference
+                })
+        );
+        let ParseOutcome::Run(parsed) = parse([
+            "explain",
+            reference,
+            "--capture",
+            capture,
+            "--format",
+            "json",
+        ])?
+        else {
+            return Err("obligation explanation fixture command".into());
+        };
+        let explained = super::super::explain::execute_workspace(parsed, root)?
+            .payload
+            .json;
+        let detail: serde_json::Value = serde_json::from_str(
+            explained["result"]["explanation"]
+                .as_str()
+                .ok_or("decision detail")?,
+        )?;
+        assert_eq!(&detail["obligation"], obligation);
+        assert_eq!(detail["capture"], result["authority"]["capture"]);
+        assert!(
+            detail["observations"]
+                .as_array()
+                .ok_or("observation receipts")?
+                .iter()
+                .any(|receipt| {
+                    receipt["digest"] == digest && receipt["disposition"] == disposition
+                })
+        );
+        Ok((reference.to_owned(), capture.to_owned()))
     }
 
     #[cfg(unix)]
@@ -665,10 +740,27 @@ mod tests {
             1,
         )?;
         seed_local_check(root, "passed", now, case, "campaign.foreign_count", 2)?;
-        seed_local_check(root, "passed", now, case, "campaign.current", 1)?;
+        let current_digest = seed_local_check(root, "passed", now, case, "campaign.current", 1)?;
         let current = execute(parsed.clone(), root)?.payload.json;
         assert_eq!(current["result"]["obligation_counts"]["satisfied"], 1);
+        let (reference, capture) = assert_stored_context_and_explanation(
+            root,
+            "satisfied",
+            &current_digest.to_string(),
+            "admitted",
+        )?;
         let competing = seed_local_check(root, "failed", now, case, "campaign.competing", 1)?;
+        let ParseOutcome::Run(foreign) = parse(["explain", &reference, "--capture", &capture])?
+        else {
+            return Err("superseded capture test request".into());
+        };
+        match super::super::explain::execute_workspace(foreign, root) {
+            Ok(_) => return Err("a superseded capture returned a different decision".into()),
+            Err(error) => assert_eq!(
+                error.to_string(),
+                "captured development evaluation is unavailable for the current inputs"
+            ),
+        }
         let ambiguous = execute(parsed, root)?.payload.json;
         assert!(
             ambiguous["result"]["obligation_counts"]
@@ -688,6 +780,99 @@ mod tests {
                     .is_some_and(|value| value != old.to_string())
         }));
         assert_ne!(old, competing);
+        assert_stored_context_and_explanation(
+            root,
+            "unknown",
+            &competing.to_string(),
+            "ambiguous",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_distinguishes_receipts_of_the_same_published_original() -> Result<(), Box<dyn Error>>
+    {
+        use eqm_application::storage::sqlite::StoreEvidenceIndex;
+        use eqm_application::storage::{StoreLocation, initialize_store_roots};
+
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        prepare_local_check(root, "untrusted_local")?;
+        let now = eqm_application::host_evaluation_second()?;
+        let case = "signupIdentifierDefaultsToEmail";
+        let first = seed_local_check(root, "passed", now, case, "campaign.original", 1)?;
+        let (reference, capture) = assert_stored_context_and_explanation(
+            root,
+            "satisfied",
+            &first.to_string(),
+            "admitted",
+        )?;
+        let rejected = seed_local_check(
+            root,
+            "passed",
+            now,
+            "different_case",
+            "campaign.rejected",
+            1,
+        )?;
+        assert_eq!(first, rejected);
+        let (_, overlap_capture) = assert_stored_context_and_explanation(
+            root,
+            "satisfied",
+            &first.to_string(),
+            "admitted",
+        )?;
+        let ParseOutcome::Run(prior) =
+            parse(["explain", &reference, "--capture", &overlap_capture])?
+        else {
+            return Err("initial receipt fixture command".into());
+        };
+        let output = super::super::explain::execute_workspace(prior, root)?
+            .payload
+            .json;
+        let detail: serde_json::Value = serde_json::from_str(
+            output["result"]["explanation"]
+                .as_str()
+                .ok_or("receipt detail")?,
+        )?;
+        let receipts = detail["observations"]
+            .as_array()
+            .ok_or("exact receipt audit")?;
+        for (campaign, disposition) in [
+            ("campaign.original", "admitted"),
+            ("campaign.rejected", "rejected_context"),
+        ] {
+            assert!(receipts.iter().any(|receipt| {
+                receipt["digest"] == first.to_string()
+                    && receipt["campaign"] == campaign
+                    && receipt["disposition"] == disposition
+            }));
+        }
+
+        let replacement = seed_local_check(root, "passed", now, case, "campaign.replacement", 1)?;
+        assert_eq!(first, replacement);
+        let store = initialize_store_roots(StoreLocation::Development { repository: root })?;
+        let mut index = StoreEvidenceIndex::open(&store)?;
+        index.select_campaign(&"local.fixture".parse()?, &"campaign.replacement".parse()?)?;
+        drop(index);
+        let ParseOutcome::Run(old) = parse(["explain", &reference, "--capture", &capture])? else {
+            return Err("replaced receipt fixture command".into());
+        };
+        match super::super::explain::execute_workspace(old, root) {
+            Ok(_) => return Err("receipt substitution retained the original capture".into()),
+            Err(error) => assert_eq!(
+                error.to_string(),
+                "captured development evaluation is unavailable for the current inputs"
+            ),
+        }
+        let (after_reference, _) = assert_stored_context_and_explanation(
+            root,
+            "satisfied",
+            &replacement.to_string(),
+            "admitted",
+        )?;
+        assert_eq!(reference, after_reference);
         Ok(())
     }
 
