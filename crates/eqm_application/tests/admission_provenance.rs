@@ -1204,6 +1204,11 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
         issuer: eqm_domain::SelectorText::new("fixture issuer")?,
         signer_authorization: Sha256Digest::hash_content(b"fixture authorization"),
         builder: "producer://ci/fixture/builder".parse()?,
+        builder_parameters: None,
+        subjects: BTreeSet::from([eqm_application::trust::verification_subject_digest(
+            original.result().subject(),
+            None,
+        )?]),
         producer: "producer://ci/fixture/producer".parse()?,
         required_material: BTreeMap::from([(
             Sha256Digest::hash_content(b"fixture trust root"),

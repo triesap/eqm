@@ -299,8 +299,10 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         prepare_expected_selections, prepare_obligation_identities, verify_protected_input,
     };
     use eqm_domain::{
-        EvidenceScopeSubject, EvidenceSubject, RequirementScenarioBindings, SelectorText,
-        Sha256Digest, TargetId, TrustLevel,
+        BindingId, EvidenceKind, EvidenceScopeSubject, EvidenceSpecId, EvidenceSubject,
+        ExpectedSelectionManifest, ExpectedSelectionManifestDigest, ExpectedSelectionSource, Facet,
+        LogicalCaseId, RequirementScenarioBindings, SelectionCountUnit, SelectorText, Sha256Digest,
+        TargetId, TrustLevel,
     };
     use eqm_engine::{
         ScopeSubject, VerificationBinding, VerificationCheck, VerificationDimension,
@@ -310,6 +312,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
 
     use eqm_application::trust::{
         SignerAuthorization, SignerIdentityKind, SignerPurpose, SigstoreEvidenceVerifier,
+        verification_subject_digest,
     };
     use sigstore_verify::trust_root::SIGSTORE_STAGING_TRUSTED_ROOT;
 
@@ -329,15 +332,10 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         grouped_manifest: None,
         purpose: SignerPurpose::Release,
     };
-    let policy = VerificationPolicy {
-        verifier: "producer://release/test_baseline/test-verifier".parse()?,
-        signer: grant.signer.clone(),
-        issuer: grant.issuer.clone(),
-        signer_authorization: grant.digest()?,
-        builder: "producer://ci/fixture/builder".parse()?,
-        producer: "producer://ci/fixture/producer".parse()?,
-        required_material: BTreeMap::from([(root_digest, VerificationMaterialRole::TrustRoots)]),
-    };
+    let parameters = BTreeMap::from([(
+        SelectorText::new("runner_environment")?,
+        SelectorText::new("fixture-hosted")?,
+    )]);
     fn material_originals<'a>(
         bundle_bytes: &'a [u8],
         root: &'a [u8],
@@ -366,11 +364,83 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     let graph = session.finalized();
     let input = exact_selection()?;
     let scope = RequirementScenarioBindings::new(vec![])?;
+    let target = TargetId::new("android")?;
+    let configuration = eqm_manifest::canonicalize_target_configuration_v2(
+        graph.graph().targets().get(&target).ok_or("test target")?,
+    )?
+    .digest()
+    .as_digest();
+    let expected_subject = EvidenceSubject::new(
+        grant.repository.clone(),
+        grant.repository_id,
+        EvidenceScopeSubject::Target(target.clone()),
+        "a".repeat(40).parse()?,
+        None,
+        None,
+        configuration,
+    );
+    let policy = VerificationPolicy {
+        verifier: "producer://release/test_baseline/test-verifier".parse()?,
+        signer: grant.signer.clone(),
+        issuer: grant.issuer.clone(),
+        signer_authorization: grant.digest()?,
+        builder: "producer://ci/fixture/builder".parse()?,
+        builder_parameters: Some(parameters.clone()),
+        subjects: [verification_subject_digest(&expected_subject, None)?]
+            .into_iter()
+            .collect(),
+        producer: "producer://ci/fixture/producer".parse()?,
+        required_material: BTreeMap::from([(root_digest, VerificationMaterialRole::TrustRoots)]),
+    };
+    let draft = eqm_application::prepare_obligations_from_request(
+        graph,
+        EvaluationMode::Development,
+        &input,
+        None,
+    )?;
+    let baseline_coordinate = draft
+        .universe()
+        .coordinates()
+        .iter()
+        .find(|key| {
+            key.requirement.as_str() == "account.create.signup.identifier#email_default"
+                && key.facet == Facet::Behavior
+                && key.subject == ScopeSubject::Target(target.clone())
+        })
+        .ok_or("fixture behavior obligation")?
+        .clone();
+    let binding_definition = graph
+        .graph()
+        .bindings()
+        .get(&BindingId::new("binding.android.auth_signup")?)
+        .ok_or("fixture binding")?;
+    let specification = binding_definition
+        .evidence()
+        .get(&EvidenceSpecId::new("identifier_behavior")?)
+        .ok_or("fixture evidence specification")?;
+    let expected = ExpectedSelectionManifest::new(
+        ExpectedSelectionSource {
+            binding: binding_definition.id().clone(),
+            binding_revision: binding_definition.revision(),
+            binding_digest: eqm_manifest::canonicalize_binding_v2(binding_definition)?.digest(),
+            specification: specification.id().clone(),
+            specification_digest: eqm_manifest::canonicalize_evidence_spec_v2(specification)?
+                .digest(),
+            plan: "plan.fixture".parse()?,
+            campaign: "campaign.fixture".parse()?,
+        },
+        EvidenceKind::Test,
+        SelectionCountUnit::LogicalTestCase,
+        vec![LogicalCaseId::new("case.fixture")?],
+        Vec::new(),
+        false,
+    )?;
+    let selection_digest = eqm_manifest::canonicalize_expected_selection_v2(&expected)?.digest();
     let material = BaselineMaterial {
         graph,
         scope_bindings: &scope,
         selection: input.clone(),
-        expected_selections: Default::default(),
+        expected_selections: BTreeMap::from([(baseline_coordinate, vec![expected])]),
     };
     let release_context = Sha256Digest::hash_content(b"test release");
     let authority_request =
@@ -394,29 +464,19 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     )?;
     let frozen = prepare_expected_selections(graph, &prepared, None)?;
     let identities = prepare_obligation_identities(graph, &frozen)?;
-    let target = TargetId::new("android")?;
     let (coordinate, identity) = identities
         .identities()
         .iter()
-        .find(|(coordinate, _)| coordinate.subject == ScopeSubject::Target(target.clone()))
+        .find(|(coordinate, _)| {
+            coordinate.requirement.as_str() == "account.create.signup.identifier#email_default"
+                && coordinate.facet == Facet::Behavior
+                && coordinate.subject == ScopeSubject::Target(target.clone())
+        })
         .ok_or("test obligation")?;
-    let configuration = eqm_manifest::canonicalize_target_configuration_v2(
-        graph.graph().targets().get(&target).ok_or("test target")?,
-    )?
-    .digest()
-    .as_digest();
     let binding = VerificationBinding {
         object: VerificationObject::Release(release_context),
         obligation: identity.digest(),
-        subject: EvidenceSubject::new(
-            grant.repository.clone(),
-            grant.repository_id,
-            EvidenceScopeSubject::Target(target.clone()),
-            "a".repeat(40).parse()?,
-            None,
-            None,
-            configuration,
-        ),
+        subject: expected_subject,
         grouped_subjects: None,
         trust_configuration: policy.digest()?,
         evaluated_at: time,
@@ -435,6 +495,14 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     };
     let request = VerificationRequest::new(originals(), coordinates, &policy)?
         .with_signer_authorization(&grant)?;
+    let missing_subject_expectation = VerificationPolicy {
+        subjects: Default::default(),
+        ..policy.clone()
+    };
+    assert!(matches!(
+        VerificationRequest::new(originals(), coordinates, &missing_subject_expectation),
+        Err(VerificationError::MissingSubjectExpectation)
+    ));
     let observed = AdapterVerification {
         request: request.identity(),
         checks: VerificationDimension::ALL
@@ -446,8 +514,11 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         issuer: Some(policy.issuer.clone()),
         signer_authorization: Some(policy.signer_authorization),
         builder: Some(policy.builder.clone()),
+        builder_parameters: Some(parameters.clone()),
         producer: Some(policy.producer.clone()),
         subject: Some(binding.subject.clone()),
+        grouped_subject: None,
+        selection: Some(selection_digest),
         material: Some(
             material_originals(bundle, root, root_digest)
                 .into_iter()
@@ -516,27 +587,51 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         ),
         ..binding.clone()
     };
-    for outside_grant in [&unauthorized_purpose, &unauthorized_repository] {
-        let unauthorized_request = VerificationRequest::new(
+    let unauthorized_request = VerificationRequest::new(
+        originals(),
+        VerificationCoordinates {
+            binding: &unauthorized_purpose,
+            ..coordinates
+        },
+        &policy,
+    )?
+    .with_signer_authorization(&grant)?;
+    let unauthorized = verify_protected_input(&unauthorized_request, &sigstore)?;
+    assert!(
+        unauthorized
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::SignerAuthority
+            ))
+    );
+    assert!(
+        !unauthorized
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::Signature
+            ))
+    );
+    assert!(
+        !unauthorized
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::MissingDimension(
+                VerificationDimension::Signature
+            ))
+    );
+    assert!(matches!(
+        VerificationRequest::new(
             originals(),
             VerificationCoordinates {
-                binding: outside_grant,
+                binding: &unauthorized_repository,
                 ..coordinates
             },
             &policy,
-        )?
-        .with_signer_authorization(&grant)?;
-        let unauthorized = verify_protected_input(&unauthorized_request, &sigstore)?;
-        assert!(unauthorized.assessment().reasons().contains(
-            &VerificationReason::RejectedDimension(VerificationDimension::SignerAuthority)
-        ));
-        assert!(!unauthorized.assessment().reasons().contains(
-            &VerificationReason::RejectedDimension(VerificationDimension::Signature)
-        ));
-        assert!(!unauthorized.assessment().reasons().contains(
-            &VerificationReason::MissingDimension(VerificationDimension::Signature)
-        ));
-    }
+        ),
+        Err(VerificationError::InvalidRequest)
+    ));
     let substituted_grant = SignerAuthorization {
         purpose: SignerPurpose::Candidate,
         ..grant.clone()
@@ -656,6 +751,124 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         report.assessment().status(),
         VerificationStatus::MeetsMinimum
     );
+    let subject = &binding.subject;
+    for (commit, build, artifact, config) in [
+        ("b".repeat(40).parse()?, None, None, configuration),
+        (
+            subject.source_commit().clone(),
+            Some(SelectorText::new("unexpected build")?),
+            None,
+            configuration,
+        ),
+        (
+            subject.source_commit().clone(),
+            None,
+            Some(Sha256Digest::hash_content(b"unexpected artifact")),
+            configuration,
+        ),
+        (
+            subject.source_commit().clone(),
+            None,
+            None,
+            Sha256Digest::hash_content(b"unexpected target configuration"),
+        ),
+    ] {
+        adapter.result = observed.clone();
+        let changed_subject = EvidenceSubject::new(
+            subject.repository().clone(),
+            subject.repository_id_digest(),
+            subject.scope().clone(),
+            commit,
+            build,
+            artifact,
+            config,
+        );
+        adapter.result.subject = Some(changed_subject.clone());
+        assert!(
+            verify_protected_input(&request, &adapter)?
+                .assessment()
+                .reasons()
+                .contains(&VerificationReason::RejectedDimension(
+                    VerificationDimension::Subject
+                ))
+        );
+        let changed_binding = VerificationBinding {
+            subject: changed_subject,
+            ..binding.clone()
+        };
+        assert!(matches!(
+            VerificationRequest::new(
+                originals(),
+                VerificationCoordinates {
+                    binding: &changed_binding,
+                    ..coordinates
+                },
+                &policy
+            ),
+            Err(VerificationError::InvalidRequest)
+        ));
+    }
+    adapter.result = observed.clone();
+    adapter.result.subject = Some(unauthorized_repository.subject.clone());
+    assert!(
+        verify_protected_input(&request, &adapter)?
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::Subject
+            ))
+    );
+    adapter.result = observed.clone();
+    adapter.result.grouped_subject = Some(Sha256Digest::hash_content(b"unexpected subject group"));
+    assert!(
+        verify_protected_input(&request, &adapter)?
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::Subject
+            ))
+    );
+    adapter.result = observed.clone();
+    adapter.result.producer = Some("producer://ci/fixture/other_producer".parse()?);
+    assert!(
+        verify_protected_input(&request, &adapter)?
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::Producer
+            ))
+    );
+    adapter.result = observed.clone();
+    let mut extra_parameter = parameters.clone();
+    extra_parameter.insert(
+        SelectorText::new("unapproved_parameter")?,
+        SelectorText::new("unexpected")?,
+    );
+    adapter.result.builder_parameters = Some(extra_parameter);
+    adapter.result.selection = Some(ExpectedSelectionManifestDigest::hash_content(
+        b"foreign selection",
+    ));
+    adapter
+        .result
+        .checks
+        .remove(&VerificationDimension::Producer);
+    adapter
+        .result
+        .checks
+        .remove(&VerificationDimension::ExecutionContext);
+    let refused = verify_protected_input(&request, &adapter)?;
+    for dimension in [
+        VerificationDimension::Producer,
+        VerificationDimension::ExecutionContext,
+    ] {
+        assert!(
+            refused
+                .assessment()
+                .reasons()
+                .contains(&VerificationReason::RejectedDimension(dimension))
+        );
+    }
+    adapter.result = observed.clone();
     adapter.result.signer_identity_kind = Some(SignerIdentityKind::Uri);
     assert!(
         verify_protected_input(&request, &adapter)?

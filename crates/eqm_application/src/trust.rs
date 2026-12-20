@@ -108,6 +108,23 @@ pub fn verification_binding_digest(
     Ok(Sha256Digest::hash_content(&buffer))
 }
 
+/// Identifies the exact operator-selected primary and grouped subjects.
+pub fn verification_subject_digest(
+    subject: &eqm_domain::EvidenceSubject,
+    grouped: Option<&CoverageSubjectManifest>,
+) -> Result<Sha256Digest, VerificationBindingDigestError> {
+    let bytes = canonical_evidence_subject_v2(subject)
+        .map_err(|_| VerificationBindingDigestError::Subject)?;
+    let mut buffer = Vec::new();
+    member(&mut buffer, 0, b"eqm:verification-subject:v1");
+    digest(&mut buffer, 1, Sha256Digest::hash_content(&bytes));
+    match grouped {
+        Some(grouped) => digest(&mut buffer, 2, grouped_signer_scope_digest(grouped)),
+        None => member(&mut buffer, 2, &[]),
+    }
+    Ok(Sha256Digest::hash_content(&buffer))
+}
+
 /// Binds a protected receipt coordinate to its checked evaluator provenance.
 ///
 /// Existing historical receipt identities retain their original representation.

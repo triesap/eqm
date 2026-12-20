@@ -7,6 +7,7 @@ use super::{
 use crate::authority::AuthorityProgram;
 use eqm_domain::{MAX_RAW_EVIDENCE_BYTES, SelectorText, Sha256Digest};
 use eqm_engine::{VerificationCheck, VerificationDimension};
+use sigstore_verify::crypto::FulcioCiClaims;
 use sigstore_verify::trust_root::TrustedRoot;
 use sigstore_verify::types::{Bundle, HashAlgorithm, SignatureContent};
 use sigstore_verify::{IdentityMatcher, SubjectAltName, VerificationPolicy, Verifier};
@@ -120,6 +121,11 @@ impl SigstoreBundleVerifier {
                 .map_err(|_| SigstoreVerificationError::Identity)?,
             issuer: SelectorText::new(issuer).map_err(|_| SigstoreVerificationError::Issuer)?,
             kind,
+            ci: result
+                .certificate()
+                .ok_or(SigstoreVerificationError::Rejected)?
+                .ci_claims
+                .clone(),
         })
     }
 }
@@ -128,6 +134,7 @@ struct VerifiedSigner {
     signer: SelectorText,
     issuer: SelectorText,
     kind: SignerIdentityKind,
+    ci: FulcioCiClaims,
 }
 
 /// The selected offline backend could not verify the exact bundle and policy.
@@ -193,8 +200,11 @@ impl EvidenceVerifier for SigstoreEvidenceVerifier {
             issuer: None,
             signer_authorization: None,
             builder: None,
+            builder_parameters: None,
             producer: None,
             subject: None,
+            grouped_subject: None,
+            selection: None,
             material: None,
             effective_trust: None,
             source_content: None,
@@ -218,6 +228,7 @@ impl EvidenceVerifier for SigstoreEvidenceVerifier {
                     };
                     observed.checks.insert(SignerAuthority, verdict);
                 }
+                observe_verified_build(request, &signer.ci, &mut observed);
             }
             Err(SignatureInputError::Backend(SigstoreVerificationError::Identity)) => {
                 observed
@@ -236,6 +247,114 @@ impl EvidenceVerifier for SigstoreEvidenceVerifier {
         }
         Ok(observed)
     }
+}
+
+fn observe_verified_build(
+    request: &VerificationRequest<'_>,
+    ci: &FulcioCiClaims,
+    observed: &mut AdapterVerification,
+) {
+    use VerificationCheck::{Passed, Rejected};
+    use VerificationDimension::{ExecutionContext, Producer, Subject};
+
+    let Some(admitted) = request.admitted_evidence() else {
+        return;
+    };
+    let result = admitted.result();
+    if !request.matches_admitted_policy(admitted) {
+        observed.checks.insert(ExecutionContext, Rejected);
+    }
+    observed.producer = Some(result.producer().clone());
+    let policy = request.policy();
+    match certificate_builder_parameters(ci) {
+        Ok(parameters) => {
+            let exact_builder = ci.build_signer_uri.is_some()
+                && ci.build_signer_digest.is_some()
+                && policy.builder_parameters.as_ref() == Some(&parameters);
+            if exact_builder {
+                observed.builder = Some(policy.builder.clone());
+                observed.checks.insert(Producer, Passed);
+            } else if policy
+                .builder_parameters
+                .as_ref()
+                .is_some_and(|expected| expected != &parameters)
+            {
+                observed.checks.insert(Producer, Rejected);
+            }
+            observed.builder_parameters = Some(parameters);
+        }
+        Err(_) => {
+            observed.checks.insert(Producer, Rejected);
+        }
+    }
+    if result.producer() != &policy.producer {
+        observed.checks.insert(Producer, Rejected);
+    }
+
+    let subject = result.subject();
+    observed.subject = Some(subject.clone());
+    let repository = ci
+        .source_repository_uri
+        .as_deref()
+        .map(|uri| uri == subject.repository().as_str());
+    let commit = ci
+        .source_repository_digest
+        .as_deref()
+        .map(|value| value == subject.source_commit().as_str());
+    let subject_checks = [repository, commit];
+    if subject_checks.contains(&Some(false)) {
+        observed.checks.insert(Subject, Rejected);
+    } else if subject_checks == [Some(true); 2] {
+        observed.checks.insert(Subject, Passed);
+    }
+}
+
+fn certificate_builder_parameters(
+    ci: &FulcioCiClaims,
+) -> Result<BTreeMap<SelectorText, SelectorText>, VerificationError> {
+    let legacy = &ci.deprecated_github;
+    [
+        ("build_signer_uri", &ci.build_signer_uri),
+        ("build_signer_digest", &ci.build_signer_digest),
+        ("runner_environment", &ci.runner_environment),
+        ("source_repository_ref", &ci.source_repository_ref),
+        (
+            "source_repository_identifier",
+            &ci.source_repository_identifier,
+        ),
+        (
+            "source_repository_owner_uri",
+            &ci.source_repository_owner_uri,
+        ),
+        (
+            "source_repository_owner_identifier",
+            &ci.source_repository_owner_identifier,
+        ),
+        ("build_config_uri", &ci.build_config_uri),
+        ("build_config_digest", &ci.build_config_digest),
+        ("build_trigger", &ci.build_trigger),
+        ("run_invocation_uri", &ci.run_invocation_uri),
+        (
+            "source_repository_visibility_at_signing",
+            &ci.source_repository_visibility_at_signing,
+        ),
+        ("deployment_environment", &ci.deployment_environment),
+        ("token_subject", &ci.token_subject),
+        ("github_workflow_trigger", &legacy.workflow_trigger),
+        ("github_workflow_sha", &legacy.workflow_sha),
+        ("github_workflow_name", &legacy.workflow_name),
+        ("github_workflow_repository", &legacy.workflow_repository),
+        ("github_workflow_ref", &legacy.workflow_ref),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.as_deref().map(|value| (key, value)))
+    .map(|(key, value)| {
+        Ok((
+            SelectorText::new(key).map_err(|_| VerificationError::InvalidRequest)?,
+            SelectorText::new(value).map_err(|_| VerificationError::InvalidRequest)?,
+        ))
+    })
+    .collect()
 }
 
 enum SignatureInputError {

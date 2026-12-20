@@ -371,7 +371,10 @@ See the [S122 report](reports/S122.md).
 S123 qualified exact signer identity, issuer and protected authorization
 for individual and grouped scopes. See the [S123 report](reports/S123.md).
 
-There are 123 numbered local acceptances. S124–S211 remain (88 steps). The owner approved the two real product
+S124 qualified independently pinned primary and grouped subjects, exact
+builder parameters and selection matching. See the [S124 report](reports/S124.md).
+
+There are 124 numbered local acceptances. S125–S211 remain (87 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

@@ -1,19 +1,23 @@
 //! Protected, structured verification adapter boundary.
 
-use super::{SignerAuthorization, SignerIdentityKind, protected_verification_binding_digest};
+use super::{
+    SignerAuthorization, SignerIdentityKind, grouped_signer_scope_digest,
+    protected_verification_binding_digest, verification_subject_digest,
+};
 use crate::authority::AuthorityProgram;
 use crate::{PreparedObligationIdentities, PreparedObligations};
 use eqm_domain::{
-    EvidenceSubject, MAX_RAW_EVIDENCE_BYTES, ProducerRef, RawObjectDigest, SelectorText,
-    Sha256Digest, TargetId, TrustConfigurationDigest, TrustLevel,
+    EvidenceSubject, ExpectedSelectionManifestDigest, MAX_RAW_EVIDENCE_BYTES, ProducerRef,
+    RawObjectDigest, SelectorText, Sha256Digest, TargetId, TrustConfigurationDigest, TrustLevel,
 };
 use eqm_engine::{
     ObligationKey, VerificationAssessment, VerificationBinding, VerificationCheck,
     VerificationDimension, VerificationFacts, VerificationObject, assess_independent_verification,
 };
+use eqm_manifest::canonicalize_expected_selection_v2;
 use eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES;
 use eqm_protocol::AdmittedEvidenceV2;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -84,6 +88,10 @@ pub struct VerificationPolicy {
     pub signer_authorization: Sha256Digest,
     /// Exact expected builder.
     pub builder: ProducerRef,
+    /// Exact builder parameters selected by protected authority.
+    pub builder_parameters: Option<BTreeMap<SelectorText, SelectorText>>,
+    /// Exact primary and grouped subject projections pinned by protected authority.
+    pub subjects: BTreeSet<Sha256Digest>,
     /// Exact expected producer.
     pub producer: ProducerRef,
     /// Independently pinned supporting material required for the checks.
@@ -112,7 +120,26 @@ impl VerificationPolicy {
                 .collect::<Vec<_>>(),
         ))
         .map_err(|_| VerificationError::InvalidRequest)?;
-        Ok(TrustConfigurationDigest::hash_content(&bytes))
+        if self.builder_parameters.is_none() && self.subjects.is_empty() {
+            return Ok(TrustConfigurationDigest::hash_content(&bytes));
+        }
+        let builder_parameters = self.builder_parameters.as_ref().map(|parameters| {
+            parameters
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>()
+        });
+        let with_expectations = serde_json::to_vec(&(
+            "eqm:verification-expectation-policy:v1",
+            Sha256Digest::hash_content(&bytes).to_string(),
+            builder_parameters,
+            self.subjects
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        ))
+        .map_err(|_| VerificationError::InvalidRequest)?;
+        Ok(TrustConfigurationDigest::hash_content(&with_expectations))
     }
 }
 
@@ -134,7 +161,7 @@ pub struct VerificationCoordinates<'a> {
 /// Bounded request built only after checking protected preparation and pins.
 pub struct VerificationRequest<'a> {
     originals: VerificationOriginals<'a>,
-    raw_evidence: Option<RawObjectDigest>,
+    admitted_evidence: Option<&'a AdmittedEvidenceV2>,
     signer_authorization: Option<&'a SignerAuthorization>,
     coordinates: VerificationCoordinates<'a>,
     policy: &'a VerificationPolicy,
@@ -175,7 +202,7 @@ impl<'a> VerificationRequest<'a> {
                 payload_digest: Sha256Digest::hash_content(evidence.raw_bytes()),
                 material,
             },
-            Some(evidence.raw_identity()),
+            Some(evidence),
             coordinates,
             policy,
         )
@@ -183,11 +210,21 @@ impl<'a> VerificationRequest<'a> {
 
     fn prepare(
         originals: VerificationOriginals<'a>,
-        raw_evidence: Option<RawObjectDigest>,
+        admitted_evidence: Option<&'a AdmittedEvidenceV2>,
         coordinates: VerificationCoordinates<'a>,
         policy: &'a VerificationPolicy,
     ) -> Result<Self, VerificationError> {
         check_originals(&originals)?;
+        let binding = coordinates.binding;
+        if policy.subjects.is_empty() {
+            return Err(VerificationError::MissingSubjectExpectation);
+        }
+        let requested =
+            verification_subject_digest(&binding.subject, binding.grouped_subjects.as_deref())
+                .map_err(|_| VerificationError::InvalidRequest)?;
+        if !policy.subjects.contains(&requested) {
+            return Err(VerificationError::InvalidRequest);
+        }
         if !coordinates.identities.matches_verification_subject(
             coordinates.coordinate,
             coordinates.target,
@@ -234,7 +271,7 @@ impl<'a> VerificationRequest<'a> {
         .map_err(|_| VerificationError::InvalidRequest)?;
         Ok(Self {
             originals,
-            raw_evidence,
+            admitted_evidence,
             signer_authorization: None,
             coordinates,
             policy,
@@ -253,7 +290,20 @@ impl<'a> VerificationRequest<'a> {
     /// Returns the admitted, domain-separated raw identity of an evidence object.
     #[must_use]
     pub const fn raw_evidence_identity(&self) -> Option<RawObjectDigest> {
-        self.raw_evidence
+        match self.admitted_evidence {
+            Some(evidence) => Some(evidence.raw_identity()),
+            None => None,
+        }
+    }
+
+    pub(super) const fn admitted_evidence(&self) -> Option<&AdmittedEvidenceV2> {
+        self.admitted_evidence
+    }
+
+    pub(super) fn matches_admitted_policy(&self, evidence: &AdmittedEvidenceV2) -> bool {
+        self.coordinates
+            .identities
+            .matches_verification_policy(evidence.contract_digest(), evidence.policy_digest())
     }
 
     /// Returns the exact expected object, subject and protected evaluation time.
@@ -348,10 +398,16 @@ pub struct AdapterVerification {
     pub signer_authorization: Option<Sha256Digest>,
     /// Independently verified builder.
     pub builder: Option<ProducerRef>,
+    /// Authenticated security-relevant builder parameters.
+    pub builder_parameters: Option<BTreeMap<SelectorText, SelectorText>>,
     /// Independently verified producer.
     pub producer: Option<ProducerRef>,
     /// Independently verified subject.
     pub subject: Option<EvidenceSubject>,
+    /// Independently verified complete grouped subject scope.
+    pub grouped_subject: Option<Sha256Digest>,
+    /// Independently verified selection manifest identity.
+    pub selection: Option<ExpectedSelectionManifestDigest>,
     /// The exact material digests checked by the adapter.
     pub material: Option<BTreeMap<Sha256Digest, VerificationMaterialRole>>,
     /// Independently concluded effective trust, when available.
@@ -405,6 +461,8 @@ impl VerificationReport {
 pub enum VerificationError {
     /// The supplied request did not match the protected inputs or budgets.
     InvalidRequest,
+    /// The protected policy did not supply any independently expected subjects.
+    MissingSubjectExpectation,
     /// No matching verifier was independently configured.
     MissingVerifier,
     /// Verification material was unavailable or ineligible.
@@ -417,6 +475,9 @@ impl Display for VerificationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::InvalidRequest => "verification request differs from protected configuration",
+            Self::MissingSubjectExpectation => {
+                "verification requires a protected subject expectation"
+            }
             Self::MissingVerifier => "evidence verifier is not configured for this request",
             Self::Unavailable => "verification material is unavailable",
             Self::ForeignResult => "verification adapter response belongs to another request",
@@ -481,25 +542,39 @@ pub fn verify_protected_input(
                     .map(|value| value == &policy.issuer),
                 SignerAuthority if !signature_present => None,
                 SignerAuthority => signer_authority_matches(request, &observed),
-                Producer => observed
-                    .builder
-                    .as_ref()
-                    .zip(observed.producer.as_ref())
-                    .map(|(builder, producer)| {
-                        builder == &policy.builder && producer == &policy.producer
-                    }),
-                Subject => observed
-                    .subject
-                    .as_ref()
-                    .map(|subject| subject == &binding.subject),
+                Producer => combine_matches([
+                    observed
+                        .builder
+                        .as_ref()
+                        .map(|builder| builder == &policy.builder),
+                    observed
+                        .producer
+                        .as_ref()
+                        .map(|producer| producer == &policy.producer),
+                    observed
+                        .builder_parameters
+                        .as_ref()
+                        .zip(policy.builder_parameters.as_ref())
+                        .map(|(actual, expected)| actual == expected),
+                ]),
+                Subject => combine_matches([
+                    observed
+                        .subject
+                        .as_ref()
+                        .map(|subject| subject == &binding.subject),
+                    grouped_subject_matches(binding, observed.grouped_subject),
+                ]),
+                ExecutionContext => observed
+                    .selection
+                    .and_then(|digest| selection_matches(request, digest)),
                 Material if !material_complete => None,
                 Material => observed.material.as_ref().map(|value| value == &material),
                 Signature if !signature_present => None,
-                Signature | ExecutionContext | TemporalEligibility | Revocation => Some(true),
+                Signature | TemporalEligibility | Revocation => Some(true),
             };
             let checked = match (declared, observed_matches) {
                 (VerificationCheck::Passed, None) => VerificationCheck::Unknown,
-                (VerificationCheck::Passed, Some(false)) => VerificationCheck::Rejected,
+                (_, Some(false)) => VerificationCheck::Rejected,
                 (check, _) => check,
             };
             (dimension, checked)
@@ -515,6 +590,65 @@ pub fn verify_protected_input(
         request: request.identity,
         assessment: assess_independent_verification(binding, Some(&facts), request.minimum_trust),
     })
+}
+
+fn combine_matches<const N: usize>(checks: [Option<bool>; N]) -> Option<bool> {
+    if checks.contains(&Some(false)) {
+        return Some(false);
+    }
+    checks
+        .iter()
+        .all(|check| *check == Some(true))
+        .then_some(true)
+}
+
+fn grouped_subject_matches(
+    binding: &VerificationBinding,
+    observed: Option<Sha256Digest>,
+) -> Option<bool> {
+    match (&binding.grouped_subjects, observed) {
+        (None, None) => Some(true),
+        (None, Some(_)) => Some(false),
+        (Some(expected), Some(observed)) => Some(grouped_signer_scope_digest(expected) == observed),
+        (Some(_), None) => None,
+    }
+}
+
+fn selection_matches(
+    request: &VerificationRequest<'_>,
+    digest: ExpectedSelectionManifestDigest,
+) -> Option<bool> {
+    let selected = request
+        .coordinates
+        .preparation
+        .protected_expected_selections
+        .as_ref()?;
+    let allowed = selected.digests().get(request.coordinates.coordinate);
+    if !allowed.is_some_and(|allowed| allowed.contains(&digest)) {
+        return Some(false);
+    }
+    let Some(evidence) = request.admitted_evidence() else {
+        return Some(true);
+    };
+    if !request.matches_admitted_policy(evidence) {
+        return Some(false);
+    }
+    let manifests = request
+        .coordinates
+        .identities
+        .universe()
+        .expected_selections()?
+        .get(request.coordinates.coordinate)?;
+    Some(manifests.iter().any(|manifest| {
+        let source = manifest.source();
+        source.binding_digest == evidence.binding_digest()
+            && source.specification_digest == evidence.evidence_spec_digest()
+            && &source.plan == evidence.lineage().plan()
+            && &source.campaign == evidence.lineage().campaign()
+            && manifest.kind() == evidence.result().kind()
+            && canonicalize_expected_selection_v2(manifest)
+                .is_ok_and(|selection| selection.digest() == digest)
+    }))
 }
 
 fn signer_authority_matches(

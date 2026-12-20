@@ -116,6 +116,14 @@ impl PreparedObligationIdentities {
         self.graph == graph && self.policy == policy
     }
 
+    pub(crate) fn matches_verification_policy(
+        &self,
+        contract: ContractDigest,
+        policy: PolicySelectionDigest,
+    ) -> bool {
+        self.contract == contract && self.policy == policy
+    }
+
     /// Exact universe used for every reference, before presentation filtering.
     #[must_use]
     pub const fn universe(&self) -> &RequiredUniverse {
