@@ -13,12 +13,13 @@ use eqm_domain::{
     UtcInstant,
 };
 use eqm_engine::{
-    ObligationKey, VerificationAssessment, VerificationBinding, VerificationCheck,
-    VerificationDimension, VerificationFacts, VerificationObject, assess_independent_verification,
+    ObligationKey, ReferenceObjects, VerificationAssessment, VerificationBinding,
+    VerificationCheck, VerificationDimension, VerificationFacts, VerificationObject,
+    assess_independent_verification,
 };
 use eqm_manifest::canonicalize_expected_selection_v2;
 use eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES;
-use eqm_protocol::AdmittedEvidenceV2;
+use eqm_protocol::{AdmittedEvidenceV2, InventoryDto, ReleaseRecordDto, RuntimeFactsDto};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -88,6 +89,8 @@ pub struct VerificationPolicy {
     pub issuer: SelectorText,
     /// Identity of the approved signer authorization.
     pub signer_authorization: Sha256Digest,
+    /// Additional exact permits for other independently checked object families.
+    pub additional_signer_authorizations: BTreeSet<Sha256Digest>,
     /// Exact expected builder.
     pub builder: ProducerRef,
     /// Exact builder parameters selected by protected authority.
@@ -110,7 +113,7 @@ impl VerificationPolicy {
         {
             return Err(VerificationError::InvalidRequest);
         }
-        let bytes = serde_json::to_vec(&(
+        let mut bytes = serde_json::to_vec(&(
             "eqm:verification-policy:v1",
             self.verifier.as_str(),
             self.signer.as_str(),
@@ -124,6 +127,11 @@ impl VerificationPolicy {
                 .collect::<Vec<_>>(),
         ))
         .map_err(|_| VerificationError::InvalidRequest)?;
+        if !self.additional_signer_authorizations.is_empty() {
+            for grant in &self.additional_signer_authorizations {
+                super::member(&mut bytes, 1, grant.to_string().as_bytes());
+            }
+        }
         if self.builder_parameters.is_none()
             && self.subjects.is_empty()
             && self.eligibility.is_none()
@@ -185,6 +193,10 @@ pub struct VerificationCoordinates<'a> {
 pub struct VerificationRequest<'a> {
     originals: VerificationOriginals<'a>,
     admitted_evidence: Option<&'a AdmittedEvidenceV2>,
+    bound_original: bool,
+    signed_producer: Option<ProducerRef>,
+    signed_subject: bool,
+    reference_projection: Option<Sha256Digest>,
     signer_authorization: Option<&'a SignerAuthorization>,
     coordinates: VerificationCoordinates<'a>,
     policy: &'a VerificationPolicy,
@@ -194,17 +206,20 @@ pub struct VerificationRequest<'a> {
 }
 
 impl<'a> VerificationRequest<'a> {
-    /// Checks exact originals for a candidate, release, runtime or inventory request.
-    /// Use [Self::for_evidence] when the binding names an evidence result.
+    /// Builds a diagnostic request whose original has no typed object binding.
+    /// Mandatory input checks require the constructor for that object family.
     pub fn new(
         originals: VerificationOriginals<'a>,
         coordinates: VerificationCoordinates<'a>,
         policy: &'a VerificationPolicy,
     ) -> Result<Self, VerificationError> {
-        if matches!(coordinates.binding.object, VerificationObject::Evidence(_)) {
+        if matches!(
+            coordinates.binding.object,
+            VerificationObject::Evidence(_) | VerificationObject::EvidenceV1(_)
+        ) {
             return Err(VerificationError::InvalidRequest);
         }
-        Self::prepare(originals, None, coordinates, policy)
+        Self::prepare(originals, None, false, None, false, coordinates, policy)
     }
 
     /// Builds an evidence request from the checked raw and semantic identities of the same original.
@@ -216,6 +231,7 @@ impl<'a> VerificationRequest<'a> {
     ) -> Result<Self, VerificationError> {
         if coordinates.binding.object != VerificationObject::Evidence(evidence.semantic_identity())
             || &coordinates.binding.subject != evidence.result().subject()
+            || coordinates.target != evidence.result().target()
         {
             return Err(VerificationError::InvalidRequest);
         }
@@ -226,6 +242,27 @@ impl<'a> VerificationRequest<'a> {
                 material,
             },
             Some(evidence),
+            true,
+            Some(evidence.result().producer().clone()),
+            true,
+            coordinates,
+            policy,
+        )
+    }
+
+    pub(super) fn for_bound_original(
+        originals: VerificationOriginals<'a>,
+        coordinates: VerificationCoordinates<'a>,
+        policy: &'a VerificationPolicy,
+        producer: Option<ProducerRef>,
+        signed_subject: bool,
+    ) -> Result<Self, VerificationError> {
+        Self::prepare(
+            originals,
+            None,
+            true,
+            producer,
+            signed_subject,
             coordinates,
             policy,
         )
@@ -234,6 +271,9 @@ impl<'a> VerificationRequest<'a> {
     fn prepare(
         originals: VerificationOriginals<'a>,
         admitted_evidence: Option<&'a AdmittedEvidenceV2>,
+        bound_original: bool,
+        signed_producer: Option<ProducerRef>,
+        signed_subject: bool,
         coordinates: VerificationCoordinates<'a>,
         policy: &'a VerificationPolicy,
     ) -> Result<Self, VerificationError> {
@@ -278,7 +318,7 @@ impl<'a> VerificationRequest<'a> {
             .obligations()
             .get(coordinates.coordinate)
             .ok_or(VerificationError::InvalidRequest)?;
-        let bytes = serde_json::to_vec(&(
+        let mut bytes = serde_json::to_vec(&(
             "eqm:verification-request:v1",
             context.to_string(),
             coordinates.target.as_str(),
@@ -292,9 +332,16 @@ impl<'a> VerificationRequest<'a> {
             verifier.artifact.to_string(),
         ))
         .map_err(|_| VerificationError::InvalidRequest)?;
+        if bound_original {
+            super::member(&mut bytes, 0, b"eqm:bound-verification-original:v1");
+        }
         Ok(Self {
             originals,
             admitted_evidence,
+            bound_original,
+            signed_producer,
+            signed_subject,
+            reference_projection: None,
             signer_authorization: None,
             coordinates,
             policy,
@@ -323,6 +370,24 @@ impl<'a> VerificationRequest<'a> {
         self.admitted_evidence
     }
 
+    pub(super) const fn signed_producer(&self) -> Option<&ProducerRef> {
+        self.signed_producer.as_ref()
+    }
+
+    pub(super) const fn has_signed_subject(&self) -> bool {
+        self.signed_subject
+    }
+
+    pub(super) fn with_reference_projection(
+        mut self,
+        projection: Result<Vec<u8>, serde_json::Error>,
+    ) -> Result<Self, VerificationError> {
+        self.reference_projection = Some(Sha256Digest::hash_content(
+            &projection.map_err(|_| VerificationError::InvalidRequest)?,
+        ));
+        Ok(self)
+    }
+
     pub(super) fn matches_admitted_policy(&self, evidence: &AdmittedEvidenceV2) -> bool {
         self.coordinates
             .identities
@@ -347,9 +412,16 @@ impl<'a> VerificationRequest<'a> {
         authorization: &'a SignerAuthorization,
     ) -> Result<Self, VerificationError> {
         let digest = authorization.digest()?;
-        if digest != self.policy.signer_authorization
+        if (digest != self.policy.signer_authorization
+            && !self
+                .policy
+                .additional_signer_authorizations
+                .contains(&digest))
             || authorization.signer != self.policy.signer
             || authorization.issuer != self.policy.issuer
+            || self
+                .signer_authorization
+                .is_some_and(|previous| previous != authorization)
         {
             return Err(VerificationError::InvalidRequest);
         }
@@ -464,6 +536,12 @@ pub trait EvidenceVerifier {
 /// ```
 pub struct VerificationReport {
     request: Sha256Digest,
+    evaluator_receipt: Sha256Digest,
+    payload_digest: Sha256Digest,
+    raw_evidence: Option<RawObjectDigest>,
+    bound_original: bool,
+    reference_projection: Option<Sha256Digest>,
+    facts: VerificationFacts,
     assessment: VerificationAssessment,
 }
 
@@ -474,10 +552,263 @@ impl VerificationReport {
         self.request
     }
 
+    /// Exact independently checked evaluator receipt bound into the request.
+    #[must_use]
+    pub const fn evaluator_receipt(&self) -> Sha256Digest {
+        self.evaluator_receipt
+    }
+
     /// Returns the checked verification prerequisites, including unknown dimensions.
     #[must_use]
     pub const fn assessment(&self) -> &VerificationAssessment {
         &self.assessment
+    }
+
+    /// Plain SHA-256 of the exact original used by the verifier.
+    #[must_use]
+    pub const fn payload_digest(&self) -> Sha256Digest {
+        self.payload_digest
+    }
+
+    /// Effective trust after all required checks passed for the exact binding.
+    #[must_use]
+    pub fn effective_trust(&self) -> Option<TrustLevel> {
+        (self.assessment.status() == eqm_engine::VerificationStatus::MeetsMinimum)
+            .then_some(self.facts.effective_trust)
+            .flatten()
+    }
+
+    pub(crate) const fn facts(&self) -> &VerificationFacts {
+        &self.facts
+    }
+
+    pub(crate) const fn has_bound_original(&self) -> bool {
+        self.bound_original
+    }
+
+    pub(crate) const fn raw_evidence(&self) -> Option<RawObjectDigest> {
+        self.raw_evidence
+    }
+
+    pub(crate) fn matches_reference_projection(&self, canonical: Sha256Digest) -> bool {
+        self.effective_trust().is_some() && Some(canonical) == self.reference_projection
+    }
+}
+
+pub(crate) fn checked_reference_objects<'a>(
+    claims: &ReferenceObjects<'a>,
+    required: &BTreeSet<VerificationBinding>,
+    evaluator_receipt: Option<Sha256Digest>,
+    reports: &BTreeMap<&VerificationBinding, Option<&VerificationReport>>,
+) -> ReferenceObjects<'a> {
+    let mut by_object = BTreeMap::<_, Vec<_>>::new();
+    for binding in required {
+        if let Some(report) = reports.get(binding).and_then(|report| *report)
+            && Some(report.evaluator_receipt()) == evaluator_receipt
+        {
+            by_object.entry(&binding.object).or_default().push(report);
+        }
+    }
+    let matches = |object, projection: Result<Vec<u8>, serde_json::Error>| {
+        by_object.get(&object).is_some_and(|reports| {
+            projection.is_ok_and(|bytes| {
+                let digest = Sha256Digest::hash_content(&bytes);
+                reports
+                    .iter()
+                    .any(|report| report.matches_reference_projection(digest))
+            })
+        })
+    };
+    ReferenceObjects {
+        inventories: claims
+            .inventories
+            .iter()
+            .filter(|&(&digest, &record)| {
+                matches(
+                    VerificationObject::Inventory(digest),
+                    serde_json::to_vec(&InventoryDto::from(record)),
+                )
+            })
+            .map(|(&digest, &record)| (digest, record))
+            .collect(),
+        runtime: claims
+            .runtime
+            .iter()
+            .filter(|&(&digest, &record)| {
+                matches(
+                    VerificationObject::Runtime(digest),
+                    serde_json::to_vec(&RuntimeFactsDto::from(record)),
+                )
+            })
+            .map(|(&digest, &record)| (digest, record))
+            .collect(),
+        releases: claims
+            .releases
+            .iter()
+            .filter(|&(&digest, &record)| {
+                matches(
+                    VerificationObject::Release(digest),
+                    serde_json::to_vec(&ReleaseRecordDto::from(record)),
+                )
+            })
+            .map(|(&digest, &record)| (digest, record))
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+    use eqm_domain::{
+        AppVersion, BuildNumber, EvidenceScopeSubject, ObligationDigest, OccurrenceId,
+        ReleaseRecord, Revision, RoleId, ScenarioParticipant, ScenarioSubject, SubjectAssignment,
+        SubjectManifest, TargetConfigurationDigest,
+    };
+    use eqm_engine::CoverageSubjectManifest;
+    use std::sync::Arc;
+
+    #[test]
+    fn supporting_projection_uses_the_exact_secondary_participant_binding()
+    -> Result<(), Box<dyn Error>> {
+        let primary = TargetId::new("mobile")?;
+        let secondary = TargetId::new("desktop")?;
+        let scope =
+            EvidenceScopeSubject::TargetSet(BTreeSet::from([primary.clone(), secondary.clone()]));
+        let subject = |configuration: TargetConfigurationDigest, build: &str| {
+            Ok::<_, Box<dyn Error>>(EvidenceSubject::new(
+                "https://example.com/fixture".parse()?,
+                Sha256Digest::hash_content(b"sample repository"),
+                scope.clone(),
+                "a".repeat(40).parse()?,
+                Some(SelectorText::new(build)?),
+                Some(Sha256Digest::hash_content(build.as_bytes())),
+                configuration.as_digest(),
+            ))
+        };
+        let primary_configuration = TargetConfigurationDigest::hash_content(b"mobile config");
+        let secondary_configuration = TargetConfigurationDigest::hash_content(b"desktop config");
+        let primary_subject = subject(primary_configuration, "1")?;
+        let secondary_subject = subject(secondary_configuration, "2")?;
+        let primary_occurrence = OccurrenceId::new("primary")?;
+        let secondary_occurrence = OccurrenceId::new("secondary")?;
+        let assignment = |occurrence, value: &EvidenceSubject, configuration| {
+            SubjectAssignment::new(
+                occurrence,
+                value.repository().clone(),
+                value.source_commit().clone(),
+                None,
+                Some(configuration),
+                None,
+                value.build_id().cloned(),
+                value.artifact_digest(),
+            )
+        };
+        let grouped_subjects = Arc::new(CoverageSubjectManifest {
+            participants: BTreeSet::from([
+                ScenarioParticipant::new(
+                    primary_occurrence.clone(),
+                    RoleId::new("primary")?,
+                    ScenarioSubject::Target(primary),
+                ),
+                ScenarioParticipant::new(
+                    secondary_occurrence.clone(),
+                    RoleId::new("secondary")?,
+                    ScenarioSubject::Target(secondary.clone()),
+                ),
+            ]),
+            subjects: SubjectManifest::new(
+                SelectorText::new("group.fixture")?,
+                Revision::new(1)?,
+                vec![
+                    assignment(primary_occurrence, &primary_subject, primary_configuration)?,
+                    assignment(
+                        secondary_occurrence,
+                        &secondary_subject,
+                        secondary_configuration,
+                    )?,
+                ],
+            )?,
+        });
+        let digest = Sha256Digest::hash_content(b"fixture release identity");
+        let time = "2026-01-02T03:04:05Z".parse()?;
+        let record = ReleaseRecord::new(
+            secondary,
+            AppVersion::new("1.0.0")?,
+            BuildNumber::new("2")?,
+            secondary_subject.source_commit().clone(),
+            secondary_subject
+                .artifact_digest()
+                .ok_or("fixture artifact")?,
+            "production".parse()?,
+            time,
+            "producer://ci/fixture/2".parse()?,
+            TrustLevel::SignedCi,
+            digest,
+        );
+        let secondary_binding = VerificationBinding {
+            object: VerificationObject::Release(digest),
+            obligation: ObligationDigest::hash_content(b"shared scenario obligation"),
+            subject: secondary_subject,
+            grouped_subjects: Some(grouped_subjects),
+            trust_configuration: TrustConfigurationDigest::hash_content(b"test policy"),
+            evaluated_at: time,
+        };
+        let primary_binding = VerificationBinding {
+            subject: primary_subject,
+            ..secondary_binding.clone()
+        };
+        let evaluator = Sha256Digest::hash_content(b"protected evaluator");
+        let facts = VerificationFacts {
+            binding: secondary_binding.clone(),
+            checks: VerificationDimension::ALL
+                .into_iter()
+                .map(|dimension| (dimension, VerificationCheck::Passed))
+                .collect(),
+            effective_trust: Some(TrustLevel::SignedCi),
+            source_content: None,
+        };
+        let projection =
+            Sha256Digest::hash_content(&serde_json::to_vec(&ReleaseRecordDto::from(&record))?);
+        // Synthetic checked conclusions isolate the comparison join from adapter execution.
+        let report = VerificationReport {
+            request: Sha256Digest::hash_content(b"protected request"),
+            evaluator_receipt: evaluator,
+            payload_digest: projection,
+            raw_evidence: None,
+            bound_original: true,
+            reference_projection: Some(projection),
+            assessment: assess_independent_verification(
+                &secondary_binding,
+                Some(&facts),
+                TrustLevel::SignedCi,
+            ),
+            facts,
+        };
+        let claims = ReferenceObjects {
+            releases: BTreeMap::from([(digest, &record)]),
+            ..Default::default()
+        };
+        let reports = BTreeMap::from([(&secondary_binding, Some(&report))]);
+        let both = BTreeSet::from([primary_binding.clone(), secondary_binding.clone()]);
+        assert!(
+            checked_reference_objects(&claims, &both, Some(evaluator), &reports)
+                .releases
+                .contains_key(&digest)
+        );
+        let first_only = BTreeSet::from([primary_binding]);
+        assert!(
+            checked_reference_objects(&claims, &first_only, Some(evaluator), &reports)
+                .releases
+                .is_empty()
+        );
+        let mut substituted = ReleaseRecordDto::from(&record);
+        substituted.channel = "development".to_owned();
+        assert!(
+            !report.matches_reference_projection(Sha256Digest::hash_content(&serde_json::to_vec(
+                &substituted
+            )?))
+        );
+        Ok(())
     }
 }
 
@@ -641,6 +972,11 @@ fn assess_protected_input(
                         .producer
                         .as_ref()
                         .map(|producer| producer == &policy.producer),
+                    Some(
+                        request
+                            .signed_producer()
+                            .is_none_or(|producer| producer == &policy.producer),
+                    ),
                     observed
                         .builder_parameters
                         .as_ref()
@@ -648,6 +984,7 @@ fn assess_protected_input(
                         .map(|(actual, expected)| actual == expected),
                 ]),
                 Subject => combine_matches([
+                    request.bound_original.then_some(true),
                     observed
                         .subject
                         .as_ref()
@@ -681,9 +1018,20 @@ fn assess_protected_input(
         effective_trust: observed.effective_trust,
         source_content: observed.source_content,
     };
+    let assessment = assess_independent_verification(binding, Some(&facts), request.minimum_trust);
     Ok(VerificationReport {
         request: request.identity,
-        assessment: assess_independent_verification(binding, Some(&facts), request.minimum_trust),
+        evaluator_receipt: request
+            .coordinates
+            .identities
+            .evaluator_receipt()
+            .ok_or(VerificationError::InvalidRequest)?,
+        payload_digest: request.originals.payload_digest,
+        raw_evidence: request.raw_evidence_identity(),
+        bound_original: request.bound_original,
+        reference_projection: request.reference_projection,
+        facts,
+        assessment,
     })
 }
 
@@ -765,7 +1113,7 @@ fn signer_authority_matches(
         return None;
     }
     Some(
-        digest == request.policy().signer_authorization
+        authorization.digest().is_ok_and(|pinned| digest == pinned)
             && signer == &authorization.signer
             && identity_kind == authorization.identity_kind
             && issuer == &authorization.issuer

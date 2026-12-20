@@ -105,12 +105,7 @@ impl SupportingRecordExpectation<'_> {
     fn validate(&self, bytes: &[u8]) -> Result<(), SupportingRecordError> {
         let matches = match self {
             Self::RuntimeV1 { subject, digest } => {
-                let decoded = RuntimeFactsDto::from_json(bytes)
-                    .map_err(|_| SupportingRecordError::InvalidRecord)?;
-                decoded
-                    .validate_profile_context()
-                    .map_err(|_| SupportingRecordError::InvalidRecord)?;
-                RuntimeFactsDto::require_exact_digest_identity(bytes)
+                let decoded = RuntimeFactsDto::from_exact_json(bytes)
                     .map_err(|_| SupportingRecordError::InvalidRecord)?;
                 decoded.facts_digest == digest.to_string()
                     && decoded.subject == EvidenceSubjectDto::from(*subject)

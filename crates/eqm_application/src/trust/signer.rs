@@ -49,7 +49,7 @@ pub enum SignerPurpose {
 impl SignerPurpose {
     fn for_object(object: &VerificationObject) -> Self {
         match object {
-            VerificationObject::Evidence(_) => Self::Evidence,
+            VerificationObject::Evidence(_) | VerificationObject::EvidenceV1(_) => Self::Evidence,
             VerificationObject::Candidate(_) => Self::Candidate,
             VerificationObject::Release(_) => Self::Release,
             VerificationObject::Runtime(_) => Self::Runtime,

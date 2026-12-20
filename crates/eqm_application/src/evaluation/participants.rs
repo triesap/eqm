@@ -4,8 +4,11 @@ use super::{
     AdmittedCountConstraintError, CompleteEvidenceDelivery, complete_candidates,
     validate_prepared_count_request,
 };
-use crate::PreparedObligationIdentities;
-use eqm_domain::{EvidenceKind, LogicalCaseId, TrustConfigurationDigest, UtcInstant};
+use crate::trust::checked_reference_objects;
+use crate::{PreparedObligationIdentities, VerificationReport};
+use eqm_domain::{
+    DurationMillis, EvidenceKind, LogicalCaseId, TrustConfigurationDigest, UtcInstant,
+};
 use eqm_engine::{
     CampaignPolicy, CampaignSelectionError, CampaignSelectionReport, CampaignSelectionState,
     CompleteCoverageExpectation, CompleteParticipantConformance, ConformanceError, CoverageStatus,
@@ -13,12 +16,12 @@ use eqm_engine::{
     FacetEvidence, FacetVerification, FreshnessStatus, ManualReviewError, ManualReviewReport,
     ObligationKey, PreciseParticipantFacet, ReferenceExpectation, ReferenceObjects,
     ReferenceSelectionError, ReferenceSelectionReport, SupportingCheck, TrustEvaluation,
-    TruthValue, VerificationBinding, VerificationFacts, WaiverContext, WaiverEvaluation,
-    WaiverFacetFacts, assess_authorized_campaign, assess_executable_selections,
-    assess_manual_reviews, assess_reference_selections, evaluate_precise_participants,
-    frozen_reference_verification, required_evidence_verification,
+    TruthValue, VerificationAssessment, VerificationBinding, VerificationFacts, VerificationObject,
+    WaiverContext, WaiverEvaluation, WaiverFacetFacts, assess_authorized_campaign,
+    assess_executable_selections, assess_manual_reviews, assess_reference_selections,
+    evaluate_precise_participants, frozen_reference_verification, required_evidence_verification,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -42,6 +45,16 @@ pub struct AdmittedFacetRequest<'a> {
     pub campaign: Option<&'a CampaignPolicy>,
     /// Required typed comparisons for referenced evidence kinds.
     pub references: Option<AdmittedReferenceInputs<'a>>,
+}
+
+/// Current reports and supporting inputs independently required by protected evaluation.
+pub struct AdmittedVerificationInputs<'a> {
+    /// Reports from the checked current verification path.
+    pub reports: &'a [&'a VerificationReport],
+    /// Additional required objects, keyed by their exact prepared coordinate.
+    pub additional_required: &'a BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
+    /// Explicit maximum future skew for admitted observation freshness.
+    pub future_skew: Option<DurationMillis>,
 }
 
 /// Fail-closed errors while admitting participant inputs.
@@ -87,6 +100,7 @@ impl Error for AdmittedParticipantError {
 pub struct AdmittedParticipantConformance<'a> {
     conformance: CompleteParticipantConformance,
     campaigns: BTreeMap<ObligationKey, CampaignSelectionReport<'a>>,
+    optional_verification: Vec<VerificationAssessment>,
 }
 
 impl<'a> AdmittedParticipantConformance<'a> {
@@ -100,6 +114,12 @@ impl<'a> AdmittedParticipantConformance<'a> {
     #[must_use]
     pub const fn campaigns(&self) -> &BTreeMap<ObligationKey, CampaignSelectionReport<'a>> {
         &self.campaigns
+    }
+
+    /// Independently observed verification outside the mandatory input set.
+    #[must_use]
+    pub fn optional_verification(&self) -> &[VerificationAssessment] {
+        &self.optional_verification
     }
 }
 
@@ -119,21 +139,23 @@ impl<'a> OutcomeReport<'a> {
     }
 }
 
-struct InterpretedFacet<'a> {
+struct InterpretedFacet<'a, 'v> {
     context: WaiverContext,
     facts: FacetEvaluationInput,
     campaign: CampaignSelectionReport<'a>,
     outcome: Option<OutcomeReport<'a>>,
-    required_verification: BTreeMap<VerificationBinding, Option<&'a VerificationFacts>>,
+    required_verification: BTreeMap<VerificationBinding, Option<&'v VerificationFacts>>,
 }
 
-fn interpret_facet<'a>(
+fn interpret_facet<'a, 'v>(
     prepared: &PreparedObligationIdentities,
     key: &ObligationKey,
     request: AdmittedFacetRequest<'a>,
     evaluated_at: UtcInstant,
     trust_configuration: TrustConfigurationDigest,
-) -> Result<InterpretedFacet<'a>, AdmittedParticipantError> {
+    additional: Option<&BTreeSet<VerificationBinding>>,
+    reports: &BTreeMap<&'v VerificationBinding, Option<&'v VerificationReport>>,
+) -> Result<InterpretedFacet<'a, 'v>, AdmittedParticipantError> {
     validate_prepared_count_request(prepared, request.expected, request.deliveries.len())
         .map_err(AdmittedParticipantError::Context)?;
     let first = &request.expected[0];
@@ -152,6 +174,27 @@ fn interpret_facet<'a>(
     let campaign =
         assess_authorized_campaign(universe, request.expected, request.campaign, &candidates)
             .map_err(AdmittedParticipantError::Campaign)?;
+    let mut required_verification = campaign.history().map_or_else(
+        || frozen_reference_verification(request.expected, trust_configuration, evaluated_at),
+        |history| required_evidence_verification(history, trust_configuration, evaluated_at),
+    );
+    if let Some(additional) = additional {
+        for binding in additional {
+            if binding.obligation != first.identity
+                || binding.trust_configuration != trust_configuration
+                || binding.evaluated_at != evaluated_at
+                || !request.expected.iter().any(|expected| {
+                    binding.subject == expected.structural.subject
+                        && binding.grouped_subjects.as_deref() == expected.subjects.as_ref()
+                })
+            {
+                return Err(AdmittedParticipantError::Context(
+                    AdmittedCountConstraintError::FrozenContext,
+                ));
+            }
+            required_verification.insert(binding.clone());
+        }
+    }
     let outcome = if matches!(campaign.state(), CampaignSelectionState::Selected(_)) {
         match first.selection.kind() {
             EvidenceKind::Test | EvidenceKind::Snapshot | EvidenceKind::StructuralCheck => Some(
@@ -169,12 +212,18 @@ fn interpret_facet<'a>(
             | EvidenceKind::ReleaseRecord => request
                 .references
                 .map(|references| {
+                    let objects = checked_reference_objects(
+                        references.objects,
+                        &required_verification,
+                        prepared.evaluator_receipt(),
+                        reports,
+                    );
                     assess_reference_selections(
                         universe,
                         request.expected,
                         &candidates,
                         references.comparisons,
-                        references.objects,
+                        &objects,
                         evaluated_at,
                     )
                     .map(OutcomeReport::Reference)
@@ -208,10 +257,18 @@ fn interpret_facet<'a>(
         release: SupportingCheck::NotRequired,
         waiver: WaiverEvaluation::NotApplied(BTreeMap::new()),
     };
-    let required_verification = campaign.history().map_or_else(
-        || frozen_reference_verification(request.expected, trust_configuration, evaluated_at),
-        |history| required_evidence_verification(history, trust_configuration, evaluated_at),
-    );
+    let evidence_originals =
+        request
+            .deliveries
+            .iter()
+            .fold(BTreeMap::new(), |mut originals, delivery| {
+                let admitted = delivery.delivery.admitted;
+                originals
+                    .entry(admitted.semantic_identity())
+                    .or_insert_with(BTreeSet::new)
+                    .insert(admitted.raw_identity());
+                originals
+            });
     Ok(InterpretedFacet {
         context,
         facts,
@@ -219,26 +276,87 @@ fn interpret_facet<'a>(
         outcome,
         required_verification: required_verification
             .into_iter()
-            .map(|binding| (binding, None))
+            .map(|binding| {
+                let checked = reports
+                    .get(&binding)
+                    .and_then(|report| *report)
+                    .filter(|report| {
+                        Some(report.evaluator_receipt()) == prepared.evaluator_receipt()
+                    })
+                    .filter(|report| match binding.object {
+                        VerificationObject::Evidence(id) => {
+                            report.raw_evidence().is_some_and(|raw| {
+                                evidence_originals.get(&id).is_some_and(|originals| {
+                                    originals.len() == 1 && originals.contains(&raw)
+                                })
+                            })
+                        }
+                        _ => report.has_bound_original(),
+                    })
+                    .map(VerificationReport::facts);
+                (binding, checked)
+            })
             .collect(),
     })
 }
 
 /// Evaluate the complete selected cohort through actual opaque admissions.
-/// This admission lane has no independent verification receipt input yet.
-/// Structural admissions, raw claims and supplied campaign policy therefore
-/// cannot establish protected conformance. No effects or approvals are performed.
+/// This lane keeps verification unresolved when no current reports are supplied.
 pub fn evaluate_admitted_participant_conformance<'a>(
     prepared: &PreparedObligationIdentities,
     requests: BTreeMap<ObligationKey, AdmittedFacetRequest<'a>>,
     evaluated_at: UtcInstant,
     trust_configuration: TrustConfigurationDigest,
 ) -> Result<AdmittedParticipantConformance<'a>, AdmittedParticipantError> {
+    evaluate_admitted_participant_conformance_with_verification(
+        prepared,
+        requests,
+        evaluated_at,
+        trust_configuration,
+        AdmittedVerificationInputs {
+            reports: &[],
+            additional_required: &BTreeMap::new(),
+            future_skew: None,
+        },
+    )
+}
+
+/// Evaluates independently required inputs with their exact current reports.
+pub fn evaluate_admitted_participant_conformance_with_verification<'a>(
+    prepared: &PreparedObligationIdentities,
+    requests: BTreeMap<ObligationKey, AdmittedFacetRequest<'a>>,
+    evaluated_at: UtcInstant,
+    trust_configuration: TrustConfigurationDigest,
+    verification: AdmittedVerificationInputs<'_>,
+) -> Result<AdmittedParticipantConformance<'a>, AdmittedParticipantError> {
+    if verification
+        .additional_required
+        .keys()
+        .any(|key| !requests.contains_key(key))
+    {
+        return Err(AdmittedParticipantError::Context(
+            AdmittedCountConstraintError::FrozenContext,
+        ));
+    }
+    let mut reports = BTreeMap::new();
+    for &report in verification.reports {
+        reports
+            .entry(report.assessment().binding())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(report));
+    }
     let interpreted = requests
         .into_iter()
         .map(|(key, request)| {
-            let facet =
-                interpret_facet(prepared, &key, request, evaluated_at, trust_configuration)?;
+            let facet = interpret_facet(
+                prepared,
+                &key,
+                request,
+                evaluated_at,
+                trust_configuration,
+                verification.additional_required.get(&key),
+                &reports,
+            )?;
             Ok((key, facet))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
@@ -260,7 +378,7 @@ pub fn evaluate_admitted_participant_conformance<'a>(
                     verification: FacetVerification {
                         configuration: trust_configuration,
                         evaluated_at,
-                        future_skew: None,
+                        future_skew: verification.future_skew,
                         inputs: &prepared.required_verification,
                     },
                 },
@@ -274,6 +392,17 @@ pub fn evaluate_admitted_participant_conformance<'a>(
         facets,
     )
     .map_err(AdmittedParticipantError::Conformance)?;
+    let required: BTreeSet<_> = interpreted
+        .values()
+        .flat_map(|facet| facet.required_verification.keys())
+        .collect();
+    let optional_verification = verification
+        .reports
+        .iter()
+        .map(|report| report.assessment())
+        .filter(|assessment| !required.contains(assessment.binding()))
+        .cloned()
+        .collect();
     let campaigns = interpreted
         .into_iter()
         .map(|(key, prepared)| (key, prepared.campaign))
@@ -281,5 +410,6 @@ pub fn evaluate_admitted_participant_conformance<'a>(
     Ok(AdmittedParticipantConformance {
         conformance,
         campaigns,
+        optional_verification,
     })
 }

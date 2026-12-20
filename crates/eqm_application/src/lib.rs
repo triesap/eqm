@@ -70,8 +70,10 @@ pub use evaluation::{
     EvidenceReader, MAX_EVIDENCE_READ, assess_admitted_campaign_retry_history,
     assess_admitted_count_constraints, assess_admitted_executable_selections,
     assess_admitted_manual_reviews, collect_admitted_observations,
-    evaluate_admitted_participant_conformance, evaluate_prepared_participant_conformance,
-    match_admitted_evidence, normalize_admitted_evidence,
+    evaluate_admitted_participant_conformance,
+    evaluate_admitted_participant_conformance_with_verification,
+    evaluate_prepared_participant_conformance, match_admitted_evidence,
+    normalize_admitted_evidence,
 };
 pub use evidence_conversion::{EvidenceConversionError, admit_evidence_bytes};
 pub use expected_selection::{

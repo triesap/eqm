@@ -5,7 +5,8 @@ use eqm_domain::{
     ObligationOriginV2, ObligationScopeInputV2, ObligationStrengthInputV2, PolicySelectionDigest,
     PolicySelectionInputError, PolicySelectionInputV2, ProviderConfigurationDigest, ProviderId,
     ProviderScopeInputV2, ScenarioSubject, ScopeParticipationV2, SelectedDimensionStateV2,
-    SelectedProfileInputV2, SemanticGraphV2Digest, TargetConfigurationDigest, TargetId,
+    SelectedProfileInputV2, SemanticGraphV2Digest, Sha256Digest, TargetConfigurationDigest,
+    TargetId,
 };
 use eqm_engine::{
     AuthorityOrigin, CompleteCoverageExpectation, CoverageExpectation, CoverageSubjectManifest,
@@ -33,6 +34,7 @@ pub struct PreparedObligationIdentities {
     policy: PolicySelectionDigest,
     target_configurations: BTreeMap<TargetId, TargetConfigurationDigest>,
     provider_configurations: BTreeMap<ProviderId, ProviderConfigurationDigest>,
+    evaluator_receipt: Option<Sha256Digest>,
 }
 impl PreparedObligationIdentities {
     pub(crate) fn matches_coverage_components(
@@ -133,6 +135,12 @@ impl PreparedObligationIdentities {
     #[must_use]
     pub const fn identities(&self) -> &BTreeMap<ObligationKey, CanonicalObligationV2> {
         &self.identities
+    }
+
+    /// Checked evaluator context bound to this independent preparation.
+    #[must_use]
+    pub const fn evaluator_receipt(&self) -> Option<Sha256Digest> {
+        self.evaluator_receipt
     }
 }
 /// Fail-closed preparation errors, without graph/component or label fallbacks.
@@ -375,5 +383,6 @@ pub fn prepare_obligation_identities(
         policy,
         target_configurations: known,
         provider_configurations,
+        evaluator_receipt: expected.evaluator_receipt(),
     })
 }

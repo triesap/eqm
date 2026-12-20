@@ -6,8 +6,10 @@
 
 mod adapter;
 mod eligibility;
+mod inputs;
 mod signer;
 mod sigstore;
+pub(crate) use adapter::checked_reference_objects;
 
 pub use adapter::{
     AdapterVerification, EvidenceVerifier, HistoricalVerificationReport, VerificationCoordinates,
@@ -85,6 +87,7 @@ pub fn verification_binding_digest(
         VerificationObject::Release(value) => (3, *value),
         VerificationObject::Runtime(value) => (4, *value),
         VerificationObject::Inventory(value) => (5, *value),
+        VerificationObject::EvidenceV1(value) => (19, *value),
     };
     digest(&mut buffer, tag, object);
     digest(&mut buffer, 6, binding.obligation.as_digest());
@@ -146,6 +149,7 @@ pub fn protected_verification_binding_digest(
         .as_ref()
         .ok_or(VerificationBindingDigestError::EvaluatorContext)?;
     if frozen.universe() != identities.universe()
+        || identities.evaluator_receipt() != Some(evaluator.digest())
         || !identities
             .identities()
             .get(coordinate)

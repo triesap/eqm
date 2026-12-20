@@ -5,18 +5,19 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use eqm_domain::{
-    DurationMillis, ReleaseRecord, RepoPath, Sha256Digest, TargetId, TrustLevel, UtcInstant,
+    DurationMillis, EvidenceScopeSubject, EvidenceSubject, ReleaseRecord, RepoPath, SelectorText,
+    Sha256Digest, TargetId, TrustConfigurationDigest, TrustLevel, UtcInstant,
 };
 use eqm_engine::{
     CoverageStatus, EvidenceOutcome, FacetEvaluationInput, FacetStatus, FreshnessStatus,
     ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus, ReleaseSubject,
     ScopeSubject, SupportingCheck, TargetConformance, TrustEvaluation, TruthValue,
-    WaiverEvaluation, evaluate_release_gate,
+    VerificationBinding, VerificationObject, WaiverEvaluation, evaluate_release_gate,
 };
 use eqm_protocol::{
     CommandIdentity, EvaluationModeDto, EvidencePayloadDto, EvidenceResultDto,
-    InvocationContextDto, ReleaseCheckResultDto, ReleaseRecordDto, ReportEnvelope, RuntimeFactsDto,
-    ScopeSubjectDto,
+    InvocationContextDto, ReleaseCheckResultDto, ReleaseRecordDto, ReportEnvelope, RuntimeFactDto,
+    RuntimeFactsDto, ScopeSubjectDto,
 };
 #[cfg(test)]
 use serde_json::Value;
@@ -47,15 +48,11 @@ fn execute_with_authority(
         .to_owned();
     let request = SessionRequest::at(parsed.global, parsed.command.name, now);
     let session = prepare(&request, start)?;
-    let (record_dto, record) = read_release_record(&session, &record_path)?;
-    if !session
-        .finalized()
-        .graph()
-        .targets()
-        .contains_key(record.target())
-    {
-        return Err("release target is outside the prepared workspace".into());
-    }
+    let (record_dto, record, record_bytes) = read_release_record(&session, &record_path)?;
+    let target_configuration =
+        eqm_application::prepare_target_configuration(&session, record.target())?
+            .digest()
+            .as_digest();
     let input =
         evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
     let prepared = match eqm_application::prepare_protected_obligations(
@@ -82,17 +79,23 @@ fn execute_with_authority(
     let selection = prepared.selection();
     let obligations = prepared.derivation();
     // The protected denominator is fixed before any evidence is read or filtered.
-    let evidence = read_evidence_set(&session)?;
+    let paths = attest::evidence_paths(&session, &BTreeSet::new())?;
+    let evidence = attest::read_evidence_originals(&session, &paths)?;
+    let evidence_originals = unique_evidence_originals(&evidence);
     let runtime_facts = read_runtime_facts(&session)?;
+    let profile_values = super::attest::selected_profile_values(selection)?;
     let matching = evidence
         .iter()
+        .map(|(value, _)| value)
         .filter(|value| {
             value.target == record.target().as_str()
                 && value.subject.source_commit == record.source_commit().as_str()
                 && value.release_record_digest.as_deref() == Some(&record_dto.record_digest)
+                && obligations.obligations.keys().any(|key| {
+                    evidence_coordinate_matches(&session, key, value, &record_dto, &profile_values)
+                })
         })
         .collect::<Vec<_>>();
-    let profile_values = super::attest::selected_profile_values(selection)?;
     let profile_digest = Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(
         &serde_json::to_value(&profile_values)?,
     )?);
@@ -105,9 +108,10 @@ fn execute_with_authority(
         referenced_runtime_digest,
         &runtime_facts,
         now,
+        target_configuration,
     )?;
     let runtime_digest = runtime
-        .map(|value| value.facts_digest.parse::<Sha256Digest>())
+        .map(|(value, _)| value.facts_digest.parse::<Sha256Digest>())
         .transpose()?;
     let expected_context = ReleaseContext {
         contract_digest: session.workspace_digest(),
@@ -120,16 +124,75 @@ fn execute_with_authority(
         release_record_digest: record.record_digest(),
         evaluated_at: now,
     };
-    let inputs = obligation_inputs(
+    let provenance = eqm_application::source::inspect_source_provenance(session.repository_root())?;
+    let current_repository = provenance.repository().as_str().to_owned();
+    let current_commit = provenance.source_commit().as_str().to_owned();
+    let subject = EvidenceSubject::new(
+        provenance.repository().clone(),
+        Sha256Digest::hash_content(current_repository.as_bytes()),
+        EvidenceScopeSubject::Target(record.target().clone()),
+        record.source_commit().clone(),
+        Some(SelectorText::new(record.build_number().as_str())?),
+        Some(record.artifact_digest()),
+        target_configuration,
+    );
+    let frozen =
+        eqm_application::prepare_expected_selections(session.finalized(), &prepared, None)?;
+    let identities = eqm_application::prepare_obligation_identities(session.finalized(), &frozen)?;
+    let verification = CheckedReleaseContext {
+        authority,
+        identities: &identities,
+        subject: &subject,
+        configuration: prepared
+            .evaluator_receipt()
+            .ok_or("protected evaluator receipt required")?
+            .trust_configuration(),
+        evaluated_at: now,
+    };
+    let keys = obligations
+        .obligations
+        .keys()
+        .filter(|key| subject_participates(&key.subject, record.target()));
+    let record_trust = keys
+        .clone()
+        .map(|key| {
+            verification.trust(
+                key,
+                VerificationObject::Release(record.record_digest()),
+                &record_bytes,
+                &record_dto.claimed_trust,
+            )
+        })
+        .collect::<Option<Vec<_>>>()
+        .and_then(|values| values.into_iter().min());
+    let runtime_trust = runtime
+        .zip(runtime_digest)
+        .and_then(|((value, bytes), digest)| {
+            keys.clone()
+                .map(|key| {
+                    verification.trust(
+                        key,
+                        VerificationObject::Runtime(digest),
+                        bytes,
+                        &value.claimed_trust,
+                    )
+                })
+                .collect::<Option<Vec<_>>>()
+                .and_then(|values| values.into_iter().min())
+        });
+    let (inputs, evidence_trust) = obligation_inputs(
         obligations,
         record.target(),
         &matching,
         now,
         &EvidenceEvaluationContext {
-            authority,
+            verification: &verification,
+            originals: &evidence_originals,
             session: &session,
             record: &record_dto,
             runtime_digest,
+            release_trust: record_trust,
+            runtime_trust,
             profile_values: &profile_values,
         },
     );
@@ -145,21 +208,19 @@ fn execute_with_authority(
         .values()
         .copied()
         .collect::<Vec<_>>();
-    let evidence_trust = matching
-        .iter()
-        .map(|value| effective_evidence_trust(value, authority))
-        .collect::<Option<Vec<_>>>();
-    let effective_trust = evidence_trust.and_then(|values| {
-        let record_trust = effective_record_trust(&record_dto, authority)?;
-        let runtime_trust = effective_runtime_trust(runtime?, authority)?;
-        values
-            .into_iter()
-            .chain([record_trust, runtime_trust])
-            .min()
-    });
-    let provenance = eqm_application::source::inspect_source_provenance(session.repository_root())?;
-    let current_repository = provenance.repository().as_str().to_owned();
-    let current_commit = provenance.source_commit().as_str().to_owned();
+    let additional_complete =
+        authority
+            .required_supporting_inputs()
+            .iter()
+            .all(|(binding, original)| {
+                verification.accepted(binding, *original) == Some(TrustLevel::SignedCi)
+            });
+    let effective_trust = evidence_trust
+        .zip(record_trust)
+        .zip(runtime_trust)
+        .and_then(|((evidence, record), runtime)| {
+            additional_complete.then_some(evidence.min(record).min(runtime))
+        });
     let context_complete = !matching.is_empty()
         && runtime_digest.is_some()
         && record_dto.source_commit == current_commit
@@ -172,22 +233,24 @@ fn execute_with_authority(
                     value,
                     &record_dto,
                     &current_repository,
-                    session.workspace_digest(),
+                    target_configuration,
                     runtime_digest,
                 )
+        });
+    let exposure = runtime
+        .filter(|_| runtime_trust.is_some())
+        .zip(authority.expected_runtime_facts())
+        .map_or(ReleaseCheck::Unknown, |((snapshot, _), expected)| {
+            compare_runtime_exposure(snapshot, expected)
         });
     let waivers = BTreeSet::new();
     let input = ReleaseGateInput {
         expected_subject: ReleaseSubject::from(&record),
-        observed_subject: Some(ReleaseSubject::from(&record)),
-        release_record_verified: true,
+        observed_subject: record_trust.map(|_| ReleaseSubject::from(&record)),
+        release_record_verified: record_trust.is_some(),
         expected_context,
         observed_context: context_complete.then_some(expected_context),
-        exposure: vec![if runtime_digest.is_some() {
-            ReleaseCheck::Match
-        } else {
-            ReleaseCheck::Unknown
-        }],
+        exposure: vec![exposure],
         conformance: Some(conformance),
         release_facets,
         effective_trust,
@@ -200,10 +263,10 @@ fn execute_with_authority(
         record_dto,
         status,
         Some(conformance),
-        if runtime_digest.is_some() {
-            "runtime_facts:match"
-        } else {
-            "runtime_facts:unknown"
+        match exposure {
+            ReleaseCheck::Match => "runtime_facts:match",
+            ReleaseCheck::Mismatch => "runtime_facts:mismatch",
+            ReleaseCheck::Unknown | ReleaseCheck::Waived => "runtime_facts:unknown",
         },
         now,
         offline,
@@ -254,91 +317,219 @@ trait ReleaseTrustAuthority {
     fn graph_provider(&self) -> Option<&dyn eqm_application::AuthorityProvider> {
         None
     }
-    fn evidence_trust(&self, evidence: &EvidenceResultDto) -> Option<TrustLevel>;
-    fn record_trust(&self, record: &ReleaseRecordDto) -> Option<TrustLevel>;
-    fn runtime_trust(&self, runtime: &RuntimeFactsDto) -> Option<TrustLevel>;
+    fn current_report(
+        &self,
+        _binding: &VerificationBinding,
+    ) -> Option<&eqm_application::VerificationReport> {
+        None
+    }
+    fn expected_runtime_facts(&self) -> Option<&[RuntimeFactDto]> {
+        None
+    }
+    fn required_supporting_inputs(&self) -> &[(VerificationBinding, Sha256Digest)] {
+        &[]
+    }
+    fn reference_comparison(
+        &self,
+        _assertion: &VerificationBinding,
+        _reference: &VerificationBinding,
+    ) -> Option<ReleaseCheck> {
+        None
+    }
 }
 
 struct UnconfiguredTrust;
 
-impl ReleaseTrustAuthority for UnconfiguredTrust {
-    fn evidence_trust(&self, _evidence: &EvidenceResultDto) -> Option<TrustLevel> {
-        Some(TrustLevel::UntrustedLocal)
+impl ReleaseTrustAuthority for UnconfiguredTrust {}
+
+struct CheckedReleaseContext<'a, A> {
+    authority: &'a A,
+    identities: &'a eqm_application::PreparedObligationIdentities,
+    subject: &'a EvidenceSubject,
+    configuration: TrustConfigurationDigest,
+    evaluated_at: UtcInstant,
+}
+
+impl<A: ReleaseTrustAuthority> CheckedReleaseContext<'_, A> {
+    fn binding(
+        &self,
+        key: &eqm_engine::ObligationKey,
+        object: VerificationObject,
+    ) -> Option<VerificationBinding> {
+        Some(VerificationBinding {
+            object,
+            obligation: self.identities.identities().get(key)?.digest(),
+            subject: self.subject.clone(),
+            grouped_subjects: None,
+            trust_configuration: self.configuration,
+            evaluated_at: self.evaluated_at,
+        })
     }
 
-    fn record_trust(&self, _record: &ReleaseRecordDto) -> Option<TrustLevel> {
-        Some(TrustLevel::UntrustedLocal)
+    fn accepted(
+        &self,
+        binding: &VerificationBinding,
+        payload_digest: Sha256Digest,
+    ) -> Option<TrustLevel> {
+        let report = self.authority.current_report(binding)?;
+        if report.assessment().binding() != binding
+            || Some(report.evaluator_receipt()) != self.identities.evaluator_receipt()
+            || report.payload_digest() != payload_digest
+            || binding.evaluated_at != self.evaluated_at
+            || binding.trust_configuration != self.configuration
+        {
+            return None;
+        }
+        report.effective_trust()
     }
 
-    fn runtime_trust(&self, _runtime: &RuntimeFactsDto) -> Option<TrustLevel> {
-        Some(TrustLevel::UntrustedLocal)
+    fn trust(
+        &self,
+        key: &eqm_engine::ObligationKey,
+        object: VerificationObject,
+        original: &[u8],
+        claimed: &str,
+    ) -> Option<TrustLevel> {
+        let binding = self.binding(key, object)?;
+        Some(
+            self.accepted(&binding, Sha256Digest::hash_content(original))?
+                .min(claimed.parse::<TrustLevel>().ok()?),
+        )
     }
 }
 
-fn effective_evidence_trust(
-    evidence: &EvidenceResultDto,
-    authority: &impl ReleaseTrustAuthority,
-) -> Option<TrustLevel> {
-    let claimed = evidence.claimed_trust.parse::<TrustLevel>().ok()?;
-    authority
-        .evidence_trust(evidence)
-        .map(|verified| verified.min(claimed))
-}
-
-fn effective_record_trust(
-    record: &ReleaseRecordDto,
-    authority: &impl ReleaseTrustAuthority,
-) -> Option<TrustLevel> {
-    let claimed = record.claimed_trust.parse::<TrustLevel>().ok()?;
-    authority
-        .record_trust(record)
-        .map(|verified| verified.min(claimed))
-}
-
-fn effective_runtime_trust(
-    runtime: &RuntimeFactsDto,
-    authority: &impl ReleaseTrustAuthority,
-) -> Option<TrustLevel> {
-    let claimed = runtime.claimed_trust.parse::<TrustLevel>().ok()?;
-    authority
-        .runtime_trust(runtime)
-        .map(|verified| verified.min(claimed))
+fn compare_runtime_exposure(
+    snapshot: &RuntimeFactsDto,
+    expected: &[RuntimeFactDto],
+) -> ReleaseCheck {
+    if expected.is_empty() {
+        return ReleaseCheck::Unknown;
+    }
+    let mut comparison = ReleaseCheck::Match;
+    for wanted in expected {
+        let Ok(index) = snapshot.facts.binary_search_by(|value| {
+            (&value.surface, &value.dimension, &value.key).cmp(&(
+                &wanted.surface,
+                &wanted.dimension,
+                &wanted.key,
+            ))
+        }) else {
+            return ReleaseCheck::Unknown;
+        };
+        if snapshot.facts[index].value != wanted.value {
+            comparison = ReleaseCheck::Mismatch;
+        }
+    }
+    comparison
 }
 
 fn read_release_record(
     session: &PreparedSession,
     path: &str,
-) -> Result<(ReleaseRecordDto, ReleaseRecord), Box<dyn Error>> {
+) -> Result<(ReleaseRecordDto, ReleaseRecord, Vec<u8>), Box<dyn Error>> {
     let relative = RepoPath::new(path)?;
     let absolute = session.repository_root().join(relative.as_str());
     let mut remaining = eqm_protocol::MAX_RELEASE_RECORD_BYTES;
     let bytes = confined_bytes(session, &absolute, &mut remaining)?;
-    ReleaseRecordDto::decode(&bytes)
+    let (dto, record) = ReleaseRecordDto::decode(&bytes)?;
+    Ok((dto, record, bytes))
 }
 
-fn read_evidence_set(session: &PreparedSession) -> Result<Vec<EvidenceResultDto>, Box<dyn Error>> {
-    let paths = attest::evidence_paths(session, &BTreeSet::new())?;
-    attest::read_evidence_set(session, &paths)
+fn unique_evidence_originals(
+    evidence: &[attest::EvidenceOriginal],
+) -> BTreeMap<&str, Option<&[u8]>> {
+    let mut originals = BTreeMap::new();
+    for (dto, raw) in evidence {
+        originals
+            .entry(dto.result_digest.as_str())
+            .and_modify(|original| *original = None)
+            .or_insert(Some(raw.as_slice()));
+    }
+    originals
 }
 
-fn read_runtime_facts(session: &PreparedSession) -> Result<Vec<RuntimeFactsDto>, Box<dyn Error>> {
+type RuntimeOriginal = (RuntimeFactsDto, Vec<u8>);
+
+fn read_runtime_facts(session: &PreparedSession) -> Result<Vec<RuntimeOriginal>, Box<dyn Error>> {
     let paths = attest::optional_input_paths(session, Path::new(".eqm/runtime-facts"))?;
     let mut remaining = eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES;
     paths
         .iter()
         .map(|path| {
-            RuntimeFactsDto::from_json(&confined_bytes(session, path, &mut remaining)?)
-                .map_err(Into::into)
+            let bytes = confined_bytes(session, path, &mut remaining)?;
+            Ok((RuntimeFactsDto::from_exact_json(&bytes)?, bytes))
         })
         .collect()
 }
 
 struct EvidenceEvaluationContext<'a, A> {
-    authority: &'a A,
+    verification: &'a CheckedReleaseContext<'a, A>,
+    originals: &'a BTreeMap<&'a str, Option<&'a [u8]>>,
     session: &'a PreparedSession,
     record: &'a ReleaseRecordDto,
     runtime_digest: Option<Sha256Digest>,
+    release_trust: Option<TrustLevel>,
+    runtime_trust: Option<TrustLevel>,
     profile_values: &'a [eqm_protocol::ProfileValueDto],
+}
+
+impl<A: ReleaseTrustAuthority> EvidenceEvaluationContext<'_, A> {
+    fn reference(
+        &self,
+        key: &eqm_engine::ObligationKey,
+        evidence: &EvidenceResultDto,
+        object: VerificationObject,
+    ) -> (Option<TrustLevel>, ReleaseCheck) {
+        let verified = || {
+            let reference = self.verification.binding(key, object.clone())?;
+            let trust = match &object {
+                VerificationObject::Inventory(_) => self
+                    .verification
+                    .authority
+                    .required_supporting_inputs()
+                    .iter()
+                    .find(|(binding, _)| binding == &reference)
+                    .and_then(|(_, digest)| self.verification.accepted(&reference, *digest))?,
+                VerificationObject::Runtime(digest) if Some(*digest) == self.runtime_digest => {
+                    self.runtime_trust?
+                }
+                VerificationObject::Release(digest)
+                    if self.record.record_digest == digest.to_string() =>
+                {
+                    self.release_trust?
+                }
+                _ => return None,
+            };
+            let assertion = self.verification.binding(
+                key,
+                VerificationObject::EvidenceV1(evidence.result_digest.parse().ok()?),
+            )?;
+            let comparison = self
+                .verification
+                .authority
+                .reference_comparison(&assertion, &reference);
+            Some((Some(trust), comparison.unwrap_or(ReleaseCheck::Unknown)))
+        };
+        verified().unwrap_or((None, ReleaseCheck::Unknown))
+    }
+}
+
+fn evidence_reference(
+    evidence: &EvidenceResultDto,
+) -> Result<Option<VerificationObject>, Box<dyn Error>> {
+    Ok(match &evidence.payload {
+        EvidencePayloadDto::StaticInventory {
+            inventory_digest, ..
+        } => Some(VerificationObject::Inventory(inventory_digest.parse()?)),
+        EvidencePayloadDto::RuntimeSnapshot {
+            runtime_facts_digest,
+            ..
+        } => Some(VerificationObject::Runtime(runtime_facts_digest.parse()?)),
+        EvidencePayloadDto::ReleaseRecord {
+            release_record_digest,
+        } => Some(VerificationObject::Release(release_record_digest.parse()?)),
+        _ => None,
+    })
 }
 
 fn obligation_inputs<A: ReleaseTrustAuthority>(
@@ -347,8 +538,12 @@ fn obligation_inputs<A: ReleaseTrustAuthority>(
     evidence: &[&EvidenceResultDto],
     evaluated_at: UtcInstant,
     context: &EvidenceEvaluationContext<'_, A>,
-) -> BTreeMap<eqm_engine::ObligationKey, FacetEvaluationInput> {
-    derived
+) -> (
+    BTreeMap<eqm_engine::ObligationKey, FacetEvaluationInput>,
+    Option<TrustLevel>,
+) {
+    let mut required_trust = Vec::new();
+    let inputs = derived
         .obligations
         .iter()
         .filter(|(key, _)| subject_participates(&key.subject, target))
@@ -362,21 +557,55 @@ fn obligation_inputs<A: ReleaseTrustAuthority>(
                         key,
                         value,
                         context.record,
-                        context.runtime_digest,
                         context.profile_values,
                     )
+                    && value.runtime_facts_digest.as_deref()
+                        == context
+                            .runtime_digest
+                            .map(|value| value.to_string())
+                            .as_deref()
             });
             let statuses = candidates
                 .map(|value| {
+                    let trust = context
+                        .originals
+                        .get(value.result_digest.as_str())
+                        .and_then(|bytes| *bytes)
+                        .zip(value.result_digest.parse::<Sha256Digest>().ok())
+                        .and_then(|(bytes, digest)| {
+                            context.verification.trust(
+                                key,
+                                VerificationObject::EvidenceV1(digest),
+                                bytes,
+                                &value.claimed_trust,
+                            )
+                        });
+                    required_trust.push(trust);
+                    let comparison = match evidence_reference(value) {
+                        Ok(None) => None,
+                        Ok(Some(reference)) => {
+                            let (verified, result) = context.reference(key, value, reference);
+                            required_trust.push(verified);
+                            Some(result)
+                        }
+                        Err(_) => {
+                            required_trust.push(None);
+                            Some(ReleaseCheck::Unknown)
+                        }
+                    };
                     evidence_status(
                         value,
-                        effective_evidence_trust(value, context.authority),
+                        trust,
+                        comparison,
                         obligation.strength.minimum_trust,
                         obligation.strength.maximum_age,
                         evaluated_at,
                     )
                 })
                 .collect::<Vec<_>>();
+            if statuses.is_empty() {
+                required_trust.push(None);
+            }
             // These are actual subject/context/trust/freshness evaluations of
             // matching evidence, not imported or caller-asserted facet statuses.
             let input = aggregate_evidence_facts(
@@ -385,7 +614,12 @@ fn obligation_inputs<A: ReleaseTrustAuthority>(
             );
             (key.clone(), input)
         })
-        .collect()
+        .collect();
+    let trust = required_trust
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .and_then(|values| values.into_iter().min());
+    (inputs, trust)
 }
 
 /// Returns whether `subject` participates in the exact `target` coordinate.
@@ -439,7 +673,6 @@ fn evidence_coordinate_matches(
     key: &eqm_engine::ObligationKey,
     evidence: &EvidenceResultDto,
     record: &ReleaseRecordDto,
-    runtime_digest: Option<Sha256Digest>,
     profile_values: &[eqm_protocol::ProfileValueDto],
 ) -> bool {
     // RF79: an ordinary per-target evidence result can only satisfy the exact
@@ -453,6 +686,13 @@ fn evidence_coordinate_matches(
     let ScopeSubject::Target(target) = &key.subject else {
         return false;
     };
+    if evidence.target != target.as_str()
+        || evidence.unit != key.unit.as_str()
+        || !evidence.requirements.contains(key.requirement.as_str())
+        || !evidence.facets.contains(&key.facet.to_string())
+    {
+        return false;
+    }
     let matching = session
         .finalized()
         .graph()
@@ -482,8 +722,6 @@ fn evidence_coordinate_matches(
         && evidence.policy_digest == session.workspace_digest().to_string()
         && evidence.profile_values == profile_values
         && evidence.release_record_digest.as_deref() == Some(record.record_digest.as_str())
-        && evidence.runtime_facts_digest.as_deref()
-            == runtime_digest.map(|value| value.to_string()).as_deref()
 }
 
 fn exact_runtime_snapshot<'a>(
@@ -491,9 +729,10 @@ fn exact_runtime_snapshot<'a>(
     record: &ReleaseRecordDto,
     profile_values: &[eqm_protocol::ProfileValueDto],
     referenced_digest: Option<Sha256Digest>,
-    snapshots: &'a [RuntimeFactsDto],
+    snapshots: &'a [RuntimeOriginal],
     evaluated_at: UtcInstant,
-) -> Result<Option<&'a RuntimeFactsDto>, Box<dyn Error>> {
+    target_configuration: Sha256Digest,
+) -> Result<Option<&'a RuntimeOriginal>, Box<dyn Error>> {
     let Some(referenced_digest) = referenced_digest else {
         return Ok(None);
     };
@@ -501,7 +740,7 @@ fn exact_runtime_snapshot<'a>(
     let repository_digest = Sha256Digest::hash_content(repository.as_bytes()).to_string();
     let matches = snapshots
         .iter()
-        .filter(|snapshot| {
+        .filter(|(snapshot, _)| {
             let observed = snapshot.observed_at.parse::<UtcInstant>().ok();
             let expires = snapshot.expires_at.parse::<UtcInstant>().ok();
             snapshot.facts_digest == referenced_digest.to_string()
@@ -513,7 +752,8 @@ fn exact_runtime_snapshot<'a>(
                 && snapshot.subject.source_commit == record.source_commit
                 && snapshot.subject.build_id.as_deref() == Some(record.build_number.as_str())
                 && snapshot.subject.artifact_digest.as_deref() == Some(record.artifact_digest.as_str())
-                && snapshot.subject.target_configuration_digest == session.workspace_digest().to_string()
+                && (snapshot.subject.target_configuration_digest == target_configuration.to_string()
+                    || snapshot.subject.target_configuration_digest == session.workspace_digest().to_string())
                 && observed.is_some_and(|value| value <= evaluated_at)
                 && expires.is_some_and(|value| evaluated_at < value)
         })
@@ -528,7 +768,7 @@ fn evidence_subject_matches(
     evidence: &EvidenceResultDto,
     record: &ReleaseRecordDto,
     repository: &str,
-    workspace_digest: Sha256Digest,
+    target_configuration: Sha256Digest,
     runtime_digest: Option<Sha256Digest>,
 ) -> bool {
     evidence.target == record.target
@@ -539,7 +779,7 @@ fn evidence_subject_matches(
         && evidence.subject.source_commit == record.source_commit
         && evidence.subject.build_id.as_deref() == Some(record.build_number.as_str())
         && evidence.subject.artifact_digest.as_deref() == Some(record.artifact_digest.as_str())
-        && evidence.subject.target_configuration_digest == workspace_digest.to_string()
+        && evidence.subject.target_configuration_digest == target_configuration.to_string()
         && evidence.runtime_facts_digest.as_deref()
             == runtime_digest.map(|value| value.to_string()).as_deref()
         && evidence.release_record_digest.as_deref() == Some(record.record_digest.as_str())
@@ -566,6 +806,7 @@ fn git_output(root: &Path, arguments: &[&str]) -> Result<String, Box<dyn Error>>
 fn evidence_status(
     value: &EvidenceResultDto,
     effective_trust: Option<TrustLevel>,
+    supporting_comparison: Option<ReleaseCheck>,
     minimum: TrustLevel,
     maximum_age: DurationMillis,
     evaluated_at: UtcInstant,
@@ -589,6 +830,13 @@ fn evidence_status(
     if observed_millis + i128::from(maximum_age.get()) < evaluated_millis {
         return FacetStatus::Stale;
     }
+    if let Some(comparison) = supporting_comparison {
+        match comparison {
+            ReleaseCheck::Mismatch => return FacetStatus::Failed,
+            ReleaseCheck::Unknown | ReleaseCheck::Waived => return FacetStatus::Unknown,
+            ReleaseCheck::Match => {}
+        }
+    }
     match &value.payload {
         EvidencePayloadDto::StructuralCheck { execution }
         | EvidencePayloadDto::Test { execution }
@@ -601,6 +849,18 @@ fn evidence_status(
         | EvidencePayloadDto::Test { execution }
         | EvidencePayloadDto::Snapshot { execution }
             if execution.counts.passed == 0 =>
+        {
+            FacetStatus::Missing
+        }
+        EvidencePayloadDto::StaticInventory { counts, .. }
+        | EvidencePayloadDto::RuntimeSnapshot { counts, .. }
+            if counts.failed > 0 =>
+        {
+            FacetStatus::Failed
+        }
+        EvidencePayloadDto::StaticInventory { counts, .. }
+        | EvidencePayloadDto::RuntimeSnapshot { counts, .. }
+            if counts.passed == 0 || counts.passed != counts.selected =>
         {
             FacetStatus::Missing
         }
@@ -642,8 +902,8 @@ fn evidence_set_digest(evidence: &[&EvidenceResultDto]) -> Sha256Digest {
 fn common_runtime_digest(evidence: &[&EvidenceResultDto]) -> Option<Sha256Digest> {
     let values = evidence
         .iter()
-        .filter_map(|value| value.runtime_facts_digest.as_deref())
-        .collect::<BTreeSet<_>>();
+        .map(|value| value.runtime_facts_digest.as_deref())
+        .collect::<Option<BTreeSet<_>>>()?;
     (values.len() == 1)
         .then(|| values.first()?.parse().ok())
         .flatten()
@@ -809,18 +1069,18 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    struct SyntheticSignedTrust;
-
     // This explicit test-only provider represents independently approved graph
-    // authority. Evidence signing alone (SyntheticSignedTrust) supplies no graph.
+    // authority. This fixture provides no current verification reports.
     struct SyntheticReleaseAuthority {
         graph: eqm_engine::FinalizedWorkspaceGraph,
         scope_bindings: eqm_domain::RequirementScenarioBindings,
         selection: eqm_application::PolicySelectionRequest,
         configuration: eqm_application::authority::ProtectedAuthorityConfiguration,
         evaluator_override: Option<eqm_application::authority::EvaluatorIdentity>,
-        record_verified: bool,
-        runtime_verified: bool,
+        selections: eqm_engine::ExpectedSelectionMap,
+        reports: BTreeMap<VerificationBinding, eqm_application::VerificationReport>,
+        runtime_expectations: Vec<RuntimeFactDto>,
+        supporting_inputs: Vec<(VerificationBinding, Sha256Digest)>,
     }
 
     fn synthetic_release_authority(
@@ -875,8 +1135,10 @@ pub(crate) mod tests {
             selection,
             configuration,
             evaluator_override: None,
-            record_verified: true,
-            runtime_verified: true,
+            selections: BTreeMap::new(),
+            reports: BTreeMap::new(),
+            runtime_expectations: Vec::new(),
+            supporting_inputs: Vec::new(),
         })
     }
 
@@ -902,7 +1164,7 @@ pub(crate) mod tests {
                     graph: &self.graph,
                     scope_bindings: &self.scope_bindings,
                     selection: self.selection.clone(),
-                    expected_selections: Default::default(),
+                    expected_selections: self.selections.clone(),
                 },
             )
             .with_evaluator_observation(observation))
@@ -913,28 +1175,17 @@ pub(crate) mod tests {
         fn graph_provider(&self) -> Option<&dyn eqm_application::AuthorityProvider> {
             Some(self)
         }
-        fn evidence_trust(&self, _: &EvidenceResultDto) -> Option<TrustLevel> {
-            Some(TrustLevel::SignedCi)
+        fn current_report(
+            &self,
+            binding: &VerificationBinding,
+        ) -> Option<&eqm_application::VerificationReport> {
+            self.reports.get(binding)
         }
-        fn record_trust(&self, _: &ReleaseRecordDto) -> Option<TrustLevel> {
-            self.record_verified.then_some(TrustLevel::SignedCi)
+        fn expected_runtime_facts(&self) -> Option<&[RuntimeFactDto]> {
+            Some(&self.runtime_expectations)
         }
-        fn runtime_trust(&self, _: &RuntimeFactsDto) -> Option<TrustLevel> {
-            self.runtime_verified.then_some(TrustLevel::SignedCi)
-        }
-    }
-
-    impl ReleaseTrustAuthority for SyntheticSignedTrust {
-        fn evidence_trust(&self, _evidence: &EvidenceResultDto) -> Option<TrustLevel> {
-            Some(TrustLevel::SignedCi)
-        }
-
-        fn record_trust(&self, _record: &ReleaseRecordDto) -> Option<TrustLevel> {
-            Some(TrustLevel::SignedCi)
-        }
-
-        fn runtime_trust(&self, _runtime: &RuntimeFactsDto) -> Option<TrustLevel> {
-            Some(TrustLevel::SignedCi)
+        fn required_supporting_inputs(&self) -> &[(VerificationBinding, Sha256Digest)] {
+            &self.supporting_inputs
         }
     }
 
@@ -997,36 +1248,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn claims_are_capped_by_independent_authority() -> Result<(), Box<dyn Error>> {
-        let evidence: EvidenceResultDto = serde_json::from_value(json!({
-            "schema":eqm_protocol::EVIDENCE_RESULT_SCHEMA.to_string(),
-            "id":Sha256Digest::hash_content(b"result").to_string(),
-            "subject":{"repository":"https://example.com/repo","repository_id_digest":Sha256Digest::hash_content(b"repo").to_string(),"scope":{"kind":"target","target":"web"},"source_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","build_id":null,"artifact_digest":null,"target_configuration_digest":Sha256Digest::hash_content(b"config").to_string()},
-            "target":"web","unit":"unit.one","requirements":["unit.one#works"],"facets":["behavior"],"kind":"release_record",
-            "evidence_spec_digest":Sha256Digest::hash_content(b"spec").to_string(),"contract_digest":Sha256Digest::hash_content(b"contract").to_string(),"binding_digest":Sha256Digest::hash_content(b"binding").to_string(),"policy_digest":Sha256Digest::hash_content(b"policy").to_string(),
-            "runner_digest":null,"adapter_digest":null,"runtime_facts_digest":null,"release_record_digest":null,"profile_values":[],"producer":"producer://fixture/test","claimed_trust":"signed_ci","observed_at":"2026-08-08T00:00:00Z","payload":{"kind":"release_record","release_record_digest":Sha256Digest::hash_content(b"release").to_string()},"attachments":[],"result_digest":Sha256Digest::hash_content(b"result").to_string()
-        }))?;
-        assert_eq!(
-            effective_evidence_trust(&evidence, &UnconfiguredTrust),
-            Some(TrustLevel::UntrustedLocal)
-        );
-        assert_eq!(
-            effective_evidence_trust(&evidence, &SyntheticSignedTrust),
-            Some(TrustLevel::SignedCi)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn parsed_release_cli_exercises_pass_fail_and_unknown_with_exact_inputs()
+    fn authored_claims_and_outcomes_cannot_supply_current_verification()
     -> Result<(), Box<dyn Error>> {
         for (name, failed, claim, expected_status, expected_exit) in [
-            ("pass", false, "signed_ci", "pass", 0),
-            ("fail", true, "signed_ci", "fail", 1),
+            ("pass", false, "signed_ci", "unknown", 7),
+            ("fail", true, "signed_ci", "unknown", 7),
             ("unknown", false, "trusted_ci", "unknown", 7),
         ] {
-            // Every outcome has a supported denominator. An already failing
-            // full-scope fixture cannot prove payload failure or trust rejection.
             let repository = release_fixture_with(name, failed, claim, each_target_only)?;
             let parsed = release_invocation(name)?;
             let execution = execute_with_authority(
@@ -1110,11 +1338,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The separate, explicitly authored each-target-only synthetic control proves
-    /// the supported per-target release path passes; it does not claim full
-    /// signup/scenario coverage.
     #[test]
-    fn each_target_only_synthetic_control_passes_supported_scope() -> Result<(), Box<dyn Error>> {
+    fn exact_each_target_scope_still_requires_receipts() -> Result<(), Box<dyn Error>> {
         let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
         let execution = execute_with_authority(
             release_invocation("pass")?,
@@ -1123,11 +1348,11 @@ pub(crate) mod tests {
             &synthetic_release_authority(repository.path())?,
         )?;
         assert_eq!(
-            execution.payload.json["result"]["status"], "pass",
+            execution.payload.json["result"]["status"], "unknown",
             "{}",
             execution.payload.json
         );
-        assert_eq!(execution.exit_code, 0);
+        assert_eq!(execution.exit_code, 7);
         assert!(
             non_target_keys(repository.path())?.is_empty(),
             "the each-target-only control must not carry non-target scope"
@@ -1136,7 +1361,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn signing_alone_never_supplies_protected_graph_authority() -> Result<(), Box<dyn Error>> {
+    fn missing_graph_authority_precedes_input_acquisition() -> Result<(), Box<dyn Error>> {
         let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
         // If read, this invalid evidence would fail. Missing graph authority must
         // return Unknown before acquisition rather than grade a candidate graph.
@@ -1148,7 +1373,7 @@ pub(crate) mod tests {
             release_invocation("pass")?,
             repository.path(),
             "2026-08-08T12:00:00.000000123Z".parse()?,
-            &SyntheticSignedTrust,
+            &UnconfiguredTrust,
         )?;
         assert_eq!(execution.exit_code, 7);
         assert_eq!(execution.payload.json["result"]["status"], "unknown");
@@ -1227,29 +1452,546 @@ pub(crate) mod tests {
     #[test]
     fn missing_mandatory_trust_cannot_disappear_from_release_gate() -> Result<(), Box<dyn Error>> {
         let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
-        let mut authority = synthetic_release_authority(repository.path())?;
-        for (record_verified, runtime_verified, expected) in
-            [(true, true, 0), (false, true, 7), (true, false, 7)]
-        {
-            authority.record_verified = record_verified;
-            authority.runtime_verified = runtime_verified;
-            let execution = execute_with_authority(
-                release_invocation("pass")?,
-                repository.path(),
-                "2026-08-08T12:00:00Z".parse()?,
-                &authority,
-            )?;
+        let root = repository.path();
+        let now = "2026-08-08T12:00:00Z".parse()?;
+        let mut authority = checked_release_authority(root, now)?;
+        let evaluate = |authority: &SyntheticReleaseAuthority| {
+            execute_with_authority(release_invocation("pass")?, root, now, authority)
+        };
+        let control = evaluate(&authority)?;
+        assert_eq!(control.exit_code, 0, "{}", control.payload.json);
+        assert_eq!(control.payload.json["result"]["status"], "pass");
+        let families: [fn(Sha256Digest) -> VerificationObject; 3] = [
+            VerificationObject::EvidenceV1,
+            VerificationObject::Release,
+            VerificationObject::Runtime,
+        ];
+        for family in families {
+            let binding = authority
+                .reports
+                .keys()
+                .find(|binding| {
+                    std::mem::discriminant(&binding.object)
+                        == std::mem::discriminant(&family(Sha256Digest::hash_content(b"unused")))
+                })
+                .ok_or("fixture has no receipt for the mandatory family")?
+                .clone();
+            let held = authority
+                .reports
+                .remove(&binding)
+                .ok_or("fixture report disappeared")?;
+            let incomplete = evaluate(&authority)?;
             assert_eq!(
-                execution.exit_code, expected,
-                "record={record_verified}, runtime={runtime_verified}: {}",
-                execution.payload.json
+                incomplete.exit_code, 7,
+                "missing {:?}: {}",
+                binding.object, incomplete.payload.json
             );
-            assert_eq!(
-                execution.payload.json["result"]["status"],
-                if expected == 0 { "pass" } else { "unknown" }
-            );
+            authority.reports.insert(binding, held);
         }
+        let baseline = authority
+            .reports
+            .keys()
+            .next()
+            .ok_or("fixture reports")?
+            .clone();
+        authority.supporting_inputs.push((
+            VerificationBinding {
+                object: VerificationObject::Candidate(Sha256Digest::hash_content(
+                    b"required candidate manifest",
+                )),
+                ..baseline
+            },
+            Sha256Digest::hash_content(b"required candidate original"),
+        ));
+        assert_eq!(evaluate(&authority)?.exit_code, 7);
+        authority.supporting_inputs.clear();
+        authority.runtime_expectations[0].value = eqm_protocol::FactValueDto::Boolean(false);
+        let mismatch = evaluate(&authority)?;
+        assert_eq!(mismatch.exit_code, 1, "{}", mismatch.payload.json);
+        assert_eq!(
+            mismatch.payload.json["result"]["exposure"][0],
+            "runtime_facts:mismatch"
+        );
+        let expected_runtime = std::mem::take(&mut authority.runtime_expectations);
+        assert_eq!(evaluate(&authority)?.exit_code, 7);
+        authority.runtime_expectations = expected_runtime;
+        authority.runtime_expectations[0].value = eqm_protocol::FactValueDto::Boolean(true);
+        let (release_digest, trust_configuration) = authority
+            .reports
+            .keys()
+            .find_map(|binding| match binding.object {
+                VerificationObject::Release(digest) => Some((digest, binding.trust_configuration)),
+                _ => None,
+            })
+            .ok_or("fixture release proof")?;
+        let mut alternate = configured_baseline::evaluator_identity()?;
+        alternate.configuration =
+            Sha256Digest::hash_content(b"different authorized evaluator settings");
+        authority.configuration = configured_baseline::configuration_with_pins(
+            eqm_application::AuthorityRequest::new(eqm_engine::EvaluationMode::Release)
+                .with_release_context(Some(release_digest)),
+            &eqm_application::authority::BaselineMaterial {
+                graph: &authority.graph,
+                scope_bindings: &authority.scope_bindings,
+                selection: authority.selection.clone(),
+                expected_selections: authority.selections.clone(),
+            },
+            alternate.clone(),
+            trust_configuration,
+        )?;
+        authority.evaluator_override = Some(alternate);
+        let foreign = evaluate(&authority)?;
+        assert_eq!(foreign.exit_code, 7);
+        assert_eq!(
+            foreign.payload.json["result"]["exposure"][0],
+            "runtime_facts:unknown"
+        );
         Ok(())
+    }
+
+    #[test]
+    fn matching_inventory_assertion_requires_its_own_current_report() -> Result<(), Box<dyn Error>>
+    {
+        let repository = release_fixture_with("pass", false, "signed_ci", |root| {
+            each_target_only(root)?;
+            let path = root.join("eqm/bindings/targets.toml");
+            let text = fs::read_to_string(&path)?;
+            let (prefix, _) = text
+                .split_once("[[evidence]]")
+                .ok_or("fixture evidence spec")?;
+            fs::write(
+                path,
+                format!(
+                    "{prefix}{}",
+                    r#"[[evidence]]
+id = "identifier_behavior"
+kind = "static_inventory"
+requirements = ["account.create.signup.identifier#email_default"]
+facets = ["behavior"]
+[evidence.selector]
+kind = "inventory"
+record_type = "route"
+key = "/signup"
+"#
+                ),
+            )?;
+            Ok(())
+        })?;
+        let root = repository.path();
+        let now = "2026-08-08T12:00:00Z".parse()?;
+        let authority = checked_release_authority(root, now)?;
+        let session = prepare(
+            &SessionRequest::at(
+                Default::default(),
+                crate::cli::CommandName::ReleaseCheck,
+                now,
+            ),
+            root,
+        )?;
+        let paths = attest::evidence_paths(&session, &BTreeSet::new())?;
+        let evidence = attest::read_evidence_set(&session, &paths)?;
+        let inventory = evidence
+            .iter()
+            .find(|value| matches!(value.payload, EvidencePayloadDto::StaticInventory { .. }))
+            .ok_or("checked inventory assertion")?;
+        let assertion = VerificationObject::EvidenceV1(inventory.result_digest.parse()?);
+        let binding = authority
+            .reports
+            .keys()
+            .find(|binding| binding.object == assertion)
+            .ok_or("inventory assertion proof")?;
+        assert_eq!(
+            authority.reports[binding].effective_trust(),
+            Some(TrustLevel::SignedCi)
+        );
+        assert_eq!(
+            authority
+                .reports
+                .values()
+                .filter(|report| report.effective_trust() != Some(TrustLevel::SignedCi))
+                .count(),
+            0
+        );
+        assert!(authority.supporting_inputs.is_empty());
+        let execution = execute_with_authority(release_invocation("pass")?, root, now, &authority)?;
+        assert_eq!(execution.exit_code, 7, "{}", execution.payload.json);
+        assert_eq!(
+            execution.payload.json["result"]["exposure"][0],
+            "runtime_facts:match"
+        );
+        Ok(())
+    }
+
+    fn checked_release_authority(
+        root: &Path,
+        now: UtcInstant,
+    ) -> Result<SyntheticReleaseAuthority, Box<dyn Error>> {
+        use eqm_application::authority::{AuthorityProgram, BaselineMaterial};
+        use eqm_application::trust::{
+            MaterialValidity, SignerAuthorization, SignerIdentityKind, SignerPurpose,
+            VerificationEligibility, verification_subject_digest,
+        };
+        use eqm_application::{
+            AdapterVerification, EvidenceVerifier, VerificationCoordinates, VerificationError,
+            VerificationMaterial, VerificationMaterialRole, VerificationOriginals,
+            VerificationPolicy, VerificationRequest, verify_protected_input,
+        };
+        use eqm_domain::{ExpectedSelectionManifest, ExpectedSelectionSource, SelectionCountUnit};
+        use eqm_engine::{EvaluationMode, VerificationCheck, VerificationDimension};
+
+        struct FixtureVerifier(AuthorityProgram, AdapterVerification);
+        impl EvidenceVerifier for FixtureVerifier {
+            fn program(&self) -> &AuthorityProgram {
+                &self.0
+            }
+            fn verify(
+                &self,
+                _: &VerificationRequest<'_>,
+            ) -> Result<AdapterVerification, VerificationError> {
+                Ok(self.1.clone())
+            }
+        }
+
+        let target = TargetId::new("web")?;
+        let invocation = release_invocation("pass")?;
+        let session = prepare(
+            &SessionRequest::at(invocation.global, invocation.command.name, now),
+            root,
+        )?;
+        let producer: eqm_domain::ProducerRef = "producer://ci/fixture/run-1".parse()?;
+        let target_configuration =
+            eqm_application::prepare_target_configuration(&session, &target)?
+                .digest()
+                .as_digest();
+        let record_path = root.join(".eqm/releases/pass.generated.json");
+        let mut record_value: Value = serde_json::from_slice(&fs::read(&record_path)?)?;
+        record_value["producer"] = Value::String(producer.as_str().to_owned());
+        record_value
+            .as_object_mut()
+            .ok_or("fixture release object")?
+            .remove("record_digest");
+        let release_digest = seal_field(&mut record_value, "record_digest")?;
+        let release_bytes = serde_json::to_vec(&record_value)?;
+        fs::write(record_path, &release_bytes)?;
+        let (record_dto, record) = ReleaseRecordDto::decode(&release_bytes)?;
+        let runtime_paths =
+            attest::optional_input_paths(&session, Path::new(".eqm/runtime-facts"))?;
+        let [runtime_path] = runtime_paths.as_slice() else {
+            return Err("fixture runtime snapshot missing".into());
+        };
+        let mut runtime: Value = serde_json::from_slice(&fs::read(runtime_path)?)?;
+        runtime["producer"] = Value::String(producer.as_str().to_owned());
+        runtime["subject"]["target_configuration_digest"] =
+            Value::String(target_configuration.to_string());
+        runtime
+            .as_object_mut()
+            .ok_or("fixture runtime object")?
+            .remove("facts_digest");
+        let runtime_digest = seal_field(&mut runtime, "facts_digest")?;
+        let runtime_bytes = serde_json::to_vec(&runtime)?;
+        fs::write(runtime_path, &runtime_bytes)?;
+        let evidence_paths = attest::evidence_paths(&session, &BTreeSet::new())?;
+        let evidence = evidence_paths
+            .iter()
+            .map(|path| {
+                let mut value: Value = serde_json::from_slice(&fs::read(path)?)?;
+                value["subject"]["target_configuration_digest"] =
+                    Value::String(target_configuration.to_string());
+                value["runtime_facts_digest"] = Value::String(runtime_digest.clone());
+                value["release_record_digest"] = Value::String(release_digest.clone());
+                let object = value.as_object_mut().ok_or("fixture evidence object")?;
+                object.remove("id");
+                object.remove("result_digest");
+                seal_evidence(&mut value)?;
+                let bytes = serde_json::to_vec(&value)?;
+                fs::write(path, &bytes)?;
+                Ok::<_, Box<dyn Error>>((EvidenceResultDto::decode(&bytes)?, bytes))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let repository = eqm_application::source::inspect_source_provenance(root)?;
+        let subject = EvidenceSubject::new(
+            repository.repository().clone(),
+            Sha256Digest::hash_content(repository.repository().as_str().as_bytes()),
+            EvidenceScopeSubject::Target(target.clone()),
+            record.source_commit().clone(),
+            Some(SelectorText::new(record.build_number().as_str())?),
+            Some(record.artifact_digest()),
+            target_configuration,
+        );
+        let mut authority = synthetic_release_authority(root)?;
+        let draft = eqm_application::prepare_obligations_from_request(
+            session.finalized(),
+            EvaluationMode::Development,
+            &authority.selection,
+            None,
+        )?;
+        let graph = session.finalized().graph();
+        for key in draft
+            .universe()
+            .coordinates()
+            .iter()
+            .filter(|key| key.subject == ScopeSubject::Target(target.clone()))
+        {
+            let (binding, spec) = graph
+                .bindings()
+                .values()
+                .filter(|binding| binding.target() == &target && binding.unit() == &key.unit)
+                .flat_map(|binding| binding.evidence().values().map(move |spec| (binding, spec)))
+                .find(|(_, spec)| {
+                    spec.requirements().contains(&key.requirement)
+                        && spec.facets().contains(&key.facet)
+                })
+                .ok_or("fixture specification missing")?;
+            let selected = ExpectedSelectionManifest::new(
+                ExpectedSelectionSource {
+                    binding: binding.id().clone(),
+                    binding_revision: binding.revision(),
+                    binding_digest: eqm_manifest::canonicalize_binding_v2(binding)?.digest(),
+                    specification: spec.id().clone(),
+                    specification_digest: eqm_manifest::canonicalize_evidence_spec_v2(spec)?
+                        .digest(),
+                    plan: eqm_domain::PlanId::new("plan.release")?,
+                    campaign: eqm_domain::CampaignId::new("campaign.release")?,
+                },
+                spec.kind(),
+                match spec.kind() {
+                    eqm_domain::EvidenceKind::Test => SelectionCountUnit::LogicalTestCase,
+                    eqm_domain::EvidenceKind::StaticInventory => SelectionCountUnit::InventoryFact,
+                    _ => return Err("unexpected release fixture evidence kind".into()),
+                },
+                vec![eqm_domain::LogicalCaseId::new("case.release")?],
+                vec![],
+                false,
+            )?;
+            authority.selections.insert(key.clone(), vec![selected]);
+        }
+        let evidence_grant = SignerAuthorization {
+            signer: SelectorText::new("fixture@example.invalid")?,
+            identity_kind: SignerIdentityKind::Email,
+            issuer: SelectorText::new("fixture issuer")?,
+            repository: subject.repository().clone(),
+            repository_id: subject.repository_id_digest(),
+            scope: subject.scope().clone(),
+            grouped_manifest: None,
+            purpose: SignerPurpose::Evidence,
+        };
+        let release_grant = SignerAuthorization {
+            purpose: SignerPurpose::Release,
+            ..evidence_grant.clone()
+        };
+        let runtime_grant = SignerAuthorization {
+            purpose: SignerPurpose::Runtime,
+            ..evidence_grant.clone()
+        };
+        let root_bytes = b"synthetic test trust root";
+        let root_digest = Sha256Digest::hash_content(root_bytes);
+        let signature = b"synthetic signature for fixture verifier";
+        let revocation = serde_json::to_vec(&json!({
+            "trustRoot": root_digest.to_string(),
+            "signer": evidence_grant.credential_digest().to_string(),
+            "revoked": false,
+        }))?;
+        let revocation_digest = Sha256Digest::hash_content(&revocation);
+        let validity = MaterialValidity {
+            valid_from: "2026-08-01T00:00:00Z".parse()?,
+            expires_at: "2026-09-01T00:00:00Z".parse()?,
+        };
+        let policy = VerificationPolicy {
+            verifier: "producer://release/test_baseline/test-verifier".parse()?,
+            signer: evidence_grant.signer.clone(),
+            issuer: evidence_grant.issuer.clone(),
+            signer_authorization: evidence_grant.digest()?,
+            additional_signer_authorizations: BTreeSet::from([
+                release_grant.digest()?,
+                runtime_grant.digest()?,
+            ]),
+            builder: "producer://ci/fixture/builder".parse()?,
+            builder_parameters: Some(BTreeMap::new()),
+            subjects: BTreeSet::from([verification_subject_digest(&subject, None)?]),
+            eligibility: Some(VerificationEligibility {
+                maximum_signature_age: DurationMillis::new(1_000)?,
+                material_validity: BTreeMap::from([
+                    (root_digest, validity),
+                    (revocation_digest, validity),
+                ]),
+            }),
+            producer,
+            required_material: BTreeMap::from([
+                (root_digest, VerificationMaterialRole::TrustRoots),
+                (revocation_digest, VerificationMaterialRole::Revocation),
+            ]),
+        };
+        let trust_configuration = policy.digest()?;
+        let authority_request = eqm_application::AuthorityRequest::new(EvaluationMode::Release)
+            .with_release_context(Some(record.record_digest()));
+        authority.configuration = configured_baseline::configuration_with_pins(
+            authority_request,
+            &BaselineMaterial {
+                graph: session.finalized(),
+                scope_bindings: &authority.scope_bindings,
+                selection: authority.selection.clone(),
+                expected_selections: authority.selections.clone(),
+            },
+            configured_baseline::evaluator_identity()?,
+            trust_configuration,
+        )?;
+        let prepared = eqm_application::prepare_protected_obligations(
+            session.finalized(),
+            EvaluationMode::Release,
+            &authority.selection,
+            Some(&authority),
+            Some(record.record_digest()),
+        )?;
+        let frozen =
+            eqm_application::prepare_expected_selections(session.finalized(), &prepared, None)?;
+        let identities =
+            eqm_application::prepare_obligation_identities(session.finalized(), &frozen)?;
+        let profile_values = attest::selected_profile_values(prepared.selection())?;
+        let originals = |payload| VerificationOriginals {
+            payload,
+            payload_digest: Sha256Digest::hash_content(payload),
+            material: BTreeMap::from([
+                (
+                    root_digest,
+                    VerificationMaterial {
+                        role: VerificationMaterialRole::TrustRoots,
+                        bytes: root_bytes,
+                    },
+                ),
+                (
+                    revocation_digest,
+                    VerificationMaterial {
+                        role: VerificationMaterialRole::Revocation,
+                        bytes: revocation.as_slice(),
+                    },
+                ),
+                (
+                    Sha256Digest::hash_content(signature),
+                    VerificationMaterial {
+                        role: VerificationMaterialRole::Signature,
+                        bytes: signature,
+                    },
+                ),
+            ]),
+        };
+        let mut reports = BTreeMap::new();
+        for (key, identity) in identities
+            .identities()
+            .iter()
+            .filter(|(key, _)| key.subject == ScopeSubject::Target(target.clone()))
+        {
+            let selection = frozen
+                .digests()
+                .get(key)
+                .and_then(|digests| digests.first())
+                .ok_or("fixture selection missing")?;
+            let mut verify = |object,
+                              request: VerificationRequest<'_>,
+                              grant: &SignerAuthorization|
+             -> Result<(), Box<dyn Error>> {
+                let request = request.with_signer_authorization(grant)?;
+                let material = request
+                    .originals()
+                    .material
+                    .iter()
+                    .map(|(digest, value)| (*digest, value.role))
+                    .collect();
+                let verifier = FixtureVerifier(
+                    AuthorityProgram {
+                        identity: policy.verifier.clone(),
+                        artifact: Sha256Digest::hash_content(b"test-verifier"),
+                    },
+                    AdapterVerification {
+                        request: request.identity(),
+                        checks: VerificationDimension::ALL
+                            .into_iter()
+                            .map(|dimension| (dimension, VerificationCheck::Passed))
+                            .collect(),
+                        authenticated_signing_times: BTreeSet::from([now]),
+                        signer: Some(grant.signer.clone()),
+                        signer_identity_kind: Some(grant.identity_kind),
+                        issuer: Some(grant.issuer.clone()),
+                        signer_authorization: Some(grant.digest()?),
+                        builder: Some(policy.builder.clone()),
+                        builder_parameters: policy.builder_parameters.clone(),
+                        producer: Some(policy.producer.clone()),
+                        subject: Some(subject.clone()),
+                        grouped_subject: None,
+                        selection: Some(*selection),
+                        material: Some(material),
+                        effective_trust: Some(TrustLevel::SignedCi),
+                        source_content: None,
+                    },
+                );
+                reports.insert(object, verify_protected_input(&request, &verifier, now)?);
+                Ok(())
+            };
+            let binding = |object| VerificationBinding {
+                object,
+                obligation: identity.digest(),
+                subject: subject.clone(),
+                grouped_subjects: None,
+                trust_configuration,
+                evaluated_at: now,
+            };
+            let release = binding(VerificationObject::Release(record.record_digest()));
+            let coordinates = VerificationCoordinates {
+                preparation: &prepared,
+                identities: &identities,
+                coordinate: key,
+                target: &target,
+                binding: &release,
+            };
+            verify(
+                release.clone(),
+                VerificationRequest::for_release_record(
+                    originals(&release_bytes),
+                    coordinates,
+                    &policy,
+                    &ReleaseSubject::from(&record),
+                )?,
+                &release_grant,
+            )?;
+            let runtime = binding(VerificationObject::Runtime(runtime_digest.parse()?));
+            verify(
+                runtime.clone(),
+                VerificationRequest::for_runtime(
+                    originals(&runtime_bytes),
+                    VerificationCoordinates {
+                        binding: &runtime,
+                        ..coordinates
+                    },
+                    &policy,
+                )?,
+                &runtime_grant,
+            )?;
+            for (value, original) in evidence.iter().filter(|(value, _)| {
+                evidence_coordinate_matches(&session, key, value, &record_dto, &profile_values)
+            }) {
+                let evidence =
+                    binding(VerificationObject::EvidenceV1(value.result_digest.parse()?));
+                verify(
+                    evidence.clone(),
+                    VerificationRequest::for_v1_evidence(
+                        originals(original),
+                        VerificationCoordinates {
+                            binding: &evidence,
+                            ..coordinates
+                        },
+                        &policy,
+                    )?,
+                    &evidence_grant,
+                )?;
+            }
+        }
+        authority.reports = reports;
+        authority.runtime_expectations = vec![RuntimeFactDto {
+            surface: "account.create.signup.otp".to_owned(),
+            dimension: "availability".to_owned(),
+            key: "enabled".to_owned(),
+            value: eqm_protocol::FactValueDto::Boolean(true),
+        }];
+        Ok(authority)
     }
 
     #[test]
@@ -1281,7 +2023,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn current_required_count_is_enforced_at_real_release_ingress() -> Result<(), Box<dyn Error>> {
+    fn current_release_count_cannot_substitute_for_checked_runtime() -> Result<(), Box<dyn Error>> {
         for count in [1, 2] {
             // Identical logical observations, with every identity generated
             // against its own exact graph. No stale-digest/scope failure masks
@@ -1305,23 +2047,18 @@ pub(crate) mod tests {
             )?;
             assert_eq!(
                 execution.payload.json["result"]["exposure"][0],
-                "runtime_facts:match"
+                "runtime_facts:unknown"
             );
             assert_eq!(
-                execution.payload.json["result"]["status"],
-                if count == 1 { "pass" } else { "fail" },
+                execution.payload.json["result"]["status"], "unknown",
                 "count={count}: {}",
                 execution.payload.json
             );
             assert_eq!(
                 execution.payload.json["result"]["conformance"],
-                if count == 1 {
-                    "conformant"
-                } else {
-                    "nonconformant"
-                }
+                "nonconformant"
             );
-            assert_eq!(execution.exit_code, if count == 1 { 0 } else { 1 });
+            assert_eq!(execution.exit_code, 7);
         }
         Ok(())
     }
@@ -1360,7 +2097,7 @@ pub(crate) mod tests {
                 parsed,
                 repository.path(),
                 "2026-08-08T12:00:00Z".parse()?,
-                &SyntheticSignedTrust,
+                &UnconfiguredTrust,
             )
             .err()
             .ok_or("release omission was admitted")?;
@@ -1377,7 +2114,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn generated_output_tree_is_neutral_for_a_clean_pass() -> Result<(), Box<dyn Error>> {
+    fn generated_output_tree_preserves_the_unverified_result() -> Result<(), Box<dyn Error>> {
         let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
         // Additional generated output below `.eqm/` is neutral.
         fs::create_dir_all(repository.path().join(".eqm/extra"))?;
@@ -1388,8 +2125,8 @@ pub(crate) mod tests {
             "2026-08-08T12:00:00Z".parse()?,
             &synthetic_release_authority(repository.path())?,
         )?;
-        assert_eq!(execution.payload.json["result"]["status"], "pass");
-        assert_eq!(execution.exit_code, 0);
+        assert_eq!(execution.payload.json["result"]["status"], "unknown");
+        assert_eq!(execution.exit_code, 7);
         Ok(())
     }
 
@@ -1413,11 +2150,14 @@ pub(crate) mod tests {
                 &authority,
             )?;
             assert_eq!(
-                clean.exit_code, 0,
-                "{mutation}: clean control must pass: {}",
+                clean.exit_code, 7,
+                "{mutation}: clean input still requires verified receipts: {}",
                 clean.payload.json
             );
-            assert_eq!(clean.payload.json["result"]["status"], "pass", "{mutation}");
+            assert_eq!(
+                clean.payload.json["result"]["status"], "unknown",
+                "{mutation}"
+            );
             match mutation {
                 "tracked" => fs::write(root.join("releases/pass.json"), "changed")?,
                 "staged" => {
@@ -1689,6 +2429,19 @@ pub(crate) mod tests {
                 vec!["behavior"],
             ),
         ] {
+            let (binding, spec) = coordinate.split_once(':').ok_or("fixture coordinate")?;
+            let specification = session
+                .finalized()
+                .graph()
+                .bindings()
+                .get(&eqm_domain::BindingId::new(binding)?)
+                .and_then(|binding| {
+                    binding
+                        .evidence()
+                        .values()
+                        .find(|value| value.id().as_str() == spec)
+                })
+                .ok_or("fixture evidence specification")?;
             let coordinate = Sha256Digest::hash_content(coordinate.as_bytes());
             let mut evidence = json!({
                 "schema":eqm_protocol::EVIDENCE_RESULT_SCHEMA.to_string(),
@@ -1710,6 +2463,15 @@ pub(crate) mod tests {
                 "payload":{"kind":"test","execution":{"attempts":[{"number":1,"outcome":outcome,"started_at":"2026-08-08T00:00:00Z","finished_at":"2026-08-08T00:00:01Z","message":null}],"counts":{"selected":1,"passed":passed,"failed":failed_count,"skipped":0,"filtered":0,"quarantined":0},"started_at":"2026-08-08T00:00:00Z","finished_at":"2026-08-08T00:00:01Z"}},
                 "attachments":[]
             });
+            if specification.kind() == eqm_domain::EvidenceKind::StaticInventory {
+                evidence["kind"] = Value::String(specification.kind().to_string());
+                evidence["runner_digest"] = Value::Null;
+                evidence["payload"] = json!({
+                    "kind": "static_inventory",
+                    "inventory_digest": Sha256Digest::hash_content(b"required fixture inventory").to_string(),
+                    "counts": {"selected":1, "passed":1, "failed":0, "skipped":0, "filtered":0, "quarantined":0},
+                });
+            }
             let evidence_digest = seal_evidence(&mut evidence)?;
             let evidence_bytes = serde_json::to_vec(&evidence)?;
             fs::write(
@@ -1722,19 +2484,11 @@ pub(crate) mod tests {
             evidence_dtos.push(EvidenceResultDto::from_json(&evidence_bytes)?);
         }
         let record_dto: ReleaseRecordDto = serde_json::from_value(record)?;
-        let runtime_digest: Sha256Digest = runtime_digest.parse()?;
         for key in obligations.obligations.keys().filter(
             |key| matches!(&key.subject, ScopeSubject::Target(target) if target.as_str() == "web"),
         ) {
             if !evidence_dtos.iter().any(|evidence| {
-                evidence_coordinate_matches(
-                    &session,
-                    key,
-                    evidence,
-                    &record_dto,
-                    Some(runtime_digest),
-                    &profile_values,
-                )
+                evidence_coordinate_matches(&session, key, evidence, &record_dto, &profile_values)
             }) {
                 return Err(format!("generated evidence did not match obligation {key:?}").into());
             }

@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S126",
+ "next_step": "S127",
  "implementation": "in_progress",
- "local_verification": "S125 accepted. Native macOS arm64 historical replay, time and revocation, bounded material acquisition, full standard gate and independent review passed. 125 numbered steps accepted.",
+ "local_verification": "S126 accepted. Native macOS arm64 required verification, exact originals and evaluator receipts, current inventory, full standard gate and independent review passed. 126 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2737,7 +2737,7 @@
   {
    "id": "S125",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "50f61eb6802826113b179ee5dec4c6545996ae53",
    "report": "implementation/reports/S125.md",
    "verification": ["genuine staging signature reproduced its archived time result and refused stale current verification", "expired or missing material, wrong signing time and scoped revoked receipt refused", "explicit material acquisition enforced protected digest, time, attempts and cancellation before success", "native owning suite, standard workspace gate, package structure and independent source and evidence review passed"],
    "baseline_exceptions": [],
@@ -2745,11 +2745,12 @@
   },
   {
    "id": "S126",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S126.md",
+   "verification": ["configured release passed with exact current evidence, release and runtime reports; missing mandatory reports and a foreign evaluator receipt blocked", "matching inventory assertion required its inventory report; exact current inventory proved absence, and stale or substituted originals remained unresolved", "grouped reference comparison used the exact secondary participant binding; rejected optional observations remained outside the mandatory set", "native owning checks, standard workspace gate, package structure and independent source and evidence review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S127",
@@ -3755,7 +3756,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S125 accepted. S126 pending.",
+ "planning_status": "DEV-037 product scope approved. S126 accepted. S127 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3853,10 +3854,10 @@
    "first_step": "S116",
    "last_step": "S131",
    "status": "in_progress",
-   "completed_steps": 10,
+   "completed_steps": 11,
    "total_steps": 16,
-   "accepted_steps": 10,
-   "next_step": "S126"
+   "accepted_steps": 11,
+   "next_step": "S127"
   },
   {
    "id": "EQM-P09",
@@ -4129,7 +4130,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S126",
+ "next_checkpoint": "S127",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5233,7 +5234,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S126",
+ "first_unfinished_original_step": "S127",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

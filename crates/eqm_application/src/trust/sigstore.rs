@@ -306,14 +306,16 @@ fn observe_verified_build(
     use VerificationCheck::{Passed, Rejected};
     use VerificationDimension::{ExecutionContext, Producer, Subject};
 
-    let Some(admitted) = request.admitted_evidence() else {
+    let Some(producer) = request.signed_producer() else {
         return;
     };
-    let result = admitted.result();
-    if !request.matches_admitted_policy(admitted) {
+    if request
+        .admitted_evidence()
+        .is_some_and(|admitted| !request.matches_admitted_policy(admitted))
+    {
         observed.checks.insert(ExecutionContext, Rejected);
     }
-    observed.producer = Some(result.producer().clone());
+    observed.producer = Some(producer.clone());
     let policy = request.policy();
     match certificate_builder_parameters(ci) {
         Ok(parameters) => {
@@ -336,12 +338,14 @@ fn observe_verified_build(
             observed.checks.insert(Producer, Rejected);
         }
     }
-    if result.producer() != &policy.producer {
+    if producer != &policy.producer {
         observed.checks.insert(Producer, Rejected);
     }
 
-    let subject = result.subject();
-    observed.subject = Some(subject.clone());
+    let subject = &request.binding().subject;
+    if request.has_signed_subject() {
+        observed.subject = Some(subject.clone());
+    }
     let repository = ci
         .source_repository_uri
         .as_deref()
@@ -353,7 +357,7 @@ fn observe_verified_build(
     let subject_checks = [repository, commit];
     if subject_checks.contains(&Some(false)) {
         observed.checks.insert(Subject, Rejected);
-    } else if subject_checks == [Some(true); 2] {
+    } else if subject_checks == [Some(true); 2] && request.has_signed_subject() {
         observed.checks.insert(Subject, Passed);
     }
 }

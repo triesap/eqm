@@ -12,6 +12,8 @@ use std::sync::Arc;
 pub enum VerificationObject {
     /// Exact semantic evidence assertion.
     Evidence(SemanticEvidenceDigest),
+    /// Exact v1 evidence-result identity.
+    EvidenceV1(Sha256Digest),
     /// Exact candidate record.
     Candidate(Sha256Digest),
     /// Exact release record.

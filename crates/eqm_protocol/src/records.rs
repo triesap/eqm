@@ -81,6 +81,14 @@ impl From<&RuntimeFactsSnapshot> for RuntimeFactsDto {
 }
 
 impl RuntimeFactsDto {
+    /// Parses one v1 runtime original with an exact profile and digest identity.
+    pub fn from_exact_json(bytes: &[u8]) -> Result<Self, RuntimeFactsDtoError> {
+        let record = Self::from_json(bytes)?;
+        record.validate_profile_context()?;
+        Self::require_exact_digest_identity(bytes)?;
+        Ok(record)
+    }
+
     /// Requires one typed revision and one value per profile dimension.
     pub fn validate_profile_context(&self) -> Result<(), RuntimeFactsDtoError> {
         if ProfileValueDto::valid_exact_context(&self.profile_values) {

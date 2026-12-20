@@ -1,6 +1,6 @@
 //! Same-session preparation of independently declared expected selections.
 use crate::PreparedObligations;
-use eqm_domain::ExpectedSelectionManifestDigest;
+use eqm_domain::{ExpectedSelectionManifestDigest, Sha256Digest};
 use eqm_engine::{
     EvaluationMode, ExpectedSelectionBindingError, ExpectedSelectionMap, FinalizedWorkspaceGraph,
     ObligationKey, RequiredUniverse, bind_expected_selections,
@@ -19,6 +19,7 @@ use std::fmt::{self, Display, Formatter};
 pub struct PreparedExpectedSelections {
     universe: RequiredUniverse,
     digests: BTreeMap<ObligationKey, Vec<ExpectedSelectionManifestDigest>>,
+    evaluator_receipt: Option<Sha256Digest>,
 }
 impl PreparedExpectedSelections {
     /// Exact universe with expectations bound into private context.
@@ -30,6 +31,10 @@ impl PreparedExpectedSelections {
     #[must_use]
     pub const fn digests(&self) -> &BTreeMap<ObligationKey, Vec<ExpectedSelectionManifestDigest>> {
         &self.digests
+    }
+
+    pub(crate) const fn evaluator_receipt(&self) -> Option<Sha256Digest> {
+        self.evaluator_receipt
     }
 }
 /// Preparation fails without using observed results as a fallback.
@@ -111,7 +116,9 @@ pub fn prepare_expected_selections(
         if claims.as_ref().is_some_and(|claims| claims != protected) {
             return Err(ExpectedSelectionPreparationError::CandidateMismatch);
         }
-        Ok(protected.clone())
+        let mut selection = protected.clone();
+        selection.evaluator_receipt = prepared.evaluator_receipt().map(|receipt| receipt.digest());
+        Ok(selection)
     }
 }
 
@@ -161,5 +168,9 @@ pub(crate) fn freeze_expected_selections(
     }
     let universe = bind_expected_selections(universe.clone(), selections)
         .map_err(ExpectedSelectionPreparationError::Binding)?;
-    Ok(PreparedExpectedSelections { universe, digests })
+    Ok(PreparedExpectedSelections {
+        universe,
+        digests,
+        evaluator_receipt: None,
+    })
 }

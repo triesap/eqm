@@ -410,6 +410,21 @@ impl From<&EvidenceResult> for EvidenceResultDto {
 }
 
 impl EvidenceResultDto {
+    /// Decodes an exact v1 original and checks the canonical result identity.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
+        let value = Self::from_json(bytes)?;
+        let mut canonical_value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let object = canonical_value.as_object_mut().ok_or("evidence object")?;
+        object.remove("id");
+        object.remove("result_digest");
+        let digest =
+            Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&canonical_value)?);
+        if digest.to_string() != value.result_digest {
+            return Err("evidence result digest mismatch".into());
+        }
+        Ok(value)
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self, EvidenceDtoError> {
         let value: Self = crate::strict::from_slice(bytes).map_err(|_| EvidenceDtoError::Json)?;
         if value.schema != EVIDENCE_RESULT_SCHEMA.to_string() {

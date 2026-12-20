@@ -7,7 +7,8 @@
 mod participants;
 pub use participants::{
     AdmittedFacetRequest, AdmittedParticipantConformance, AdmittedParticipantError,
-    AdmittedReferenceInputs, evaluate_admitted_participant_conformance,
+    AdmittedReferenceInputs, AdmittedVerificationInputs, evaluate_admitted_participant_conformance,
+    evaluate_admitted_participant_conformance_with_verification,
 };
 
 use eqm_domain::{EvidenceResult, EvidenceSpecId, SelectorText, UtcInstant};

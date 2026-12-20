@@ -6,6 +6,7 @@ use eqm_domain::{
 };
 use eqm_engine::{
     ExposureFacts, ExposureReconciliation, FreshnessLimits, ObservationAge, ObservedExposure,
+    VerificationDimension, VerificationObject, VerificationReason, VerificationStatus,
     classify_observation_age, reconcile_exposure,
 };
 use eqm_protocol::{EvidenceSubjectDto, InventoryDto};
@@ -106,6 +107,53 @@ pub trait InventoryVerifier {
         &self,
         request: &InventoryVerificationRequest<'_>,
     ) -> Result<(), InventoryVerificationError>;
+}
+
+impl InventoryVerifier for crate::VerificationReport {
+    fn verify_current_inventory(
+        &self,
+        request: &InventoryVerificationRequest<'_>,
+    ) -> Result<(), InventoryVerificationError> {
+        let facts = self.assessment();
+        let binding = facts.binding();
+        let inventory = request.inventory();
+        let digest = inventory
+            .inventory_digest
+            .parse()
+            .map_err(|_| InventoryVerificationError::Rejected)?;
+        if !self.has_bound_original()
+            || binding.object != VerificationObject::Inventory(digest)
+            || binding.subject != request.expectation().subject
+            || binding.evaluated_at != request.evaluated_at()
+            || binding.trust_configuration.as_digest()
+                != request.policy().trust_configuration_digest
+            || self.payload_digest() != request.raw_digest()
+        {
+            return Err(InventoryVerificationError::Rejected);
+        }
+        if facts
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::Revocation,
+            ))
+        {
+            return Err(InventoryVerificationError::Revoked);
+        }
+        match facts.status() {
+            VerificationStatus::MeetsMinimum
+                if self
+                    .effective_trust()
+                    .is_some_and(|trust| trust >= request.policy().minimum_trust) =>
+            {
+                Ok(())
+            }
+            VerificationStatus::MeetsMinimum | VerificationStatus::Insufficient => {
+                Err(InventoryVerificationError::InsufficientTrust)
+            }
+            VerificationStatus::Unknown => Err(InventoryVerificationError::Unavailable),
+            VerificationStatus::Rejected => Err(InventoryVerificationError::Rejected),
+        }
+    }
 }
 
 /// Retained reason why a supporting inventory conclusion is unknown.

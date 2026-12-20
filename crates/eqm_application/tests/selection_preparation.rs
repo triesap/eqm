@@ -394,8 +394,8 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         grant.repository_id,
         EvidenceScopeSubject::Target(target.clone()),
         "a".repeat(40).parse()?,
-        None,
-        None,
+        Some(SelectorText::new("1")?),
+        Some(Sha256Digest::hash_content(b"fixture release artifact")),
         configuration,
     );
     let policy = VerificationPolicy {
@@ -403,6 +403,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         signer: grant.signer.clone(),
         issuer: grant.issuer.clone(),
         signer_authorization: grant.digest()?,
+        additional_signer_authorizations: BTreeSet::new(),
         builder: "producer://ci/fixture/builder".parse()?,
         builder_parameters: Some(parameters.clone()),
         subjects: [verification_subject_digest(&expected_subject, None)?]
@@ -471,7 +472,23 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         selection: input.clone(),
         expected_selections: BTreeMap::from([(baseline_coordinate, vec![expected])]),
     };
-    let release_context = Sha256Digest::hash_content(b"test release");
+    let mut release_record = serde_json::json!({
+        "schema": eqm_protocol::RELEASE_RECORD_SCHEMA.to_string(),
+        "target": target.as_str(),
+        "app_version": "1.0.0",
+        "build_number": "1",
+        "source_commit": expected_subject.source_commit().as_str(),
+        "artifact_digest": expected_subject.artifact_digest().ok_or("fixture artifact")?.to_string(),
+        "channel": "production",
+        "released_at": time.to_string(),
+        "producer": policy.producer.as_str(),
+        "claimed_trust": "signed_ci",
+    });
+    // The fixture object only contains ASCII string keys and values.
+    let release_context = Sha256Digest::hash_content(&serde_json::to_vec(&release_record)?);
+    release_record["record_digest"] = serde_json::Value::String(release_context.to_string());
+    let record_original = serde_json::to_vec(&release_record)?;
+    let (_, typed_release) = eqm_protocol::ReleaseRecordDto::decode(&record_original)?;
     let authority_request =
         AuthorityRequest::new(EvaluationMode::Release).with_release_context(Some(release_context));
     let provider = MeasuredProvider {
@@ -860,6 +877,20 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         ),
         Err(VerificationError::InvalidRequest)
     ));
+    let diagnostic_request = request;
+    let request = VerificationRequest::for_release_record(
+        VerificationOriginals {
+            payload: &record_original,
+            payload_digest: Sha256Digest::hash_content(&record_original),
+            material: material_originals(bundle, root, root_digest, &revocation),
+        },
+        coordinates,
+        &policy,
+        &eqm_engine::ReleaseSubject::from(&typed_release),
+    )?
+    .with_signer_authorization(&grant)?;
+    let mut observed = observed;
+    observed.request = request.identity();
     let mut adapter = VerificationFixtureAdapter {
         program: program.clone(),
         result: observed.clone(),
@@ -870,25 +901,37 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         report.assessment().status(),
         VerificationStatus::MeetsMinimum
     );
+    let mut diagnostic = adapter.result.clone();
+    diagnostic.request = diagnostic_request.identity();
+    adapter.result = diagnostic;
+    assert_eq!(
+        verify_protected_input(&diagnostic_request, &adapter, time)?.effective_trust(),
+        None
+    );
     let subject = &binding.subject;
     for (commit, build, artifact, config) in [
-        ("b".repeat(40).parse()?, None, None, configuration),
         (
-            subject.source_commit().clone(),
-            Some(SelectorText::new("unexpected build")?),
-            None,
+            "b".repeat(40).parse()?,
+            subject.build_id().cloned(),
+            subject.artifact_digest(),
             configuration,
         ),
         (
             subject.source_commit().clone(),
-            None,
+            Some(SelectorText::new("unexpected build")?),
+            subject.artifact_digest(),
+            configuration,
+        ),
+        (
+            subject.source_commit().clone(),
+            subject.build_id().cloned(),
             Some(Sha256Digest::hash_content(b"unexpected artifact")),
             configuration,
         ),
         (
             subject.source_commit().clone(),
-            None,
-            None,
+            subject.build_id().cloned(),
+            subject.artifact_digest(),
             Sha256Digest::hash_content(b"unexpected target configuration"),
         ),
     ] {

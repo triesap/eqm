@@ -10,7 +10,6 @@ use eqm_protocol::{
     EvaluationModeDto, EvidenceResultDto, EvidenceSubjectDto, InTotoStatementDto,
     InvocationContextDto, ProfileValueDto, ReportEnvelope, SubjectDigestDto,
 };
-use serde_json::Value;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -213,6 +212,18 @@ pub(super) fn read_evidence_set(
     session: &PreparedSession,
     paths: &[PathBuf],
 ) -> Result<Vec<EvidenceResultDto>, Box<dyn Error>> {
+    Ok(read_evidence_originals(session, paths)?
+        .into_iter()
+        .map(|(record, _)| record)
+        .collect())
+}
+
+pub(super) type EvidenceOriginal = (EvidenceResultDto, Vec<u8>);
+
+pub(super) fn read_evidence_originals(
+    session: &PreparedSession,
+    paths: &[PathBuf],
+) -> Result<Vec<EvidenceOriginal>, Box<dyn Error>> {
     let mut remaining = eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES;
     paths
         .iter()
@@ -224,7 +235,7 @@ fn read_evidence(
     session: &PreparedSession,
     path: &Path,
     remaining: &mut usize,
-) -> Result<EvidenceResultDto, Box<dyn Error>> {
+) -> Result<EvidenceOriginal, Box<dyn Error>> {
     use eqm_manifest::confined::{ConfinedFile, ConfinedReadError};
 
     let root = session.repository_root();
@@ -246,16 +257,7 @@ fn read_evidence(
     let bytes = file
         .read(eqm_domain::MAX_RAW_EVIDENCE_BYTES, remaining)
         .map_err(bounded_error)?;
-    let value = EvidenceResultDto::from_json(&bytes)?;
-    let mut canonical_value: Value = serde_json::from_slice(&bytes)?;
-    let object = canonical_value.as_object_mut().ok_or("evidence object")?;
-    object.remove("id");
-    object.remove("result_digest");
-    let digest = Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&canonical_value)?);
-    if digest.to_string() != value.result_digest {
-        return Err("evidence result digest mismatch".into());
-    }
-    Ok(value)
+    Ok((EvidenceResultDto::decode(&bytes)?, bytes))
 }
 
 fn common_subject(evidence: &[EvidenceResultDto]) -> Result<EvidenceSubjectDto, Box<dyn Error>> {
@@ -395,6 +397,7 @@ fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>
 mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
+    use serde_json::Value;
     use serde_json::json;
     use std::fs;
 

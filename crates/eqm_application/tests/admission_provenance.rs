@@ -1176,17 +1176,72 @@ impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
 #[test]
 fn protected_signature_request_binds_admitted_semantics_to_each_original()
 -> Result<(), Box<dyn Error>> {
-    use eqm_application::{
-        PolicyReference, PolicySelectionRequest, ProfileSelection, VerificationCoordinates,
-        VerificationError, VerificationMaterialRole, VerificationPolicy, VerificationRequest,
-        prepare_expected_selections, prepare_obligation_identities, prepare_protected_obligations,
+    use eqm_application::authority::AuthorityProgram;
+    use eqm_application::evaluation::AdmittedVerificationInputs;
+    use eqm_application::trust::{
+        MaterialValidity, SignerAuthorization, SignerIdentityKind, SignerPurpose,
+        VerificationEligibility,
     };
-    use eqm_engine::{ScopeSubject, VerificationBinding, VerificationObject};
+    use eqm_application::{
+        AdapterVerification, AdmittedFacetRequest, CompleteEvidenceDelivery, EvidenceVerifier,
+        PolicyReference, PolicySelectionRequest, ProfileSelection, VerificationCoordinates,
+        VerificationError, VerificationMaterial, VerificationMaterialRole, VerificationOriginals,
+        VerificationPolicy, VerificationRequest,
+        evaluate_admitted_participant_conformance_with_verification, prepare_expected_selections,
+        prepare_obligation_identities, prepare_protected_obligations, verify_protected_input,
+    };
+    use eqm_engine::{
+        CampaignPolicy, CompleteCoverageExpectation, ReleaseSubject, VerificationBinding,
+        VerificationCheck, VerificationDimension, VerificationObject, VerificationReason,
+        VerificationStatus,
+    };
+
+    struct FixtureVerifier(AuthorityProgram, AdapterVerification);
+    impl EvidenceVerifier for FixtureVerifier {
+        fn program(&self) -> &AuthorityProgram {
+            &self.0
+        }
+
+        fn verify(
+            &self,
+            _: &VerificationRequest<'_>,
+        ) -> Result<AdapterVerification, VerificationError> {
+            Ok(self.1.clone())
+        }
+    }
 
     let repository = example()?;
     let session = session_for(repository.path())?;
     let graph = session.finalized();
-    let (record, context) = record_for_kind(&projections(&session)?, EvidenceKind::Test)?;
+    let (mut record, mut context) = record_for_kind(&projections(&session)?, EvidenceKind::Test)?;
+    let scoped = &context.subject;
+    context.subject = eqm_domain::EvidenceSubject::new(
+        scoped.repository().clone(),
+        scoped.repository_id_digest(),
+        scoped.scope().clone(),
+        scoped.source_commit().clone(),
+        Some(SelectorText::new("42")?),
+        scoped.artifact_digest(),
+        scoped.target_configuration_digest(),
+    );
+    record.subject.build_id = Some("42".to_owned());
+    let (release_digest, release_bytes) = sealed_original(
+        serde_json::json!({
+            "schema": eqm_protocol::RELEASE_RECORD_SCHEMA.to_string(),
+            "target": record.target,
+            "app_version": "1.0.0",
+            "build_number": record.subject.build_id,
+            "source_commit": record.subject.source_commit,
+            "artifact_digest": record.subject.artifact_digest,
+            "channel": "production",
+            "released_at": "2026-01-02T03:00:00Z",
+            "producer": record.producer,
+            "claimed_trust": "signed_ci",
+        }),
+        "record_digest",
+    )?;
+    record.release_record_digest = Some(release_digest.to_string());
+    context.release_record_digest = Some(release_digest);
     let sealed = seal(record)?;
     let original = admit_evidence_bytes(sealed.raw_bytes(), &lineage()?, &execution()?, &context)?;
     let value: serde_json::Value = serde_json::from_slice(sealed.raw_bytes())?;
@@ -1198,23 +1253,70 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
     )?;
     assert_eq!(original.semantic_identity(), reencoded.semantic_identity());
     assert_ne!(original.raw_identity(), reencoded.raw_identity());
+    let subject = original.result().subject();
+    let evidence_grant = SignerAuthorization {
+        signer: SelectorText::new("fixture signer")?,
+        identity_kind: SignerIdentityKind::Email,
+        issuer: SelectorText::new("fixture issuer")?,
+        repository: subject.repository().clone(),
+        repository_id: subject.repository_id_digest(),
+        scope: subject.scope().clone(),
+        grouped_manifest: None,
+        purpose: SignerPurpose::Evidence,
+    };
+    let release_grant = SignerAuthorization {
+        purpose: SignerPurpose::Release,
+        ..evidence_grant.clone()
+    };
+    let runtime_grant = SignerAuthorization {
+        purpose: SignerPurpose::Runtime,
+        ..evidence_grant.clone()
+    };
+    let inventory_grant = SignerAuthorization {
+        purpose: SignerPurpose::Inventory,
+        ..evidence_grant.clone()
+    };
+    let roots = b"synthetic fixture trust root";
+    let roots_digest = Sha256Digest::hash_content(roots);
+    let revocation = serde_json::to_vec(&serde_json::json!({
+        "trustRoot": roots_digest.to_string(),
+        "signer": evidence_grant.credential_digest().to_string(),
+        "revoked": false,
+    }))?;
+    let revocation_digest = Sha256Digest::hash_content(&revocation);
+    let required_material = BTreeMap::from([
+        (roots_digest, VerificationMaterialRole::TrustRoots),
+        (revocation_digest, VerificationMaterialRole::Revocation),
+    ]);
+    let validity = MaterialValidity {
+        valid_from: "2026-01-01T00:00:00Z".parse()?,
+        expires_at: "2026-01-03T00:00:00Z".parse()?,
+    };
     let policy = VerificationPolicy {
         verifier: "producer://release/test_baseline/test-verifier".parse()?,
-        signer: eqm_domain::SelectorText::new("fixture signer")?,
-        issuer: eqm_domain::SelectorText::new("fixture issuer")?,
-        signer_authorization: Sha256Digest::hash_content(b"fixture authorization"),
+        signer: evidence_grant.signer.clone(),
+        issuer: evidence_grant.issuer.clone(),
+        signer_authorization: evidence_grant.digest()?,
+        additional_signer_authorizations: BTreeSet::from([
+            release_grant.digest()?,
+            runtime_grant.digest()?,
+            inventory_grant.digest()?,
+        ]),
         builder: "producer://ci/fixture/builder".parse()?,
-        builder_parameters: None,
+        builder_parameters: Some(BTreeMap::new()),
         subjects: BTreeSet::from([eqm_application::trust::verification_subject_digest(
             original.result().subject(),
             None,
         )?]),
-        eligibility: None,
-        producer: "producer://ci/fixture/producer".parse()?,
-        required_material: BTreeMap::from([(
-            Sha256Digest::hash_content(b"fixture trust root"),
-            VerificationMaterialRole::TrustRoots,
-        )]),
+        eligibility: Some(VerificationEligibility {
+            maximum_signature_age: eqm_domain::DurationMillis::new(3_600_000)?,
+            material_validity: BTreeMap::from([
+                (roots_digest, validity),
+                (revocation_digest, validity),
+            ]),
+        }),
+        producer: original.result().producer().clone(),
+        required_material: required_material.clone(),
     };
     let selection = PolicySelectionRequest::development(
         Some(PolicyReference::new(
@@ -1226,15 +1328,25 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
             Some(Revision::new(1)?),
             vec![(
                 DimensionId::new("region")?,
-                Some(SymbolicValueId::new("us")?),
+                Some(SymbolicValueId::new("eu")?),
             )],
         )],
     );
+    let (_, key, frozen_selection) = prepared_coordinates_with_selection(
+        &session,
+        "eu",
+        Some(release_digest),
+        vec![lineage()?.logical_case().clone()],
+        vec![],
+        false,
+    )?;
+    let mut baseline_key = key.clone();
+    baseline_key.release_context = None;
     let authority = ObservationSelectionAuthority {
         graph,
         scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
         selection: selection.clone(),
-        selections: BTreeMap::new(),
+        selections: BTreeMap::from([(baseline_key, vec![frozen_selection.clone()])]),
         trust_configuration: Some(policy.digest()?),
     };
     let prepared = prepare_protected_obligations(
@@ -1242,16 +1354,15 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
         EvaluationMode::Release,
         &selection,
         Some(&authority),
-        None,
+        Some(release_digest),
     )?;
     let selected = prepare_expected_selections(graph, &prepared, None)?;
     let identities = prepare_obligation_identities(graph, &selected)?;
     let target = TargetId::new("android")?;
-    let (coordinate, identity) = identities
+    let identity = identities
         .identities()
-        .iter()
-        .find(|(key, _)| key.subject == ScopeSubject::Target(target.clone()))
-        .ok_or("fixture target obligation")?;
+        .get(&key)
+        .ok_or("fixture obligation")?;
     let binding = VerificationBinding {
         object: VerificationObject::Evidence(original.semantic_identity()),
         obligation: identity.digest(),
@@ -1263,14 +1374,40 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
     let coordinates = VerificationCoordinates {
         preparation: &prepared,
         identities: &identities,
-        coordinate,
+        coordinate: &key,
         target: &target,
         binding: &binding,
     };
-    let first =
-        VerificationRequest::for_evidence(&original, BTreeMap::new(), coordinates, &policy)?;
-    let second =
-        VerificationRequest::for_evidence(&reencoded, BTreeMap::new(), coordinates, &policy)?;
+    let material = || {
+        let signature = b"synthetic signature assertion for the fixture verifier";
+        BTreeMap::from([
+            (
+                Sha256Digest::hash_content(signature),
+                VerificationMaterial {
+                    role: VerificationMaterialRole::Signature,
+                    bytes: signature,
+                },
+            ),
+            (
+                roots_digest,
+                VerificationMaterial {
+                    role: VerificationMaterialRole::TrustRoots,
+                    bytes: roots,
+                },
+            ),
+            (
+                revocation_digest,
+                VerificationMaterial {
+                    role: VerificationMaterialRole::Revocation,
+                    bytes: revocation.as_slice(),
+                },
+            ),
+        ])
+    };
+    let first = VerificationRequest::for_evidence(&original, material(), coordinates, &policy)?
+        .with_signer_authorization(&evidence_grant)?;
+    let second = VerificationRequest::for_evidence(&reencoded, material(), coordinates, &policy)?
+        .with_signer_authorization(&evidence_grant)?;
     assert_eq!(first.binding(), second.binding());
     assert_eq!(first.originals().payload, original.raw_bytes());
     assert_eq!(second.originals().payload, reencoded.raw_bytes());
@@ -1299,6 +1436,366 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
         ),
         Err(VerificationError::InvalidRequest)
     ));
+    let originals = |bytes| VerificationOriginals {
+        payload: bytes,
+        payload_digest: Sha256Digest::hash_content(bytes),
+        material: material(),
+    };
+    fn sealed_original(
+        mut payload: serde_json::Value,
+        field: &str,
+    ) -> Result<(Sha256Digest, Vec<u8>), Box<dyn Error>> {
+        // This fixture contains only ASCII string keys and values and empty arrays.
+        let digest = Sha256Digest::hash_content(&serde_json::to_vec(&payload)?);
+        payload[field] = serde_json::Value::String(digest.to_string());
+        Ok((digest, serde_json::to_vec(&payload)?))
+    }
+    let (_, record) = eqm_protocol::ReleaseRecordDto::decode(&release_bytes)?;
+    let release_binding = VerificationBinding {
+        object: VerificationObject::Release(release_digest),
+        ..binding.clone()
+    };
+    let release_request = VerificationRequest::for_release_record(
+        originals(&release_bytes),
+        VerificationCoordinates {
+            binding: &release_binding,
+            ..coordinates
+        },
+        &policy,
+        &ReleaseSubject::from(&record),
+    )?
+    .with_signer_authorization(&release_grant)?;
+
+    let runtime_payload = |provider, producer| {
+        serde_json::json!({
+            "schema": eqm_protocol::RUNTIME_FACTS_SCHEMA.to_string(),
+            "provider": provider,
+            "subject": eqm_protocol::EvidenceSubjectDto::from(subject),
+            "target": target.as_str(),
+            "profile_values": [],
+            "observed_at": "2026-01-02T03:00:00Z",
+            "expires_at": "2026-01-02T04:00:00Z",
+            "facts": [],
+            "producer": producer,
+            "claimed_trust": "signed_ci",
+        })
+    };
+    let (runtime_digest, runtime_bytes) = sealed_original(
+        runtime_payload("runtime.fixture", policy.producer.as_str()),
+        "facts_digest",
+    )?;
+    let (optional_digest, optional_bytes) = sealed_original(
+        runtime_payload("runtime.optional", "producer://ci/fixture/optional"),
+        "facts_digest",
+    )?;
+    let runtime_binding = VerificationBinding {
+        object: VerificationObject::Runtime(runtime_digest),
+        ..binding.clone()
+    };
+    let optional_binding = VerificationBinding {
+        object: VerificationObject::Runtime(optional_digest),
+        ..binding.clone()
+    };
+    let runtime_request = VerificationRequest::for_runtime(
+        originals(&runtime_bytes),
+        VerificationCoordinates {
+            binding: &runtime_binding,
+            ..coordinates
+        },
+        &policy,
+    )?
+    .with_signer_authorization(&runtime_grant)?;
+    let optional_request = VerificationRequest::for_runtime(
+        originals(&optional_bytes),
+        VerificationCoordinates {
+            binding: &optional_binding,
+            ..coordinates
+        },
+        &policy,
+    )?
+    .with_signer_authorization(&runtime_grant)?;
+    let selection_digest =
+        eqm_manifest::canonicalize_expected_selection_v2(&frozen_selection)?.digest();
+    let current = |request: &VerificationRequest<'_>, grant: &SignerAuthorization, producer| {
+        let verifier = FixtureVerifier(
+            AuthorityProgram {
+                identity: policy.verifier.clone(),
+                artifact: Sha256Digest::hash_content(b"test-verifier"),
+            },
+            AdapterVerification {
+                request: request.identity(),
+                checks: VerificationDimension::ALL
+                    .into_iter()
+                    .map(|dimension| (dimension, VerificationCheck::Passed))
+                    .collect(),
+                authenticated_signing_times: BTreeSet::from([binding.evaluated_at]),
+                signer: Some(grant.signer.clone()),
+                signer_identity_kind: Some(grant.identity_kind),
+                issuer: Some(grant.issuer.clone()),
+                signer_authorization: Some(grant.digest()?),
+                builder: Some(policy.builder.clone()),
+                builder_parameters: policy.builder_parameters.clone(),
+                producer: Some(producer),
+                subject: Some(subject.clone()),
+                grouped_subject: None,
+                selection: Some(selection_digest),
+                material: Some(
+                    request
+                        .originals()
+                        .material
+                        .iter()
+                        .map(|(digest, original)| (*digest, original.role))
+                        .collect(),
+                ),
+                effective_trust: Some(eqm_domain::TrustLevel::SignedCi),
+                source_content: None,
+            },
+        );
+        verify_protected_input(request, &verifier, binding.evaluated_at)
+    };
+    let evidence_report = current(&first, &evidence_grant, policy.producer.clone())?;
+    let release_report = current(&release_request, &release_grant, policy.producer.clone())?;
+    let runtime_report = current(&runtime_request, &runtime_grant, policy.producer.clone())?;
+    let optional_report = current(
+        &optional_request,
+        &runtime_grant,
+        "producer://ci/fixture/optional".parse()?,
+    )?;
+    let inventory_expected = eqm_application::inventory::InventoryExpectation {
+        subject: subject.clone(),
+        target: target.clone(),
+        adapter: eqm_domain::AdapterId::new("adapter.fixture")?,
+        adapter_digest: Sha256Digest::hash_content(b"synthetic locked adapter"),
+    };
+    let inventory_adapter = eqm_domain::AdapterDefinition::new(
+        inventory_expected.adapter.clone(),
+        SelectorText::new("1.0.0")?,
+        "https://example.com/adapter".parse()?,
+        inventory_expected.adapter_digest,
+        Revision::new(1)?,
+        eqm_domain::InventoryCompleteness::Complete,
+        eqm_domain::AdapterLimits::new(
+            eqm_domain::DurationMillis::new(500)?,
+            eqm_domain::PositiveCount::new(4096)?,
+            eqm_domain::PositiveCount::new(8192)?,
+            eqm_domain::PositiveCount::new(5)?,
+            eqm_domain::PositiveCount::new(5)?,
+        )?,
+    )?;
+    let (inventory_digest, inventory_original) = sealed_original(
+        serde_json::json!({
+            "schema": eqm_protocol::INVENTORY_SCHEMA.to_string(),
+            "adapter": inventory_expected.adapter.as_str(),
+            "adapter_digest": inventory_expected.adapter_digest.to_string(),
+            "subject": eqm_protocol::EvidenceSubjectDto::from(subject),
+            "target": target.as_str(),
+            "generated_at": "2026-01-02T03:04:05Z",
+            "completeness": "complete",
+            "entries": [],
+            "diagnostics": [],
+        }),
+        "inventory_digest",
+    )?;
+    let inventory = eqm_runner::validate_inventory_claim(
+        &inventory_adapter,
+        &target,
+        eqm_protocol::InventoryDto::from_json(&inventory_original)?,
+    )?;
+    let inventory_binding = VerificationBinding {
+        object: VerificationObject::Inventory(inventory_digest),
+        ..binding.clone()
+    };
+    let inventory_request = VerificationRequest::for_inventory(
+        originals(&inventory_original),
+        VerificationCoordinates {
+            binding: &inventory_binding,
+            ..coordinates
+        },
+        &policy,
+        &inventory,
+    )?
+    .with_signer_authorization(&inventory_grant)?;
+    let inventory_report = current(
+        &inventory_request,
+        &inventory_grant,
+        policy.producer.clone(),
+    )?;
+    let mut stale_value: serde_json::Value = serde_json::from_slice(&inventory_original)?;
+    stale_value
+        .as_object_mut()
+        .ok_or("inventory object")?
+        .remove("inventory_digest");
+    stale_value["generated_at"] = serde_json::Value::String("2020-01-01T00:00:00Z".to_owned());
+    let (stale_digest, stale_original) = sealed_original(stale_value, "inventory_digest")?;
+    let stale_inventory = eqm_runner::validate_inventory_claim(
+        &inventory_adapter,
+        &target,
+        eqm_protocol::InventoryDto::from_json(&stale_original)?,
+    )?;
+    let stale_binding = VerificationBinding {
+        object: VerificationObject::Inventory(stale_digest),
+        ..binding.clone()
+    };
+    assert!(matches!(
+        VerificationRequest::for_inventory(
+            originals(&stale_original),
+            VerificationCoordinates {
+                binding: &stale_binding,
+                ..coordinates
+            },
+            &policy,
+            &stale_inventory,
+        ),
+        Err(VerificationError::InvalidRequest)
+    ));
+    let inventory_policy = eqm_application::inventory::InventoryPolicy {
+        maximum_age: eqm_domain::DurationMillis::new(1_000)?,
+        future_skew: eqm_domain::DurationMillis::new(1)?,
+        minimum_trust: eqm_domain::TrustLevel::SignedCi,
+        trust_configuration_digest: policy.digest()?.as_digest(),
+    };
+    let mut reencoded_inventory = inventory_original.clone();
+    reencoded_inventory.push(b'\n');
+    for (report, bytes, expected_absence) in [
+        (
+            &inventory_report,
+            inventory_original.as_slice(),
+            eqm_engine::ObservedExposure::False,
+        ),
+        (
+            &inventory_report,
+            reencoded_inventory.as_slice(),
+            eqm_engine::ObservedExposure::Unknown,
+        ),
+        (
+            &release_report,
+            inventory_original.as_slice(),
+            eqm_engine::ObservedExposure::Unknown,
+        ),
+    ] {
+        let facts = eqm_application::inventory::prepare_inventory_facts(
+            Some(&inventory),
+            Some(bytes),
+            Some(&inventory_expected),
+            Some(inventory_policy),
+            binding.evaluated_at,
+            Some(report),
+        );
+        assert_eq!(
+            facts
+                .fact(
+                    &SelectorText::new("route")?,
+                    &SelectorText::new("/missing")?
+                )
+                .0,
+            expected_absence,
+            "{:?}",
+            facts.reasons()
+        );
+    }
+    for report in [&evidence_report, &release_report, &runtime_report] {
+        assert_eq!(
+            report.assessment().status(),
+            VerificationStatus::MeetsMinimum,
+            "{:?}",
+            report.assessment()
+        );
+    }
+    assert_eq!(
+        optional_report.assessment().status(),
+        VerificationStatus::Rejected
+    );
+    let spec = EvidenceSpecId::new("identifier_behavior")?;
+    let receipt = SelectorText::new("receipt.mandatory.inputs")?;
+    let expected = [CompleteCoverageExpectation {
+        structural: coverage_context(&context, &spec),
+        coordinate: key.clone(),
+        identity: identity.digest(),
+        selection: frozen_selection.clone(),
+        subjects: None,
+    }];
+    let deliveries = [CompleteEvidenceDelivery {
+        delivery: AdmittedEvidenceDelivery {
+            admitted: &original,
+            evidence_spec_id: &spec,
+            provenance: &receipt,
+        },
+        coordinate: Some(&key),
+        identity: Some(identity.digest()),
+        subjects: None,
+    }];
+    let campaign = CampaignPolicy {
+        coordinate: key.clone(),
+        identity: identity.digest(),
+        origin: identities.universe().authority_origin(),
+        plan: frozen_selection.source().plan.clone(),
+        eligible: BTreeSet::from([frozen_selection.source().campaign.clone()]),
+        supersessions: BTreeSet::new(),
+    };
+    let required = BTreeMap::from([(
+        key.clone(),
+        BTreeSet::from([release_binding, runtime_binding]),
+    )]);
+    let alternate_evidence_report = current(&second, &evidence_grant, policy.producer.clone())?;
+    for missing in [
+        None,
+        Some(evidence_report.assessment().binding()),
+        Some(release_report.assessment().binding()),
+        Some(runtime_report.assessment().binding()),
+    ] {
+        let mut reports = [
+            &evidence_report,
+            &release_report,
+            &runtime_report,
+            &optional_report,
+        ]
+        .into_iter()
+        .filter(|report| Some(report.assessment().binding()) != missing)
+        .collect::<Vec<_>>();
+        if missing == Some(evidence_report.assessment().binding()) {
+            reports.push(&alternate_evidence_report);
+        }
+        let result = evaluate_admitted_participant_conformance_with_verification(
+            &identities,
+            BTreeMap::from([(
+                key.clone(),
+                AdmittedFacetRequest {
+                    expected: &expected,
+                    deliveries: &deliveries,
+                    campaign: Some(&campaign),
+                    references: None,
+                },
+            )]),
+            binding.evaluated_at,
+            policy.digest()?,
+            AdmittedVerificationInputs {
+                reports: &reports,
+                additional_required: &required,
+                future_skew: None,
+            },
+        )?;
+        let decision = &result.conformance().resolution().decisions()[&key];
+        assert_eq!(decision.verification().len(), 3, "{decision:?}");
+        for assessment in decision.verification() {
+            if Some(assessment.binding()) == missing {
+                assert!(
+                    assessment
+                        .reasons()
+                        .contains(&VerificationReason::MissingFacts)
+                );
+                assert_eq!(assessment.status(), VerificationStatus::Unknown);
+            } else {
+                assert_eq!(assessment.status(), VerificationStatus::MeetsMinimum);
+            }
+        }
+        assert_eq!(
+            result.optional_verification(),
+            &[optional_report.assessment().clone()]
+        );
+        if missing.is_some() {
+            assert_ne!(decision.provisional(), eqm_engine::FacetStatus::Satisfied);
+        }
+    }
     Ok(())
 }
 
