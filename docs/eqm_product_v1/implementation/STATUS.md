@@ -422,7 +422,10 @@ rechecks under the recorded evaluator and time. See the [S138 report](reports/S1
 S139 qualified separate current acceptance with protected freshness,
 trust, policy, and exact release checks. See the [S139 report](reports/S139.md).
 
-There are 139 numbered local acceptances. S140–S211 remain (72 steps). The owner approved the two real product
+S140 qualified coherent scope, explanation, evidence, inventory, waiver,
+and summary views over immutable decisions. See the [S140 report](reports/S140.md).
+
+There are 140 numbered local acceptances. S141–S211 remain (71 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

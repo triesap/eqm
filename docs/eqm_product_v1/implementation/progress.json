@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S140",
+ "next_step": "S141",
  "implementation": "in_progress",
- "local_verification": "S139 accepted. Native macOS arm64 separate protected current acceptance, full standard gate and independent review passed. 139 numbered steps accepted.",
+ "local_verification": "S140 accepted. Native macOS arm64 shared immutable decision query views, full standard gate and independent review passed. 140 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2863,7 +2863,7 @@
   {
    "id": "S139",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "f189900ebd80b289ab37b592b63333ce7d0cc15c",
    "report": "implementation/reports/S139.md",
    "verification": ["protected current acceptance uses required obligation freshness and exact release verification binding", "a complete cohort passes; expiry, revocation, changed trust, stronger policy and foreign release binding fail while archive bytes reproduce", "native owning application and engine, standard, package structure and independent source and evidence gates passed"],
    "baseline_exceptions": [],
@@ -2871,11 +2871,12 @@
   },
   {
    "id": "S140",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S140.md",
+   "verification": ["same immutable snapshot identity, original scope and totals across query variants and live/archive parity", "preserved evaluator authority, every finding, rejection provenance, inventory/runtime exposure details and waiver outcomes without recalculation", "native application and protocol owning, standard, package structure and independent source and evidence gates passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S141",
@@ -3769,7 +3770,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S139 accepted. S140 pending.",
+ "planning_status": "DEV-037 product scope approved. S140 accepted. S141 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3876,10 +3877,10 @@
    "first_step": "S132",
    "last_step": "S143",
    "status": "in_progress",
-   "completed_steps": 8,
+   "completed_steps": 9,
    "total_steps": 12,
-   "accepted_steps": 8,
-   "next_step": "S140"
+   "accepted_steps": 9,
+   "next_step": "S141"
   },
   {
    "id": "EQM-P10",
@@ -4144,7 +4145,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S140",
+ "next_checkpoint": "S141",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5248,7 +5249,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S140",
+ "first_unfinished_original_step": "S141",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

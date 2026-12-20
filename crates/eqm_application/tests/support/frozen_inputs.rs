@@ -5,6 +5,7 @@ use eqm_application::evaluation::{
     prepare_frozen_participant_inputs, recheck_historical_decision_receipt,
     replay_historical_decision,
 };
+use eqm_application::query::PreparedDecisionQuery;
 use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
     open_read_only_store,
@@ -351,6 +352,25 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
                     .ok_or("snapshot facets")?
                     .iter()
                     .any(|facet| facet["waiver"]["applied"].is_string())
+            );
+            let views = PreparedDecisionQuery::from_snapshot(&snapshot)?;
+            let waiver = views.waivers();
+            assert_eq!(waiver.context.snapshot, snapshot.digest().to_string());
+            let applied = waiver
+                .result
+                .iter()
+                .find(|item| item.assessment["waiver"]["applied"].is_string());
+            assert!(
+                applied
+                    .is_some_and(|item| item.state == eqm_protocol::DecisionFacetStateV2::Waived)
+            );
+            assert!(
+                views
+                    .findings()
+                    .result
+                    .obligations
+                    .iter()
+                    .any(|item| item.state == eqm_protocol::DecisionFacetStateV2::Waived)
             );
         }
         return Ok(());
@@ -885,6 +905,80 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     )?;
     assert_eq!(permuted.digest(), retry_snapshot.digest());
     assert_eq!(permuted.bytes(), retry_snapshot.bytes());
+    let view_verifier_calls = fixture.verifier_calls.get();
+    let views = PreparedDecisionQuery::from_snapshot(&retry_snapshot)?;
+    let scope = views.scope();
+    let obligations = views.obligations();
+    let findings = views.findings();
+    let provenance = views.provenance();
+    let summary = views.summary();
+    let inventory = views.inventory_and_exposure();
+    let waivers = views.waivers();
+    for context in [
+        obligations.context,
+        findings.context,
+        provenance.context,
+        summary.context,
+        inventory.context,
+        waivers.context,
+    ] {
+        assert!(std::ptr::eq(context, scope.context));
+    }
+    assert_eq!(scope.context.snapshot, retry_snapshot.digest().to_string());
+    assert_eq!(
+        scope.context.denominator.required.get() as usize,
+        obligations.result.len()
+    );
+    let obligation = fixture.identities.identities()[coordinate]
+        .digest()
+        .as_digest();
+    let explained = views.explain(obligation);
+    assert!(std::ptr::eq(explained.context, scope.context));
+    let explained = explained.result.ok_or("exact retry explanation")?;
+    assert_eq!(explained.state, eqm_protocol::DecisionFacetStateV2::Unknown);
+    assert!(
+        findings
+            .result
+            .obligations
+            .iter()
+            .any(|finding| std::ptr::eq(*finding, explained))
+    );
+    assert!(
+        provenance
+            .result
+            .obligations
+            .iter()
+            .any(|item| std::ptr::eq(*item, explained))
+    );
+    let case_history = &explained.assessment["campaign"]["retry_history"]["cases"][0];
+    assert_eq!(case_history["attempts"].as_array().map(Vec::len), Some(2));
+    assert!(
+        explained.assessment["campaign"]["deliveries"]
+            .as_array()
+            .is_some_and(|deliveries| deliveries
+                .iter()
+                .any(|item| item["provenance"].is_string() && item["raw"].is_string()))
+    );
+    assert!(
+        explained.assessment["reasons"]
+            .as_array()
+            .is_some_and(|reasons| {
+                reasons
+                    .iter()
+                    .any(|reason| reason["kind"] == "outcome" && reason["state"] == "unstable")
+            })
+    );
+    assert_eq!(
+        summary
+            .result
+            .counts
+            .values()
+            .map(|count| count.get())
+            .sum::<u64>(),
+        scope.context.denominator.required.get()
+    );
+    assert_eq!(fixture.verifier_calls.get(), view_verifier_calls);
+    assert_eq!(acquisition.0.get(), 1);
     assert!(
         unstable.conformance().resolution().decisions()[coordinate]
             .reasons()
@@ -1014,6 +1108,29 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert!(archived_inputs.get("outcome").is_none());
     assert_eq!(archived_inputs["scope"], record["scope"]);
     assert_eq!(archived_inputs["inputs"], record["inputs"]);
+    let archived_views = PreparedDecisionQuery::from_archive(&opened)?;
+    let original_views = PreparedDecisionQuery::from_snapshot(&original_snapshot)?;
+    let invocation = serde_json::to_value(archived_views.provenance().result.invocation)?;
+    for field in [
+        "evaluator",
+        "authority",
+        "trust_configuration",
+        "future_skew_ms",
+    ] {
+        assert_eq!(invocation[field], record[field]);
+    }
+    assert_eq!(
+        serde_json::to_vec(&archived_views.scope())?,
+        serde_json::to_vec(&original_views.scope())?
+    );
+    assert_eq!(
+        serde_json::to_vec(&archived_views.provenance())?,
+        serde_json::to_vec(&original_views.provenance())?
+    );
+    assert_eq!(
+        serde_json::to_vec(&archived_views.summary())?,
+        serde_json::to_vec(&original_views.summary())?
+    );
     let archived_request = || -> Result<_, Box<dyn Error>> {
         let mut archived_request = request()?;
         archived_request.verification = &full_verification;
@@ -1242,6 +1359,101 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         ))
     ));
     assert_eq!(frozen.supporting()[0].bytes(), fixture.runtime.1);
+    let rejected_case = eqm_domain::LogicalCaseId::new("case.unselected_fixture")?;
+    let rejected_attempt = eqm_domain::AttemptId::new("attempt.unselected_fixture")?;
+    let rejected_lineage =
+        eqm_domain::EvidenceLineage::from_parts(eqm_domain::EvidenceLineageParts {
+            plan: Some(first_lineage.plan().clone()),
+            campaign: Some(first_lineage.campaign().clone()),
+            run: Some(first_lineage.run().clone()),
+            logical_case: Some(rejected_case.clone()),
+            attempt: Some(rejected_attempt.clone()),
+        })?;
+    let rejected_execution = eqm_domain::EvidenceExecution::new(
+        rejected_lineage.run().clone(),
+        rejected_case,
+        vec![rejected_attempt],
+    )?;
+    let mut rejected_record = original.record().clone();
+    let EvidencePayloadV2Dto::Test { execution } = &mut rejected_record.payload else {
+        return Err("fixture executable evidence".into());
+    };
+    execution.attempts[0].message = Some("unselected fixture case".to_owned());
+    let rejected_record = super::seal(rejected_record)?;
+    let rejected = eqm_application::admit_evidence_bytes(
+        rejected_record.raw_bytes(),
+        &rejected_lineage,
+        &rejected_execution,
+        fixture.context,
+    )?;
+    let rejected_original = install(&store, rejected.raw_bytes())?;
+    writer.commit_original(&rejected_original, &rejected)?;
+    let captured_rejections = writer.freeze_evaluation_inputs(request()?)?;
+    let mut extra = both_deliveries[0];
+    extra.delivery.admitted = fixture.reencoded;
+    let mut rejected_delivery = both_deliveries[0];
+    rejected_delivery.delivery.admitted = &rejected;
+    let rejected_deliveries = [
+        both_deliveries[0],
+        both_deliveries[1],
+        extra,
+        rejected_delivery,
+    ];
+    let mut rejection_requests = facets();
+    rejection_requests.insert(
+        coordinate.clone(),
+        Some(AdmittedFacetRequest {
+            deliveries: &rejected_deliveries,
+            ..facet()
+        }),
+    );
+    let with_rejections = evaluate_decision_snapshot(
+        fixture.graph,
+        prepare_frozen_participant_inputs(
+            &captured_rejections,
+            rejection_requests,
+            trust,
+            verification(&reports),
+        )?,
+        None,
+    )?;
+    let rejections = PreparedDecisionQuery::from_snapshot(&with_rejections)?;
+    let explanation = rejections
+        .explain(obligation)
+        .result
+        .ok_or("rejection explanation")?;
+    let campaign = &explanation.assessment["campaign"];
+    let semantic = rejected.semantic_identity().to_string();
+    let raw = rejected.raw_identity().to_string();
+    let source_report = campaign["matching"]
+        .as_array()
+        .ok_or("campaign matching")?
+        .iter()
+        .find(|source| {
+            source["rejected"].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["result"] == semantic
+                        && entry["axes"].as_array().is_some_and(|axes| {
+                            axes.iter().any(|axis| axis["kind"] == "logical_case")
+                        })
+                })
+            })
+        })
+        .ok_or("saved rejection source and axes")?;
+    assert_eq!(
+        source_report["source"]["specification"],
+        rejected_delivery.delivery.evidence_spec_id.as_str()
+    );
+    let raw_provenance = campaign["deliveries"]
+        .as_array()
+        .ok_or("campaign deliveries")?
+        .iter()
+        .find(|delivery| delivery["raw"] == raw && delivery["semantic"] == semantic)
+        .ok_or("saved rejected original provenance")?;
+    assert_eq!(
+        raw_provenance["provenance"],
+        rejected_delivery.delivery.provenance.as_str()
+    );
     let fixture_connection =
         rusqlite::Connection::open(repository.join(".eqm/store/index/evidence.sqlite3"))?;
     assert_eq!(

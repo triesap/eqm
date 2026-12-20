@@ -8,6 +8,7 @@ mod admission;
 mod attestation;
 mod bounded_json;
 mod canonical;
+mod decision_query;
 mod evidence;
 pub mod query_v2;
 mod records;
@@ -27,6 +28,11 @@ pub use admission::{
 pub use bounded_json::{BoundedJsonError, to_bounded_json, to_bounded_pretty_json};
 pub use canonical::{
     CanonicalCollectionError, CanonicalSet, canonical_member_bytes, is_authored_nfc,
+};
+pub use decision_query::{
+    DecisionAuthorityV2, DecisionEvaluatorV2, DecisionExplanation, DecisionFacetStateV2,
+    DecisionFindings, DecisionInvocationV2, DecisionProvenance, DecisionQueryContextV2,
+    DecisionQueryViewV2, DecisionSummary,
 };
 pub use strict::{
     MAX_JSON_BYTES, StrictJsonError, from_slice as strict_from_slice,

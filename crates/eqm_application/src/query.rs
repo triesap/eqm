@@ -14,6 +14,20 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod decisions;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use decisions::{
+    DecisionExplanation, DecisionFindings, DecisionProvenance, DecisionQueryError, DecisionSummary,
+    PreparedDecisionQuery,
+};
+
 /// A projection failure keeps the complete query unavailable, never truncated.
 #[derive(Debug)]
 pub enum QueryPreparationError {
