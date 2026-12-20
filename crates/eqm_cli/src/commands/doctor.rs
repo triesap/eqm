@@ -4,7 +4,6 @@ use super::CommandExecution;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_domain::{RepoPath, UtcInstant};
 use eqm_manifest::{load_lockfile, select_workspace_config};
 use eqm_protocol::{
@@ -15,7 +14,6 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
-use std::time::SystemTime;
 
 /// Inspects readiness without spawning runners, adapters, package tools, or VCS commands.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -260,8 +258,7 @@ fn ignored_scan_path(path: &Path) -> bool {
 }
 
 fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    Ok(value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?)
+    Ok(eqm_application::host_evaluation_second()?)
 }
 
 #[cfg(test)]

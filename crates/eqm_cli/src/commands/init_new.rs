@@ -4,7 +4,6 @@ use super::CommandExecution;
 use crate::cli::{CommandName, ParsedCli};
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_domain::{
     BindingId, CapabilityId, FragmentId, JourneyId, PolicyId, ProfileId, RepoPath, RunnerId,
     SchemaKind, SchemaUri, Sha256Digest, SurfaceId, UtcInstant, WaiverId,
@@ -19,7 +18,6 @@ use std::error::Error;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 const WORKSPACE: &str = "schema = \"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/manifest/workspace.schema.json\"\ncontract_sources = [\"eqm/contracts/**/*.toml\"]\nbinding_sources = [\"eqm/bindings/**/*.toml\"]\npolicy_sources = [\"eqm/policies/**/*.toml\"]\nprofile_sources = [\"eqm/profiles/**/*.toml\"]\nrunner_sources = [\"eqm/runners/**/*.toml\"]\nwaiver_sources = [\"eqm/waivers/**/*.toml\"]\n";
 const LOCK: &str = "schema = \"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/manifest/lock.schema.json\"\nversion = 1\n";
@@ -327,8 +325,7 @@ fn flag(parsed: &ParsedCli, name: &str) -> bool {
 }
 
 fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    Ok(value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?)
+    Ok(eqm_application::host_evaluation_second()?)
 }
 
 #[cfg(test)]

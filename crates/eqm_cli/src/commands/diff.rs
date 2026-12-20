@@ -4,8 +4,7 @@ use super::CommandExecution;
 use crate::cli::{CommandName, GlobalOptions, ParsedCli};
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
-use eqm_domain::{Revision, UtcInstant};
+use eqm_domain::Revision;
 use eqm_engine::{
     SemanticChangeKind, SemanticCoordinate, SemanticFieldClass, SemanticProjection, SemanticValue,
     classify_diffs,
@@ -23,7 +22,6 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
 
 /// Compares exact prepared semantic graphs without evaluating or executing product code.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -302,8 +300,7 @@ fn option_value<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
 }
 
 fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    let instant: UtcInstant = value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?;
+    let instant = eqm_application::host_evaluation_second()?;
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),

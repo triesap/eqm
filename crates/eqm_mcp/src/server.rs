@@ -4,14 +4,12 @@ use crate::{
     McpReadToolHandler, McpResourceUri, PreparedMcpSession, call_read_tool, call_verify_tool,
     list_resources, read_resource, read_tool_schemas, verify_tool_schema,
 };
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_domain::Sha256Digest;
 use eqm_domain::UtcInstant;
 use serde_json::{Map, Value, json};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::io::{BufRead, Write};
-use std::time::SystemTime;
 
 /// The sole supported v1 MCP protocol revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -287,11 +285,9 @@ fn write_response(output: &mut impl Write, response: Value) -> Result<(), McpSer
 }
 
 fn evaluated_at() -> Result<UtcInstant, McpServerError> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    value
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
-        .parse()
-        .map_err(|_| McpServerError::Protocol)
+    let instant = UtcInstant::from_system_time(std::time::SystemTime::now())
+        .map_err(|_| McpServerError::Protocol)?;
+    UtcInstant::from_unix_parts(instant.unix_seconds(), 0).map_err(|_| McpServerError::Protocol)
 }
 
 /// Stdio transport or frame-construction failure.

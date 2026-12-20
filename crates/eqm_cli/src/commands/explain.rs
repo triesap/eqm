@@ -3,14 +3,12 @@
 use super::CommandExecution;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_domain::{DiagnosticCode, UtcInstant};
 use eqm_engine::explain_diagnostic;
 use eqm_protocol::{
     CommandIdentity, EvaluationModeDto, ExplainResultDto, InvocationContextDto, ReportEnvelope,
 };
 use std::error::Error;
-use std::time::SystemTime;
 
 /// Explains one exact allocated and registered diagnostic code.
 pub fn execute(parsed: ParsedCli) -> Result<CommandExecution, Box<dyn Error>> {
@@ -67,8 +65,7 @@ pub fn execute(parsed: ParsedCli) -> Result<CommandExecution, Box<dyn Error>> {
 }
 
 fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    Ok(value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?)
+    Ok(eqm_application::host_evaluation_second()?)
 }
 
 #[cfg(test)]

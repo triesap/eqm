@@ -4,8 +4,7 @@ use super::{CommandExecution, source_location};
 use crate::cli::ParsedCli;
 use crate::renderer::{OutputPayload, bounded_human_json};
 use crate::session::{PreparedSession, SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
-use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
+use eqm_domain::{Diagnostic, DiagnosticCode, Severity};
 use eqm_engine::diagnostic_registry;
 use eqm_manifest::{
     project_binding, project_capability, project_fragment, project_journey, project_policy,
@@ -18,7 +17,6 @@ use eqm_protocol::{
 use serde_json::Value;
 use std::error::Error;
 use std::path::Path;
-use std::time::SystemTime;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Match {
@@ -215,8 +213,7 @@ fn unresolved(
 }
 
 fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    let instant: UtcInstant = value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?;
+    let instant = eqm_application::host_evaluation_second()?;
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),

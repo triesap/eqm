@@ -1,9 +1,11 @@
 //! Canonical UTC, calendar-date, and duration primitives.
 
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use jiff::SignedDuration;
+use jiff::civil::{Date, DateTime, datetime};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
+use std::time::SystemTime;
 
 /// The exact ECMA regex for a canonical v2 UTC instant spelling.
 ///
@@ -30,25 +32,25 @@ pub const V2_UTC_PATTERN: &str = concat!(
 /// outside 0001-9999, offsets, a missing `Z` and redundant fractional forms.
 /// It never changes the retained v1 [`UtcInstant`] parser.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct UtcInstantV2(DateTime<Utc>);
+pub struct UtcInstantV2(UtcInstant);
 
 impl UtcInstantV2 {
     /// Returns whole Unix seconds when representable.
     #[must_use]
     pub const fn unix_seconds(self) -> i64 {
-        self.0.timestamp()
+        self.0.unix_seconds()
     }
 
     /// Returns the nanosecond component.
     #[must_use]
     pub const fn subsec_nanos(self) -> u32 {
-        self.0.timestamp_subsec_nanos()
+        self.0.subsec_nanos()
     }
 }
 
 impl Display for UtcInstantV2 {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+        Display::fmt(&self.0, formatter)
     }
 }
 
@@ -83,44 +85,93 @@ impl FromStr for UtcInstantV2 {
         {
             return Err(TimeParseError::NonCanonicalInstant);
         }
-        let parsed = DateTime::parse_from_rfc3339(value)
-            .map_err(|_| TimeParseError::InvalidInstant)?
-            .with_timezone(&Utc);
-        let instant = Self(parsed);
-        if instant.to_string() != value {
-            return Err(TimeParseError::NonCanonicalInstant);
-        }
-        Ok(instant)
+        value.parse().map(Self)
     }
 }
 
 /// A canonical UTC instant with nanosecond precision.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct UtcInstant(DateTime<Utc>);
+pub struct UtcInstant {
+    seconds: i64,
+    nanos: u32,
+    civil: DateTime,
+}
+
+const UNIX_EPOCH: DateTime = datetime(1970, 1, 1, 0, 0, 0, 0);
+const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
 impl UtcInstant {
+    /// Converts an explicit system time without reading the clock.
+    pub fn from_system_time(value: SystemTime) -> Result<Self, TimeParseError> {
+        let elapsed = match value.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(duration) => SignedDuration::try_from(duration),
+            Err(error) => SignedDuration::try_from(error.duration()).map(|duration| -duration),
+        }
+        .map_err(|_| TimeParseError::InvalidInstant)?;
+        let nanos = elapsed.subsec_nanos();
+        let seconds = elapsed.as_secs() - i64::from(nanos < 0);
+        Self::from_unix_parts(seconds, nanos.rem_euclid(NANOS_PER_SECOND as i32) as u32)
+    }
+
+    /// Constructs a representable UTC instant from Unix seconds and ordinary nanoseconds.
+    pub fn from_unix_parts(seconds: i64, nanos: u32) -> Result<Self, TimeParseError> {
+        if nanos >= NANOS_PER_SECOND {
+            return Err(TimeParseError::InvalidInstant);
+        }
+        let civil = UNIX_EPOCH
+            .checked_add(SignedDuration::from_secs(seconds))
+            .and_then(|civil| civil.with().subsec_nanosecond(nanos as i32).build())
+            .map_err(|_| TimeParseError::InvalidInstant)?;
+        if civil.year() < 0 {
+            return Err(TimeParseError::InvalidInstant);
+        }
+        Ok(Self {
+            seconds,
+            nanos,
+            civil,
+        })
+    }
+
     /// Returns the calendar date at this exact UTC instant.
     #[must_use]
     pub fn calendar_date(self) -> CalendarDate {
-        CalendarDate(self.0.date_naive())
+        CalendarDate(self.civil.date())
     }
 
     /// Returns whole Unix seconds when representable.
     #[must_use]
     pub const fn unix_seconds(self) -> i64 {
-        self.0.timestamp()
+        self.seconds
     }
 
     /// Returns the nanosecond component.
     #[must_use]
     pub const fn subsec_nanos(self) -> u32 {
-        self.0.timestamp_subsec_nanos()
+        self.nanos
     }
 }
 
 impl Display for UtcInstant {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+        let leap = self.nanos >= NANOS_PER_SECOND;
+        let second = if leap { 60 } else { self.civil.second() };
+        write!(
+            formatter,
+            "{}T{:02}:{:02}:{second:02}",
+            self.civil.date(),
+            self.civil.hour(),
+            self.civil.minute(),
+        )?;
+        let fraction = self.nanos % NANOS_PER_SECOND;
+        match fraction {
+            0 => {}
+            value if value.is_multiple_of(1_000_000) => {
+                write!(formatter, ".{:03}", value / 1_000_000)?
+            }
+            value if value.is_multiple_of(1_000) => write!(formatter, ".{:06}", value / 1_000)?,
+            value => write!(formatter, ".{value:09}")?,
+        }
+        formatter.write_str("Z")
     }
 }
 
@@ -128,13 +179,42 @@ impl FromStr for UtcInstant {
     type Err = TimeParseError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if !value.ends_with('Z') {
+        let Some(civil_text) = value.strip_suffix('Z') else {
             return Err(TimeParseError::NonUtcInstant);
+        };
+        if civil_text.len() < 19
+            || !civil_text.is_ascii()
+            || !civil_text.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+            || civil_text.as_bytes()[4] != b'-'
+            || civil_text.as_bytes()[7] != b'-'
+            || !matches!(civil_text.as_bytes()[10], b'T' | b't' | b' ')
+            || civil_text.as_bytes()[13] != b':'
+            || civil_text.as_bytes()[16] != b':'
+            || (civil_text.len() > 19
+                && (civil_text.len() == 20
+                    || civil_text.as_bytes()[19] != b'.'
+                    || !civil_text.as_bytes()[20..].iter().all(u8::is_ascii_digit)))
+        {
+            return Err(TimeParseError::InvalidInstant);
         }
-        let parsed = DateTime::parse_from_rfc3339(value)
-            .map_err(|_| TimeParseError::InvalidInstant)?
-            .with_timezone(&Utc);
-        let instant = Self(parsed);
+        // Preserve the v1 leap-second representation and the historical
+        // treatment of excess fractional digits as a noncanonical spelling.
+        let leap = &civil_text[17..19] == "60";
+        let civil_text = &civil_text[..civil_text.len().min(29)];
+        let civil: DateTime = if leap {
+            format!("{}59{}", &civil_text[..17], &civil_text[19..]).parse()
+        } else {
+            civil_text.parse()
+        }
+        .map_err(|_| TimeParseError::InvalidInstant)?;
+        let duration = UNIX_EPOCH.duration_until(civil);
+        let seconds = duration.as_secs() - i64::from(duration.subsec_nanos() < 0);
+        let nanos = civil.subsec_nanosecond() as u32 + u32::from(leap) * NANOS_PER_SECOND;
+        let instant = Self {
+            seconds,
+            nanos,
+            civil,
+        };
         if instant.to_string() != value {
             return Err(TimeParseError::NonCanonicalInstant);
         }
@@ -144,11 +224,11 @@ impl FromStr for UtcInstant {
 
 /// A Gregorian calendar date in exact `YYYY-MM-DD` form.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct CalendarDate(NaiveDate);
+pub struct CalendarDate(Date);
 
 impl Display for CalendarDate {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0.format("%Y-%m-%d"))
+        Display::fmt(&self.0, formatter)
     }
 }
 
@@ -156,7 +236,7 @@ impl CalendarDate {
     /// Returns the nonnegative whole-day distance to a later or equal date.
     #[must_use]
     pub fn days_until(self, later: Self) -> Option<u64> {
-        u64::try_from((later.0 - self.0).num_days()).ok()
+        u64::try_from(self.0.duration_until(later.0).as_secs() / 86_400).ok()
     }
 }
 
@@ -167,8 +247,7 @@ impl FromStr for CalendarDate {
         if value.len() != 10 || !value.is_ascii() {
             return Err(TimeParseError::InvalidDate);
         }
-        let parsed = NaiveDate::parse_from_str(value, "%Y-%m-%d")
-            .map_err(|_| TimeParseError::InvalidDate)?;
+        let parsed = value.parse().map_err(|_| TimeParseError::InvalidDate)?;
         let date = Self(parsed);
         if date.to_string() != value || value.starts_with("0000") {
             return Err(TimeParseError::InvalidDate);
@@ -271,6 +350,36 @@ mod tests {
         assert_eq!(first.to_string(), "2026-08-07T12:00:00Z");
         assert_eq!(fractional.subsec_nanos(), 123_456_789);
         assert!(first < fractional && fractional < later);
+        Ok(())
+    }
+
+    #[test]
+    fn historical_utc_round_trips_leap_and_pre_epoch_values() -> Result<(), TimeParseError> {
+        let before_epoch: UtcInstant = "1969-12-31T23:59:59.999999999Z".parse()?;
+        assert_eq!(before_epoch.unix_seconds(), -1);
+        assert_eq!(before_epoch.subsec_nanos(), 999_999_999);
+        assert_eq!(
+            UtcInstant::from_system_time(
+                SystemTime::UNIX_EPOCH - std::time::Duration::from_nanos(1)
+            )?,
+            before_epoch
+        );
+        let base: UtcInstant = "2016-12-31T23:59:59.999999999Z".parse()?;
+        let leap: UtcInstant = "2016-12-31T23:59:60.001Z".parse()?;
+        let next: UtcInstant = "2017-01-01T00:00:00Z".parse()?;
+        assert!(base < leap && leap < next);
+        assert_eq!(base.unix_seconds(), leap.unix_seconds());
+        assert_eq!(leap.subsec_nanos(), 1_001_000_000);
+        assert_eq!(leap.to_string(), "2016-12-31T23:59:60.001Z");
+        assert_eq!(
+            "0000-01-01T00:00:00Z".parse::<UtcInstant>()?.to_string(),
+            "0000-01-01T00:00:00Z"
+        );
+        let final_day = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(253_402_214_400);
+        assert_eq!(
+            UtcInstant::from_system_time(final_day)?.to_string(),
+            "9999-12-31T00:00:00Z"
+        );
         Ok(())
     }
 

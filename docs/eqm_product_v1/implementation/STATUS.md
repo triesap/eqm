@@ -361,7 +361,10 @@ S120 qualified structured verifier conclusions, exact request and subject
 binding, and refusal to infer missing conclusions from a trust claim.
 See the [S120 report](reports/S120.md).
 
-There are 120 numbered local acceptances. S121–S211 remain (91 steps). The owner approved the two real product
+S121 qualified the pinned offline Sigstore backend and the dependency
+and timestamp compatibility checks. See the [S121 report](reports/S121.md).
+
+There are 121 numbered local acceptances. S122–S211 remain (90 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

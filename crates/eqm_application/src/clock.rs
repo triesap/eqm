@@ -39,15 +39,17 @@ pub fn host_evaluation_time() -> Result<UtcInstant, ClockError> {
     canonical_instant(SystemTime::now())
 }
 
+/// Captures host time at whole-second precision for the historical transports.
+pub fn host_evaluation_second() -> Result<UtcInstant, ClockError> {
+    let instant = host_evaluation_time()?;
+    UtcInstant::from_unix_parts(instant.unix_seconds(), 0).map_err(ClockError::from)
+}
+
 /// Converts a system time into the canonical UTC instant without losing
 /// subsecond precision. AutoSi preserves nanosecond precision (0/3/6/9
 /// fractional digits), matching the canonical `UtcInstant` representation.
 fn canonical_instant(value: SystemTime) -> Result<UtcInstant, ClockError> {
-    let value: chrono::DateTime<chrono::Utc> = value.into();
-    value
-        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
-        .parse()
-        .map_err(ClockError::from)
+    UtcInstant::from_system_time(value).map_err(ClockError::from)
 }
 
 #[cfg(test)]

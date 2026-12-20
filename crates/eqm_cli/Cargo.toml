@@ -14,7 +14,6 @@ rust-version.workspace = true
 description = "Deterministic product conformance and equivalence CLI"
 
 [dependencies]
-chrono.workspace = true
 ctrlc.workspace = true
 eqm_application.workspace = true
 eqm_domain.workspace = true

@@ -4,7 +4,6 @@ use super::CommandExecution;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
 use eqm_engine::diagnostic_registry;
 use eqm_protocol::{
@@ -15,7 +14,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
-use std::time::SystemTime;
 
 /// Runs validation without executing adapters/runners or writing state.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -118,8 +116,7 @@ fn context(
 }
 
 fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    Ok(value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?)
+    Ok(eqm_application::host_evaluation_second()?)
 }
 
 fn count(value: usize) -> Result<u64, std::num::TryFromIntError> {

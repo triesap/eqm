@@ -5,12 +5,14 @@
 //! trust, and a stored receipt stays a claim until it is verified again.
 
 mod adapter;
+mod sigstore;
 
 pub use adapter::{
     AdapterVerification, EvidenceVerifier, VerificationCoordinates, VerificationError,
     VerificationMaterial, VerificationMaterialRole, VerificationOriginals, VerificationPolicy,
     VerificationReport, VerificationRequest, verify_protected_input,
 };
+pub use sigstore::{SigstoreBundleVerifier, SigstoreVerificationError};
 
 use crate::{PreparedObligationIdentities, PreparedObligations};
 use eqm_domain::Sha256Digest;

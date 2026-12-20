@@ -4,8 +4,7 @@ use super::{CommandExecution, source_location};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
-use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
+use eqm_domain::{Diagnostic, DiagnosticCode, Severity};
 use eqm_engine::diagnostic_registry;
 use eqm_protocol::{
     CommandIdentity, DiagnosticDto, EvaluationModeDto, InvocationContextDto, LocateResultDto,
@@ -15,7 +14,6 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::Path;
-use std::time::SystemTime;
 
 /// Locates all declarations for one unit and an optional exact target.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -146,8 +144,7 @@ fn option_value<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
 }
 
 fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    let instant: UtcInstant = value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?;
+    let instant = eqm_application::host_evaluation_second()?;
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),

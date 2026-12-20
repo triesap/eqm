@@ -4,7 +4,6 @@ use super::{CommandExecution, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_application::acquisition::{
     AcquisitionBackend, AcquisitionError, AcquisitionEvent, AcquisitionResultBudget,
     AcquisitionRunKey, AcquisitionTerminal, LocalPlanApproval, dispatch_acquisition,
@@ -33,7 +32,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 /// Executes selected executable evidence specifications or reports a dry-run plan.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -868,8 +866,7 @@ fn option<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
 }
 
 fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    Ok(value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?)
+    Ok(eqm_application::host_evaluation_second()?)
 }
 
 fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {

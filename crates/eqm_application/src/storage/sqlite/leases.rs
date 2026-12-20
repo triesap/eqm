@@ -94,12 +94,7 @@ impl EpochMark {
             .ok()
             .filter(|nanos| *nanos < 1_000_000_000)
             .ok_or(LeaseError::InvalidStoredLease)?;
-        let instant = chrono::DateTime::from_timestamp(seconds, nanos)
-            .ok_or(LeaseError::InvalidStoredLease)?;
-        instant
-            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
-            .parse::<UtcInstant>()
-            .map_err(|_| LeaseError::InvalidStoredLease)?;
+        UtcInstant::from_unix_parts(seconds, nanos).map_err(|_| LeaseError::InvalidStoredLease)?;
         Ok(Self { seconds, nanos })
     }
 

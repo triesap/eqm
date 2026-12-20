@@ -4,12 +4,11 @@ use super::CommandExecution;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_application::acquisition::{DiscoveryExecutionError, execute_discovery};
 use eqm_application::source::inspect_development_identity;
 use eqm_domain::{
     AdapterDefinition, AdapterId, AdapterLimits, Diagnostic, DiagnosticCode, DurationMillis,
-    InventoryCompleteness, PositiveCount, Severity, Sha256Digest, TargetId, UtcInstant,
+    InventoryCompleteness, PositiveCount, Severity, Sha256Digest, TargetId,
 };
 use eqm_protocol::{
     ADAPTER_REQUEST_SCHEMA, AdapterLimitsDto, AdapterOperationDto, CommandIdentity, DiagnosticDto,
@@ -19,7 +18,6 @@ use eqm_protocol::{
 use eqm_runner::{AdapterExecutionAuthority, CancellationToken, validate_inventory_response};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 const TIMEOUT_MS: u64 = 30_000;
 const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
@@ -326,8 +324,7 @@ fn option<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
 }
 
 fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    let instant: UtcInstant = value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?;
+    let instant = eqm_application::host_evaluation_second()?;
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),

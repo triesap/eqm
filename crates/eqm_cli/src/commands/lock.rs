@@ -4,7 +4,6 @@ use super::{CommandExecution, attest};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_domain::{
     AdapterId, FragmentId, RepoPath, Revision, SelectorText, Sha256Digest, SourceCommit, UtcInstant,
 };
@@ -18,7 +17,6 @@ use std::error::Error;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::time::SystemTime;
 
 #[derive(Clone)]
 struct ImportPin {
@@ -321,8 +319,7 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
 }
 
 fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    Ok(value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?)
+    Ok(eqm_application::host_evaluation_second()?)
 }
 
 #[cfg(test)]

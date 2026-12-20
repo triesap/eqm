@@ -4,8 +4,7 @@ use super::{CommandExecution, diff, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
-use eqm_domain::{RepoPath, TargetId, UnitId, UtcInstant};
+use eqm_domain::{RepoPath, TargetId, UnitId};
 use eqm_engine::{AffectedIndexes, ChangedFile, analyze_affected_set, classify_diffs};
 use eqm_protocol::{
     AffectedResultDto, CommandIdentity, EvaluationModeDto, InvocationContextDto, ReportEnvelope,
@@ -14,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::Path;
 use std::process::Command;
-use std::time::SystemTime;
 
 /// Computes an exact or conservative affected set without executing product code.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -203,8 +201,7 @@ fn option_values(parsed: &ParsedCli, name: &str) -> BTreeSet<String> {
 }
 
 fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    let instant: UtcInstant = value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?;
+    let instant = eqm_application::host_evaluation_second()?;
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),

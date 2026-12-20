@@ -5,9 +5,8 @@ use super::evaluation;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_application::prepare_structural_observations;
-use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
+use eqm_domain::{Diagnostic, DiagnosticCode, Severity};
 use eqm_engine::{ScopeSubject, StructureFindingKind, diagnostic_registry};
 use eqm_protocol::{
     CheckResultDto, CommandIdentity, DiagnosticDto, EvaluationModeDto, FacetStatusDto, FindingDto,
@@ -16,7 +15,6 @@ use eqm_protocol::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::Path;
-use std::time::SystemTime;
 
 /// Runs `check` without invoking any runner or adapter.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -169,8 +167,7 @@ fn subject_matches(subject: &ScopeSubject, targets: &BTreeSet<String>) -> bool {
 }
 
 fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    let instant: UtcInstant = value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?;
+    let instant = eqm_application::host_evaluation_second()?;
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),

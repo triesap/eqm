@@ -4,8 +4,6 @@ use super::{CommandExecution, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
-use eqm_domain::UtcInstant;
 use eqm_manifest::{
     project_binding, project_capability, project_journey, project_policy, project_profile,
     project_surface, project_waiver,
@@ -18,7 +16,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::Path;
-use std::time::SystemTime;
 
 type ContextResult = ContextResultDto<Value, Value, Value, Value>;
 const MARKDOWN_HEAD: &str = "# EQM Context\n\n```json\n";
@@ -253,8 +250,7 @@ fn number_option(parsed: &ParsedCli, name: &str, default: usize) -> Result<usize
 }
 
 fn invocation(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    let instant: UtcInstant = value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?;
+    let instant = eqm_application::host_evaluation_second()?;
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),

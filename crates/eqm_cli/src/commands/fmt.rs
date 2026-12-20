@@ -3,7 +3,6 @@
 use super::CommandExecution;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_domain::{RepoPath, Sha256Digest, UtcInstant};
 use eqm_manifest::{discover_sources, format_manifest, select_workspace_config};
 use eqm_protocol::{
@@ -15,7 +14,6 @@ use std::error::Error;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 struct PlannedFile {
     relative: RepoPath,
@@ -246,8 +244,7 @@ fn flag(parsed: &ParsedCli, name: &str) -> bool {
 }
 
 fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    Ok(value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?)
+    Ok(eqm_application::host_evaluation_second()?)
 }
 
 #[cfg(test)]

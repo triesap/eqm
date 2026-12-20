@@ -4,9 +4,8 @@ use super::{CommandExecution, discover, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
-use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_application::{prepare_inventory_facts, reconcile_prepared_inventory_exposure};
-use eqm_domain::{IntendedExposureState, RepoPath, SelectorText, TargetId, UtcInstant};
+use eqm_domain::{IntendedExposureState, RepoPath, SelectorText, TargetId};
 use eqm_engine::{
     ConformanceFact, ExpectedExposure, ExposureComparison, ExposureReconciliation,
     ObservedExposure, TruthValue, evaluate_applicability,
@@ -19,7 +18,6 @@ use eqm_runner::{InventoryExposureInput, InventoryObservation, validate_inventor
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::Path;
-use std::time::SystemTime;
 
 /// Reconciles prepared declarations and optional inventory without discovery.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -308,8 +306,7 @@ fn option<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
 }
 
 fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let value: DateTime<Utc> = SystemTime::now().into();
-    let instant: UtcInstant = value.to_rfc3339_opts(SecondsFormat::Secs, true).parse()?;
+    let instant = eqm_application::host_evaluation_second()?;
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),

@@ -55,7 +55,7 @@ pub use acquisition::{
     AcquisitionError, AcquisitionOutcome, AcquisitionReceipt, AcquisitionRequest, Executor,
 };
 pub use authority::{AuthorityError, AuthorityProvider, AuthorityRequest, ProtectedAuthority};
-pub use clock::{ClockError, host_evaluation_time};
+pub use clock::{ClockError, host_evaluation_second, host_evaluation_time};
 pub use cohort::{CohortError, ResolvedCohort, match_cohort_subjects, resolve_cohort};
 pub use comparison::{
     CheckedComparisonConclusion, CheckedComparisonOutcome, ComparisonContextError,
