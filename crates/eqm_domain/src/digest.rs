@@ -39,6 +39,8 @@ pub enum DigestDomain {
     Attempt,
     /// Frozen evaluation context (v2).
     EvaluationContext,
+    /// Immutable semantic evaluation decision (v2).
+    Decision,
     /// Contract projection (v2).
     Contract,
     /// Binding projection (v2).
@@ -84,6 +86,7 @@ impl DigestDomain {
             Self::Campaign => b"eqm:v2:campaign",
             Self::Attempt => b"eqm:v2:attempt",
             Self::EvaluationContext => b"eqm:v2:evaluation-context",
+            Self::Decision => b"eqm:v2:decision",
             Self::Contract => b"eqm:v2:contract",
             Self::Binding => b"eqm:v2:binding",
             Self::EvidenceSpecification => b"eqm:v2:evidence-specification",
@@ -473,6 +476,7 @@ mod tests {
             DigestDomain::Campaign,
             DigestDomain::Attempt,
             DigestDomain::EvaluationContext,
+            DigestDomain::Decision,
             DigestDomain::Contract,
             DigestDomain::Binding,
             DigestDomain::EvidenceSpecification,

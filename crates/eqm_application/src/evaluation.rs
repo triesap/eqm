@@ -5,6 +5,11 @@
 //! an explicitly supplied evaluation instant.
 
 mod participants;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod snapshot;
 pub use participants::{
     AdmittedFacetRequest, AdmittedParticipantConformance, AdmittedParticipantError,
     AdmittedReferenceInputs, AdmittedVerificationInputs, PreparedParticipantInputs,
@@ -17,6 +22,11 @@ pub use participants::{
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use participants::{FrozenVerificationReports, prepare_frozen_participant_inputs};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use snapshot::{DecisionSnapshot, DecisionSnapshotError, evaluate_decision_snapshot};
 
 use eqm_domain::{EvidenceResult, EvidenceSpecId, SelectorText, UtcInstant};
 use eqm_engine::{

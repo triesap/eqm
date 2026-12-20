@@ -179,6 +179,16 @@ pub struct PreparedParticipantInputs<'p, 'a, 'v> {
     interpreted: InterpretedParticipantInputs<'p, 'a, 'v>,
     generation: eqm_domain::Sha256Digest,
     unavailable_bindings: BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(super) frozen: &'p crate::storage::sqlite::FrozenEvaluationInputs,
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(super) selected_receipts: BTreeMap<&'v VerificationBinding, eqm_domain::RawObjectDigest>,
 }
 
 struct InterpretedParticipantInputs<'p, 'a, 'v> {
@@ -195,6 +205,12 @@ impl PreparedParticipantInputs<'_, '_, '_> {
     #[must_use]
     pub const fn generation(&self) -> eqm_domain::Sha256Digest {
         self.generation
+    }
+
+    /// Returns the explicit skew limit selected for the evaluation.
+    #[must_use]
+    pub const fn future_skew(&self) -> Option<DurationMillis> {
+        self.interpreted.future_skew
     }
 
     /// Returns how many required verification bindings lack checked facts.
@@ -384,14 +400,13 @@ pub fn prepare_frozen_participant_inputs<'p, 'a, 'v>(
             return Err(FrozenInput);
         }
     }
-    let mut bindings = BTreeSet::new();
+    let mut selected_receipts = BTreeMap::new();
     let reports = verification
         .reports
         .iter()
         .map(|&(request, report)| {
             let binding = request.binding();
-            if !bindings.insert(binding)
-                || binding.evaluated_at != frozen.evaluated_at()
+            if binding.evaluated_at != frozen.evaluated_at()
                 || binding.trust_configuration != trust_configuration
                 || Some(report.evaluator_receipt()) != frozen.identities().evaluator_receipt()
             {
@@ -399,9 +414,18 @@ pub fn prepare_frozen_participant_inputs<'p, 'a, 'v>(
             }
             let canonical = crate::trust::provenance::receipt_bytes(request, report)
                 .map_err(|_| FrozenInput)?;
-            if !frozen.verification().iter().any(|retained| {
-                retained.binding() == binding && retained.receipt().bytes() == canonical.as_slice()
-            }) {
+            let retained = frozen
+                .verification()
+                .iter()
+                .find(|retained| {
+                    retained.binding() == binding
+                        && retained.receipt().bytes() == canonical.as_slice()
+                })
+                .ok_or(FrozenInput)?;
+            if selected_receipts
+                .insert(binding, retained.receipt().digest())
+                .is_some()
+            {
                 return Err(FrozenInput);
             }
             Ok(report)
@@ -425,6 +449,8 @@ pub fn prepare_frozen_participant_inputs<'p, 'a, 'v>(
         interpreted,
         generation: frozen.generation(),
         unavailable_bindings,
+        frozen,
+        selected_receipts,
     })
 }
 
@@ -651,6 +677,7 @@ pub fn evaluate_frozen_participant_conformance<'a>(
         interpreted,
         generation,
         unavailable_bindings,
+        ..
     } = prepared;
     let mut decision = evaluate_checked_participant_inputs(interpreted)?;
     decision.frozen_generation = Some(generation);

@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S135",
+ "next_step": "S136",
  "implementation": "in_progress",
- "local_verification": "S134 accepted. Native macOS arm64 shared pure evaluation and reference outcome equivalence, full standard gate and independent review passed. 134 numbered steps accepted.",
+ "local_verification": "S135 accepted. Native macOS arm64 immutable decision snapshots, exact equivalent and changed snapshot identities, full standard gate and independent review passed. 135 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2818,7 +2818,7 @@
   {
    "id": "S134",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "e51055045e0adb081ea59f4b4b7997fa06e85d3e",
    "report": "implementation/reports/S134.md",
    "verification": ["shared pure evaluator retains frozen generation, unavailable verification requirements and campaign decisions", "valid, unavailable, stale, failed, unstable, waived and wrong-subject controls match the reference path without acquisition or verifier dispatch", "native owning, compile-fail API, standard, package structure and independent source and evidence gates passed"],
    "baseline_exceptions": [],
@@ -2826,11 +2826,12 @@
   },
   {
    "id": "S135",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S135.md",
+   "verification": ["canonical decision record retained semantic scope, exact selected receipts, evaluator, time, retry outcomes, reasons and waiver", "equivalent delivery order reproduced bytes and identity; changed time, input, selected receipt or clock policy yielded a new identity", "native owning, standard, package structure and independent source and evidence gates passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S136",
@@ -3764,7 +3765,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S134 accepted. S135 pending.",
+ "planning_status": "DEV-037 product scope approved. S135 accepted. S136 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3871,10 +3872,10 @@
    "first_step": "S132",
    "last_step": "S143",
    "status": "in_progress",
-   "completed_steps": 3,
+   "completed_steps": 4,
    "total_steps": 12,
-   "accepted_steps": 3,
-   "next_step": "S135"
+   "accepted_steps": 4,
+   "next_step": "S136"
   },
   {
    "id": "EQM-P10",
@@ -4139,7 +4140,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S135",
+ "next_checkpoint": "S136",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5243,7 +5244,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S135",
+ "first_unfinished_original_step": "S136",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

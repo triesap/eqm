@@ -1682,6 +1682,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         verify_protected_input(request, &verifier, binding.evaluated_at)
     };
     let evidence_report = current(&first, &evidence_grant, policy.producer.clone())?;
+    let alternate_evidence_report = current(&second, &evidence_grant, policy.producer.clone())?;
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
@@ -2075,6 +2076,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             Some(release_digest),
         )?;
         frozen_inputs::check_capture(frozen_inputs::Fixture {
+            graph,
             preparation: &prepared,
             replacement: &replacement_preparation,
             identities: &identities,
@@ -2087,6 +2089,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             request: &first,
             alternate_request: &second,
             report: &evidence_report,
+            alternate_report: &alternate_evidence_report,
             supporting_reports: [
                 (&release_request, &release_report),
                 (&runtime_request, &runtime_report),
@@ -2106,7 +2109,6 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         key.clone(),
         BTreeSet::from([release_binding, runtime_binding]),
     )]);
-    let alternate_evidence_report = current(&second, &evidence_grant, policy.producer.clone())?;
     for missing in [
         None,
         Some(evidence_report.assessment().binding()),

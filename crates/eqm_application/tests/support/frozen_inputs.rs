@@ -1,4 +1,6 @@
-use eqm_application::evaluation::{FrozenVerificationReports, prepare_frozen_participant_inputs};
+use eqm_application::evaluation::{
+    FrozenVerificationReports, evaluate_decision_snapshot, prepare_frozen_participant_inputs,
+};
 use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
     sqlite::{
@@ -19,8 +21,8 @@ use eqm_domain::{
     DurationMillis, OccurrenceId, Sha256Digest, TargetConfigurationDigest, TrustConfigurationDigest,
 };
 use eqm_engine::{
-    CampaignPolicy, CompleteCoverageExpectation, ConformanceError, FacetStatus, ObligationKey,
-    VerificationBinding, VerificationObject,
+    CampaignPolicy, CompleteCoverageExpectation, ConformanceError, FacetStatus,
+    FinalizedWorkspaceGraph, ObligationKey, VerificationBinding, VerificationObject,
 };
 use eqm_protocol::{
     AdmittedEvidenceV2, CheckedEvidenceResultV2, CheckedSubjectManifestV2,
@@ -34,6 +36,7 @@ use std::io::Write;
 use std::num::NonZeroUsize;
 
 pub(super) struct Fixture<'a> {
+    pub(super) graph: &'a FinalizedWorkspaceGraph,
     pub(super) preparation: &'a PreparedObligations<'a>,
     pub(super) replacement: &'a PreparedObligations<'a>,
     pub(super) identities: &'a PreparedObligationIdentities,
@@ -46,6 +49,7 @@ pub(super) struct Fixture<'a> {
     pub(super) request: &'a VerificationRequest<'a>,
     pub(super) alternate_request: &'a VerificationRequest<'a>,
     pub(super) report: &'a VerificationReport,
+    pub(super) alternate_report: &'a VerificationReport,
     pub(super) supporting_reports: [(&'a VerificationRequest<'a>, &'a VerificationReport); 2],
     pub(super) expected_status: FacetStatus,
     pub(super) extended_checks: bool,
@@ -267,7 +271,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     let reports = [(fixture.request, fixture.report)];
     let [release, runtime_report] = fixture.supporting_reports;
     let full_reports = [reports[0], release, runtime_report];
-    let full_verification = [
+    let mut full_verification = vec![
         FrozenVerificationInput::for_checked_request(receipt, fixture.request)?,
         FrozenVerificationInput::for_checked_request(
             writer.commit_checked_verification(release.0, release.1)?,
@@ -278,6 +282,15 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
             runtime_report.0,
         )?,
     ];
+    if fixture.extended_checks {
+        let alternate_receipt = writer
+            .commit_checked_verification(fixture.alternate_request, fixture.alternate_report)?;
+        assert_ne!(alternate_receipt, receipt);
+        full_verification.push(FrozenVerificationInput::for_checked_request(
+            alternate_receipt,
+            fixture.alternate_request,
+        )?);
+    }
     let mut full_request = request()?;
     full_request.verification = &full_verification;
     let full_capture = writer.freeze_evaluation_inputs(full_request)?;
@@ -300,8 +313,128 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert_eq!(decision.status(), fixture.expected_status, "{decision:?}");
     assert_eq!(decision.verification().len(), full_reports.len());
     if !fixture.extended_checks {
+        let snapshot = evaluate_decision_snapshot(
+            fixture.graph,
+            prepare_frozen_participant_inputs(
+                &full_capture,
+                facets(),
+                trust,
+                FrozenVerificationReports {
+                    reports: &full_reports,
+                    future_skew: Some(DurationMillis::new(1)?),
+                },
+            )?,
+            None,
+        )?;
+        assert_eq!(snapshot.result().conformance(), full_result.conformance());
+        let value: serde_json::Value = serde_json::from_slice(snapshot.bytes())?;
+        if fixture.expected_status == FacetStatus::Waived {
+            assert!(
+                value["outcome"]["facets"]
+                    .as_array()
+                    .ok_or("snapshot facets")?
+                    .iter()
+                    .any(|facet| facet["waiver"]["applied"].is_string())
+            );
+        }
         return Ok(());
     }
+    let snapshot_for = |skew, reports| -> Result<_, Box<dyn Error>> {
+        Ok(evaluate_decision_snapshot(
+            fixture.graph,
+            prepare_frozen_participant_inputs(
+                &full_capture,
+                facets(),
+                trust,
+                FrozenVerificationReports {
+                    reports,
+                    future_skew: Some(skew),
+                },
+            )?,
+            None,
+        )?)
+    };
+    let original_snapshot = snapshot_for(DurationMillis::new(1)?, &full_reports)?;
+    let repeated_snapshot = snapshot_for(DurationMillis::new(1)?, &full_reports)?;
+    assert_eq!(original_snapshot.digest(), repeated_snapshot.digest());
+    assert_eq!(original_snapshot.bytes(), repeated_snapshot.bytes());
+    assert_eq!(
+        original_snapshot.result().conformance(),
+        full_result.conformance()
+    );
+    assert_eq!(
+        Sha256Digest::hash_domain(
+            eqm_domain::DigestDomain::Decision,
+            original_snapshot.bytes()
+        ),
+        original_snapshot.digest()
+    );
+    let changed_skew = snapshot_for(DurationMillis::new(2)?, &full_reports)?;
+    assert_ne!(changed_skew.digest(), original_snapshot.digest());
+    let record: serde_json::Value = serde_json::from_slice(original_snapshot.bytes())?;
+    assert_eq!(record["kind"], "eqm:v2:decision");
+    assert_eq!(
+        record["authority"]["evaluator_receipt"],
+        fixture
+            .identities
+            .evaluator_receipt()
+            .ok_or("fixture evaluator")?
+            .to_string()
+    );
+    assert_eq!(
+        record["inputs"]["evidence"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        record["scope"]["denominator"]["required"],
+        fixture.identities.universe().coordinates().len()
+    );
+    assert!(record["scope"].get("tool_version").is_none());
+    assert!(record["scope"].get("filters").is_none());
+    let alternate_reports = [
+        (fixture.alternate_request, fixture.alternate_report),
+        release,
+        runtime_report,
+    ];
+    assert_eq!(
+        fixture.report.assessment(),
+        fixture.alternate_report.assessment()
+    );
+    let without_evidence = |reports| -> Result<_, Box<dyn Error>> {
+        let snapshot = evaluate_decision_snapshot(
+            fixture.graph,
+            prepare_frozen_participant_inputs(
+                &full_capture,
+                fixture
+                    .identities
+                    .universe()
+                    .coordinates()
+                    .iter()
+                    .cloned()
+                    .map(|coordinate| (coordinate, None))
+                    .collect(),
+                trust,
+                FrozenVerificationReports {
+                    reports,
+                    future_skew: Some(DurationMillis::new(1)?),
+                },
+            )?,
+            None,
+        )?;
+        Ok((
+            snapshot.digest(),
+            serde_json::from_slice::<serde_json::Value>(snapshot.bytes())?,
+        ))
+    };
+    let (primary_digest, primary) = without_evidence(&full_reports)?;
+    let (alternate_digest, mut alternate) = without_evidence(&alternate_reports)?;
+    assert_ne!(primary_digest, alternate_digest);
+    assert_ne!(
+        alternate["inputs"]["selected_receipts"],
+        primary["inputs"]["selected_receipts"]
+    );
+    alternate["inputs"]["selected_receipts"] = primary["inputs"]["selected_receipts"].clone();
+    assert_eq!(alternate, primary);
     let verification = |reports| FrozenVerificationReports {
         reports,
         future_skew: None,
@@ -355,6 +488,22 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     let no_requirements = BTreeMap::new();
     expired.required_verification = &no_requirements;
     let stale = writer.freeze_evaluation_inputs(expired)?;
+    let stale_snapshot = evaluate_decision_snapshot(
+        fixture.graph,
+        prepare_frozen_participant_inputs(
+            &stale,
+            facets(),
+            trust,
+            FrozenVerificationReports {
+                reports: &[],
+                future_skew: Some(DurationMillis::new(1)?),
+            },
+        )?,
+        None,
+    )?;
+    assert_ne!(stale_snapshot.digest(), original_snapshot.digest());
+    let stale_record: serde_json::Value = serde_json::from_slice(stale_snapshot.bytes())?;
+    assert_eq!(stale_record["evaluated_at"], "2026-08-01T05:00:00Z");
     let stale = compare_evaluators(&stale, facets, trust, &[], &no_requirements)?;
     assert!(
         stale.conformance().resolution().decisions()[coordinate]
@@ -617,6 +766,81 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         &reports,
         &mandatory,
     )?;
+    let mut retry_requests = facets();
+    retry_requests.insert(
+        coordinate.clone(),
+        Some(AdmittedFacetRequest {
+            deliveries: &both_deliveries,
+            ..facet()
+        }),
+    );
+    let retry_snapshot = evaluate_decision_snapshot(
+        fixture.graph,
+        prepare_frozen_participant_inputs(
+            &with_retry,
+            retry_requests,
+            trust,
+            FrozenVerificationReports {
+                reports: &reports,
+                future_skew: Some(DurationMillis::new(1)?),
+            },
+        )?,
+        None,
+    )?;
+    assert_ne!(retry_snapshot.digest(), original_snapshot.digest());
+    let retry_record: serde_json::Value = serde_json::from_slice(retry_snapshot.bytes())?;
+    assert_eq!(
+        retry_record["inputs"]["evidence"].as_array().map(Vec::len),
+        Some(2)
+    );
+    let history = retry_record["outcome"]["facets"]
+        .as_array()
+        .ok_or("snapshot facets")?
+        .iter()
+        .find_map(|facet| facet["campaign"].get("retry_history"))
+        .ok_or("snapshot retry history")?;
+    assert_eq!(history["state"], "unstable");
+    let attempts = history["cases"][0]["attempts"]
+        .as_array()
+        .ok_or("retry attempts")?;
+    assert_eq!(attempts.len(), 2);
+    for (expected_attempt, expected_outcome) in [
+        (first_lineage.attempt(), "passed"),
+        (retry_lineage.attempt(), "failed"),
+    ] {
+        let attempt = attempts
+            .iter()
+            .find(|value| value["lineage"]["attempt"] == expected_attempt.as_str())
+            .ok_or("retry attempt lineage")?;
+        assert_eq!(
+            attempt["assertions"][0]["outcomes"][0]["outcome"],
+            expected_outcome
+        );
+    }
+    let permuted_deliveries = [both_deliveries[1], both_deliveries[0]];
+    let mut permuted = facets();
+    permuted.insert(
+        coordinate.clone(),
+        Some(AdmittedFacetRequest {
+            deliveries: &permuted_deliveries,
+            ..facet()
+        }),
+    );
+    let permuted = evaluate_decision_snapshot(
+        fixture.graph,
+        prepare_frozen_participant_inputs(
+            &with_retry,
+            permuted,
+            trust,
+            FrozenVerificationReports {
+                reports: &reports,
+                future_skew: Some(DurationMillis::new(1)?),
+            },
+        )?,
+        None,
+    )?;
+    assert_eq!(permuted.digest(), retry_snapshot.digest());
+    assert_eq!(permuted.bytes(), retry_snapshot.bytes());
     assert!(
         unstable.conformance().resolution().decisions()[coordinate]
             .reasons()
