@@ -1,5 +1,8 @@
 //! Repository-bound workspace configuration selection.
 
+use crate::confined::{
+    ConfinedReadError, WorkspaceEntryKind, WorkspaceWalkLimits, workspace_entries,
+};
 use crate::{ParseError, dto::WorkspaceDto, dto::v2::WorkspaceV2Dto, parse_toml};
 use eqm_domain::{RepoPath, SchemaKind, SchemaUri, SchemaVersion, SourceName};
 use serde::Deserialize;
@@ -47,6 +50,21 @@ pub fn select_workspace_config(
     start: &Path,
     explicit: Option<&RepoPath>,
 ) -> Result<WorkspaceConfig, ConfigError> {
+    let mut remaining = crate::confined::MAX_INGRESS_BATCH_BYTES;
+    select_workspace_config_bounded(
+        start,
+        explicit,
+        WorkspaceWalkLimits::default(),
+        &mut remaining,
+    )
+}
+
+pub(crate) fn select_workspace_config_bounded(
+    start: &Path,
+    explicit: Option<&RepoPath>,
+    limits: WorkspaceWalkLimits,
+    remaining_bytes: &mut usize,
+) -> Result<WorkspaceConfig, ConfigError> {
     let start = fs::canonicalize(start).map_err(|_| ConfigError::StartUnavailable)?;
     let start_dir = if start.is_file() {
         start.parent().ok_or(ConfigError::StartUnavailable)?
@@ -69,32 +87,53 @@ pub fn select_workspace_config(
         }
         candidate
     } else {
-        let mut configs = Vec::new();
-        find_configs(&repository_root, &repository_root, &mut configs)?;
-        match configs.as_slice() {
-            [] => return Err(ConfigError::ConfigUnavailable),
-            [only] => only.clone(),
-            _ => return Err(ConfigError::MultipleConfigs),
+        let found =
+            workspace_entries(&repository_root, &repository_root, limits).map_err(|error| {
+                match error {
+                    ConfinedReadError::TooManyEntries => ConfigError::DiscoveryLimit,
+                    ConfinedReadError::TooDeep => ConfigError::DiscoveryDepth,
+                    _ => ConfigError::Discovery,
+                }
+            })?;
+        let mut selected = None;
+        for (path, kind) in found {
+            if path.file_name().is_none_or(|name| name != "eqm.toml") {
+                continue;
+            }
+            if kind == WorkspaceEntryKind::Symlink {
+                return Err(ConfigError::SymlinkConfig);
+            }
+            if kind != WorkspaceEntryKind::RegularFile {
+                return Err(ConfigError::ConfigUnavailable);
+            }
+            if selected.replace(path).is_some() {
+                return Err(ConfigError::MultipleConfigs);
+            }
         }
+        selected.ok_or(ConfigError::ConfigUnavailable)?
     };
     let relative = config_path
         .strip_prefix(&repository_root)
         .map_err(|_| ConfigError::OutsideRepository)?;
     let source = SourceName::new(relative.to_string_lossy().replace('\\', "/"))
         .map_err(|_| ConfigError::InvalidSourceName)?;
-    let bytes = crate::confined::read_confined(
-        &repository_root,
-        relative,
-        crate::parse::MAX_DOCUMENT_BYTES,
-    )
-    .map_err(|error| match error {
+    let map_read_error = |error| match error {
         crate::confined::ConfinedReadError::Symlink => ConfigError::SymlinkConfig,
         crate::confined::ConfinedReadError::TooLarge => {
             ConfigError::Parse(crate::parse::ParseError::DocumentTooLarge)
         }
         _ => ConfigError::ConfigUnavailable,
-    })?;
+    };
+    let file =
+        crate::confined::ConfinedFile::open(&repository_root, relative).map_err(map_read_error)?;
+    if file.byte_len() > *remaining_bytes as u64 {
+        return Err(ConfigError::TotalBytesExceeded);
+    }
+    let bytes = file
+        .read(crate::parse::MAX_DOCUMENT_BYTES, remaining_bytes)
+        .map_err(map_read_error)?;
     let parsed = parse_toml(source, &bytes).map_err(ConfigError::Parse)?;
+    crate::validation::validate_table(parsed.root(), 1).map_err(ConfigError::ValueBudget)?;
     let probe: SchemaProbe =
         toml::from_str(parsed.text()).map_err(|_| ConfigError::InvalidConfig)?;
     let schema: SchemaUri = probe
@@ -153,42 +192,6 @@ fn find_repository_root(start: &Path) -> Result<PathBuf, ConfigError> {
         .ok_or(ConfigError::RepositoryNotFound)
 }
 
-fn find_configs(
-    root: &Path,
-    directory: &Path,
-    configs: &mut Vec<PathBuf>,
-) -> Result<(), ConfigError> {
-    if directory != root && directory.join(".git").exists() {
-        return Ok(());
-    }
-    let relative = directory
-        .strip_prefix(root)
-        .map_err(|_| ConfigError::OutsideRepository)?;
-    let mut entries =
-        crate::confined::list_confined(root, relative, crate::confined::MAX_INGRESS_ENTRIES)
-            .map_err(|_| ConfigError::Discovery)?;
-    entries.sort_unstable();
-    for name in entries {
-        if name == ".git" || name == ".eqm" {
-            continue;
-        }
-        let path = directory.join(&name);
-        let file_type = fs::symlink_metadata(&path)
-            .map_err(|_| ConfigError::Discovery)?
-            .file_type();
-        if file_type.is_symlink() {
-            if name == "eqm.toml" {
-                return Err(ConfigError::SymlinkConfig);
-            }
-        } else if file_type.is_dir() {
-            find_configs(root, &path, configs)?;
-        } else if file_type.is_file() && name == "eqm.toml" {
-            configs.push(path);
-        }
-    }
-    Ok(())
-}
-
 fn validate_declarations(dto: &WorkspaceDto) -> Result<(), ConfigError> {
     let schema: SchemaUri = dto.schema.parse().map_err(|_| ConfigError::InvalidConfig)?;
     // Workspace discovery accepts only an explicit workspace schema URI. Both
@@ -236,10 +239,18 @@ pub enum ConfigError {
     SymlinkConfig,
     /// Directory traversal failed.
     Discovery,
+    /// Config discovery exceeded its cumulative entry budget.
+    DiscoveryLimit,
+    /// Config discovery exceeded its nesting budget.
+    DiscoveryDepth,
     /// Source-name conversion failed.
     InvalidSourceName,
     /// Bounded TOML parsing failed.
     Parse(ParseError),
+    /// Loading the configuration would exceed the workspace byte budget.
+    TotalBytesExceeded,
+    /// A parsed configuration value exceeded its structural budget.
+    ValueBudget(crate::ValidationErrorKind),
     /// Strict workspace DTO decoding failed.
     InvalidConfig,
     /// One required source class was empty.
@@ -273,6 +284,25 @@ waiver_sources = ["eqm/waivers/**/*.toml"]
         fs::create_dir(directory.path().join(".git"))?;
         fs::write(directory.path().join("eqm.toml"), CONFIG)?;
         Ok(directory)
+    }
+
+    #[test]
+    fn nested_configuration_value_is_rejected_before_dto_conversion() -> Result<(), Box<dyn Error>>
+    {
+        let repository = repository()?;
+        let root = repository.path();
+        let nested = format!(
+            "{CONFIG}\n[extensions{}]\nleaf = true\n",
+            ".nested".repeat(65)
+        );
+        fs::write(root.join("eqm.toml"), nested)?;
+        assert!(matches!(
+            select_workspace_config(root, None),
+            Err(ConfigError::ValueBudget(
+                crate::ValidationErrorKind::NestingExceeded
+            ))
+        ));
+        Ok(())
     }
 
     #[test]
@@ -329,8 +359,10 @@ waiver_sources = ["eqm/waivers/**/*.toml"]
     fn confined_config_keeps_the_discovered_name_for_the_read() -> Result<(), Box<dyn Error>> {
         let repository = repository()?;
         let root = repository.path().canonicalize()?;
-        let mut paths = Vec::new();
-        find_configs(&root, &root, &mut paths)?;
+        let paths: Vec<_> = workspace_entries(&root, &root, WorkspaceWalkLimits::default())?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
         assert_eq!(paths, [root.join("eqm.toml")]);
         fs::rename(&paths[0], root.join("replacement.toml"))?;
         std::os::unix::fs::symlink(root.join("replacement.toml"), &paths[0])?;

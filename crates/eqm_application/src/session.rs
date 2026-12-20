@@ -7,13 +7,17 @@
 
 use crate::clock::ClockError;
 use crate::cohort::{CohortError, resolve_cohort};
-use eqm_domain::{DigestDomain, RepoPath, RepoPathError, SchemaVersion, Sha256Digest, UtcInstant};
+use eqm_domain::{
+    DigestDomain, RepoPath, RepoPathError, RiskClass, SchemaVersion, Sha256Digest, UtcInstant,
+    WorkspaceGraph,
+};
 use eqm_engine::{
-    FinalizedWorkspaceGraph, FragmentDigestMap, ResolutionError, expand_fragments, resolve_graph,
+    FinalizedWorkspaceGraph, FragmentDigestMap, MAX_COMPLETE_COVERAGE_WORK, ResolutionError,
+    expand_fragments, resolve_graph,
 };
 use eqm_manifest::{
-    CanonicalizationError, LoadError, approval_graph_digest_v1, canonicalize_fragment,
-    canonicalize_graph, canonicalize_graph_v2, load_workspace,
+    CanonicalizationError, LoadError, WorkspaceLoadLimits, approval_graph_digest_v1,
+    canonicalize_fragment, canonicalize_graph, canonicalize_graph_v2, load_workspace_with_limits,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -25,6 +29,31 @@ use std::path::{Path, PathBuf};
 pub struct SessionRequest {
     config: Option<RepoPath>,
     evaluation_time: UtcInstant,
+    limits: Option<PreparationLimits>,
+}
+
+/// Trusted ceilings for workspace discovery and preparation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreparationLimits {
+    /// Bounded workspace input reads and traversals.
+    pub workspace: WorkspaceLoadLimits,
+    /// Cumulative requirement and pin work before materializing expansion.
+    pub expansion_work: usize,
+    /// Cumulative canonical bytes contributed by referenced fragment copies.
+    pub fragment_bytes: usize,
+    /// Maximum declared combination count for one profile or policy.
+    pub profile_combinations: usize,
+}
+
+impl Default for PreparationLimits {
+    fn default() -> Self {
+        Self {
+            workspace: WorkspaceLoadLimits::default(),
+            expansion_work: MAX_COMPLETE_COVERAGE_WORK,
+            fragment_bytes: eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES,
+            profile_combinations: MAX_COMPLETE_COVERAGE_WORK,
+        }
+    }
 }
 
 impl SessionRequest {
@@ -34,7 +63,15 @@ impl SessionRequest {
         Self {
             config,
             evaluation_time,
+            limits: None,
         }
+    }
+
+    /// Applies independently configured preparation limits to this request.
+    #[must_use]
+    pub const fn with_limits(mut self, limits: PreparationLimits) -> Self {
+        self.limits = Some(limits);
+        self
     }
 
     /// Returns the explicit configuration path, if any.
@@ -141,6 +178,12 @@ pub enum SessionError {
     Canonicalize(CanonicalizationError),
     /// A loaded compatibility cohort failed graph-owned validation.
     Cohort(CohortError),
+    /// Expanding the complete graph would exceed the configured work budget.
+    ExpansionBudget,
+    /// Repeated fragment references exceed the configured byte budget.
+    FragmentByteBudget,
+    /// A declared profile space exceeds the configured combination budget.
+    ProfileBudget,
 }
 
 impl Display for SessionError {
@@ -162,6 +205,15 @@ impl Display for SessionError {
             Self::Cohort(error) => {
                 write!(formatter, "session cohort validation failed: {error}")
             }
+            Self::ExpansionBudget => {
+                formatter.write_str("workspace exceeds its fragment expansion work budget")
+            }
+            Self::FragmentByteBudget => {
+                formatter.write_str("workspace exceeds its expanded fragment byte budget")
+            }
+            Self::ProfileBudget => {
+                formatter.write_str("workspace exceeds its profile combination budget")
+            }
         }
     }
 }
@@ -175,28 +227,24 @@ impl Error for SessionError {
             Self::Resolve(error) | Self::Expand(error) => Some(error),
             Self::FragmentDigest(error) | Self::Canonicalize(error) => Some(error),
             Self::Cohort(error) => Some(error),
+            Self::ExpansionBudget | Self::FragmentByteBudget | Self::ProfileBudget => None,
         }
     }
 }
 
 /// Prepares one immutable session without execution or workspace writes.
 pub fn prepare(request: &SessionRequest, start: &Path) -> Result<PreparedSession, SessionError> {
-    let loaded = load_workspace(start, request.config()).map_err(SessionError::Load)?;
+    let limits = request.limits.unwrap_or_default();
+    let loaded = load_workspace_with_limits(start, request.config(), limits.workspace)
+        .map_err(SessionError::Load)?;
     let repository_root = loaded.repository_root().to_path_buf();
     let source_map = loaded.source_map().clone();
-    let graph = resolve_graph(loaded.graph_input().clone(), loaded.source_map())
-        .map_err(SessionError::Resolve)?;
-    let digests: FragmentDigestMap = graph
-        .fragments()
-        .iter()
-        .map(|(key, fragment)| {
-            canonicalize_fragment(fragment)
-                .map(|value| (key.clone(), value.digest()))
-                .map_err(SessionError::FragmentDigest)
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let finalized =
-        expand_fragments(graph, &digests, loaded.source_map()).map_err(SessionError::Expand)?;
+    let graph_version = loaded.authored_version();
+    let graph =
+        resolve_graph(loaded.into_graph_input(), &source_map).map_err(SessionError::Resolve)?;
+    let digests = prepare_expansion(&graph, limits)?;
+    check_profile_budget(&graph, limits.profile_combinations)?;
+    let finalized = expand_fragments(graph, &digests, &source_map).map_err(SessionError::Expand)?;
     // Validate every loaded cohort before a prepared session can succeed. Each
     // cohort must be the exact graph-owned record, resolve exactly one scenario
     // revision, cover all and only the scenario occurrences with complete
@@ -208,7 +256,6 @@ pub fn prepare(request: &SessionRequest, start: &Path) -> Result<PreparedSession
     // version. A v2 workspace is never projected as v1 and a v1 graph carrying
     // v2-only metadata is rejected by `canonicalize_graph` rather than lossily
     // omitted.
-    let graph_version = loaded.authored_version();
     let workspace_digest = match graph_version {
         SchemaVersion::V1 => canonicalize_graph(finalized.graph())
             .map_err(SessionError::Canonicalize)?
@@ -226,6 +273,114 @@ pub fn prepare(request: &SessionRequest, start: &Path) -> Result<PreparedSession
         graph_version,
         evaluation_time: request.evaluation_time(),
     })
+}
+
+fn prepare_expansion(
+    graph: &WorkspaceGraph,
+    limits: PreparationLimits,
+) -> Result<FragmentDigestMap, SessionError> {
+    let mut digests = BTreeMap::new();
+    let mut sizes = BTreeMap::new();
+    for (key, fragment) in graph.fragments() {
+        let canonical = canonicalize_fragment(fragment).map_err(SessionError::FragmentDigest)?;
+        digests.insert(key.clone(), canonical.digest());
+        sizes.insert(
+            key.clone(),
+            FragmentExpansionCost {
+                canonical_bytes: canonical.bytes().len(),
+                requirements: fragment.requirements().len(),
+                inherited_fields: fragment
+                    .requirements()
+                    .values()
+                    .filter(|requirement| requirement.risk_class().is_none())
+                    .count(),
+                risk: fragment.risk_class(),
+            },
+        );
+    }
+    let mut work = limits.expansion_work;
+    let mut bytes = limits.fragment_bytes;
+    for surface in graph.surfaces().values() {
+        work = work
+            .checked_sub(surface.requirements().len())
+            .ok_or(SessionError::ExpansionBudget)?;
+        work = work
+            .checked_sub(surface.fragments().len())
+            .ok_or(SessionError::ExpansionBudget)?;
+        for pin in surface.fragments() {
+            let key = (pin.fragment().clone(), pin.revision());
+            if let Some(cost) = sizes.get(&key) {
+                let journey_risk = graph
+                    .journeys()
+                    .get(surface.journey())
+                    .ok_or(SessionError::Expand(ResolutionError::Expansion))?
+                    .risk_class();
+                let prefix_bytes = pin.prefix().map_or(0, |prefix| prefix.as_str().len() + 1);
+                let projected_bytes = cost
+                    .projected_bytes(prefix_bytes, journey_risk)
+                    .ok_or(SessionError::FragmentByteBudget)?;
+                bytes = bytes
+                    .checked_sub(projected_bytes)
+                    .ok_or(SessionError::FragmentByteBudget)?;
+                work = work
+                    .checked_sub(cost.requirements)
+                    .ok_or(SessionError::ExpansionBudget)?;
+            }
+        }
+    }
+    Ok(digests)
+}
+
+struct FragmentExpansionCost {
+    canonical_bytes: usize,
+    requirements: usize,
+    inherited_fields: usize,
+    risk: RiskClass,
+}
+
+impl FragmentExpansionCost {
+    fn projected_bytes(&self, prefix_bytes: usize, journey_risk: RiskClass) -> Option<usize> {
+        let risk_label = self.risk.max(journey_risk).as_str();
+        let risk_field_bytes = b",\"risk_class\":\"\"".len() + risk_label.len();
+        self.canonical_bytes
+            .checked_add(self.requirements.checked_mul(prefix_bytes)?)?
+            .checked_add(self.inherited_fields.checked_mul(risk_field_bytes)?)
+    }
+}
+
+fn check_profile_budget(graph: &WorkspaceGraph, limit: usize) -> Result<(), SessionError> {
+    let mut profile_maxima = BTreeMap::new();
+    for ((id, _), profile) in graph.profiles() {
+        let combinations = profile
+            .dimensions()
+            .values()
+            .try_fold(1_usize, |count, dimension| {
+                count
+                    .checked_mul(dimension.values().len())
+                    .filter(|count| *count <= limit)
+            })
+            .ok_or(SessionError::ProfileBudget)?;
+        if combinations > limit {
+            return Err(SessionError::ProfileBudget);
+        }
+        let max = profile_maxima.entry(id).or_insert(combinations);
+        *max = (*max).max(combinations);
+    }
+    for policy in graph.policies().values() {
+        let mut combinations = 1_usize;
+        for id in policy.profiles() {
+            if let Some(&count) = profile_maxima.get(id) {
+                combinations = combinations
+                    .checked_mul(count)
+                    .filter(|count| *count <= limit)
+                    .ok_or(SessionError::ProfileBudget)?;
+            }
+        }
+        if combinations > limit {
+            return Err(SessionError::ProfileBudget);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -270,6 +425,161 @@ mod tests {
     }
 
     #[test]
+    fn preparation_rejects_budget_overruns_without_returning_partial_scope()
+    -> Result<(), Box<dyn Error>> {
+        let repository = example()?;
+        let root = repository.path();
+        let request = SessionRequest::new(
+            Some(RepoPath::new("eqm.toml")?),
+            "2026-01-02T03:04:05Z".parse()?,
+        );
+        let defaults = PreparationLimits::default();
+        let admitted = prepare(&request, root)?;
+        assert_eq!(
+            admitted.workspace_digest(),
+            prepare(&request.clone().with_limits(defaults), root)?.workspace_digest()
+        );
+        let tiny_bytes = WorkspaceLoadLimits {
+            bytes: 1,
+            ..defaults.workspace
+        };
+        assert!(matches!(
+            prepare(
+                &request.clone().with_limits(PreparationLimits {
+                    workspace: tiny_bytes,
+                    ..defaults
+                }),
+                root
+            ),
+            Err(SessionError::Load(LoadError::Config(
+                eqm_manifest::ConfigError::TotalBytesExceeded
+            )))
+        ));
+        let shallow = WorkspaceLoadLimits {
+            traversal: eqm_manifest::confined::WorkspaceWalkLimits {
+                depth: 1,
+                ..defaults.workspace.traversal
+            },
+            ..defaults.workspace
+        };
+        assert!(matches!(
+            prepare(
+                &request.clone().with_limits(PreparationLimits {
+                    workspace: shallow,
+                    ..defaults
+                }),
+                root
+            ),
+            Err(SessionError::Load(LoadError::Discovery(
+                eqm_manifest::DiscoveryError::DepthLimit
+            )))
+        ));
+        assert!(matches!(
+            prepare(
+                &request.clone().with_limits(PreparationLimits {
+                    expansion_work: 0,
+                    ..defaults
+                }),
+                root
+            ),
+            Err(SessionError::ExpansionBudget)
+        ));
+        assert!(matches!(
+            prepare(
+                &request.clone().with_limits(PreparationLimits {
+                    fragment_bytes: 0,
+                    ..defaults
+                }),
+                root
+            ),
+            Err(SessionError::FragmentByteBudget)
+        ));
+        assert!(matches!(
+            prepare(
+                &request.with_limits(PreparationLimits {
+                    profile_combinations: 1,
+                    ..defaults
+                }),
+                root
+            ),
+            Err(SessionError::ProfileBudget)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn prefixed_fragment_copy_cost_charges_each_inserted_id_prefix() -> Result<(), Box<dyn Error>> {
+        let fixture = example()?;
+        let root = fixture.path();
+        let pinned_surface = root.join("eqm/contracts/auth.signup.otp.toml");
+        let mut content = fs::read_to_string(&pinned_surface)?;
+        content.push_str("\nprefix = \"longprefix\"\n");
+        fs::write(pinned_surface, content)?;
+        let participation = root.join("eqm/contracts/participation.signup.otp_six_digits.toml");
+        let content = fs::read_to_string(&participation)?;
+        fs::write(
+            participation,
+            content.replace("#six_decimal_digits", "#longprefix_six_decimal_digits"),
+        )?;
+        let loaded = eqm_manifest::load_workspace(root, None)?;
+        let source_map = loaded.source_map().clone();
+        let graph = resolve_graph(loaded.into_graph_input(), &source_map)?;
+        let surface = graph
+            .surfaces()
+            .values()
+            .find(|surface| surface.fragments().iter().any(|pin| pin.prefix().is_some()))
+            .ok_or("prefixed surface")?;
+        let pin = surface.fragments().iter().next().ok_or("fragment pin")?;
+        let prefix = pin.prefix().ok_or("pin prefix")?;
+        let fragment = graph
+            .fragments()
+            .get(&(pin.fragment().clone(), pin.revision()))
+            .ok_or("fragment")?;
+        let journey_risk = graph
+            .journeys()
+            .get(surface.journey())
+            .ok_or("journey")?
+            .risk_class();
+        let cost = FragmentExpansionCost {
+            canonical_bytes: canonicalize_fragment(fragment)?.bytes().len(),
+            requirements: fragment.requirements().len(),
+            inherited_fields: fragment
+                .requirements()
+                .values()
+                .filter(|requirement| requirement.risk_class().is_none())
+                .count(),
+            risk: fragment.risk_class(),
+        };
+        let unprefixed = cost
+            .projected_bytes(0, journey_risk)
+            .ok_or("base byte charge")?;
+        let exact = unprefixed + (prefix.as_str().len() + 1) * fragment.requirements().len();
+        for fragment_bytes in [unprefixed, exact - 1] {
+            assert!(matches!(
+                prepare_expansion(
+                    &graph,
+                    PreparationLimits {
+                        fragment_bytes,
+                        ..PreparationLimits::default()
+                    }
+                ),
+                Err(SessionError::FragmentByteBudget)
+            ));
+        }
+        assert!(
+            prepare_expansion(
+                &graph,
+                PreparationLimits {
+                    fragment_bytes: exact,
+                    ..PreparationLimits::default()
+                }
+            )
+            .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn load_error_causes_survive_standard_error_chaining() -> Result<(), Box<dyn Error>> {
         let missing = Path::new("/definitely-not-an-eqm-workspace");
         let request = SessionRequest::new(None, "2026-01-02T03:04:05Z".parse()?);
@@ -283,6 +593,42 @@ mod tests {
             config.downcast_ref::<eqm_manifest::ConfigError>(),
             Some(&eqm_manifest::ConfigError::StartUnavailable)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn small_profile_declarations_cannot_multiply_past_the_default_budget()
+    -> Result<(), Box<dyn Error>> {
+        let repository = example()?;
+        let root = repository.path();
+        let profile = root.join("eqm/profiles/audience.default.toml");
+        let mut text = fs::read_to_string(&profile)?;
+        use std::fmt::Write as _;
+        for number in 0..11 {
+            writeln!(text, "dimension{number} = \"left\"")?;
+        }
+        for number in 0..11 {
+            writeln!(
+                text,
+                "\n[[dimensions]]\nid = \"dimension{number}\"\nvalues = [\"left\", \"right\"]"
+            )?;
+        }
+        fs::write(profile, &text)?;
+        fs::write(
+            root.join("eqm/profiles/audience.second.toml"),
+            text.replace("audience.default", "audience.second"),
+        )?;
+        let policy = root.join("eqm/policies/consumer.critical_flow.toml");
+        let policy_text = fs::read_to_string(&policy)?.replace(
+            "profiles = [\"audience.default\"]",
+            "profiles = [\"audience.default\", \"audience.second\"]",
+        );
+        fs::write(policy, policy_text)?;
+        let request = SessionRequest::new(None, "2026-01-02T03:04:05Z".parse()?);
+        assert!(matches!(
+            prepare(&request, root),
+            Err(SessionError::ProfileBudget)
+        ));
         Ok(())
     }
 

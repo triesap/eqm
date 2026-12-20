@@ -233,15 +233,11 @@ pub fn normalize_repository_identity(
 }
 
 fn git_stdout(root: &Path, arguments: &[&str]) -> Result<String, SourceProvenanceError> {
-    let output = Command::new("git")
-        .args(arguments)
-        .current_dir(root)
-        .output()
-        .map_err(|_| SourceProvenanceError::GitUnavailable)?;
-    if !output.status.success() {
-        return Err(SourceProvenanceError::GitFailed);
-    }
-    String::from_utf8(output.stdout)
+    let bytes = bounded_git_output(
+        Command::new("git").args(arguments).current_dir(root),
+        8 * 1024,
+    )?;
+    String::from_utf8(bytes)
         .map(|value| value.trim().to_owned())
         .map_err(|_| SourceProvenanceError::GitFailed)
 }
@@ -252,22 +248,26 @@ pub fn repository_identity(root: &Path) -> Result<RepositoryIdentity, SourceProv
     normalize_repository_identity(&remote)
 }
 
-fn git_bytes(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, SourceProvenanceError> {
-    let output = Command::new("git")
-        .args(arguments)
-        .current_dir(root)
-        .output()
-        .map_err(|_| SourceProvenanceError::GitUnavailable)?;
-    if !output.status.success() {
-        return Err(SourceProvenanceError::GitFailed);
-    }
-    Ok(output.stdout)
+fn git_bytes(
+    root: &Path,
+    arguments: &[&str],
+    remaining: &mut usize,
+) -> Result<Vec<u8>, SourceProvenanceError> {
+    let bytes = bounded_git_output(
+        Command::new("git").args(arguments).current_dir(root),
+        *remaining,
+    )?;
+    *remaining -= bytes.len();
+    Ok(bytes)
 }
 
 /// Returns whether any tracked entry is marked assume-unchanged or
 /// skip-worktree, which conceals modified bytes from normal status.
-fn concealed_entries_present(root: &Path) -> Result<bool, SourceProvenanceError> {
-    let listing = git_bytes(root, &["ls-files", "-v", "-z"])?;
+fn concealed_entries_present(
+    root: &Path,
+    remaining: &mut usize,
+) -> Result<bool, SourceProvenanceError> {
+    let listing = git_bytes(root, &["ls-files", "-v", "-z"], remaining)?;
     for entry in listing.split(|byte| *byte == 0) {
         let Some(tag) = entry.first() else {
             continue;
@@ -320,8 +320,11 @@ fn status_has_dirty_content(status: &[u8], reserved: bool) -> bool {
 /// Returns the declared Gitlink entries (path plus recorded object id) in the
 /// index of one repository root, parsed NUL-delimited so paths with spaces or
 /// newlines cannot be misread.
-fn gitlink_entries(root: &Path) -> Result<Vec<(PathBuf, String)>, SourceProvenanceError> {
-    let listing = git_bytes(root, &["ls-files", "--stage", "-z"])?;
+fn gitlink_entries(
+    root: &Path,
+    remaining: &mut usize,
+) -> Result<Vec<(PathBuf, String)>, SourceProvenanceError> {
+    let listing = git_bytes(root, &["ls-files", "--stage", "-z"], remaining)?;
     let mut entries = Vec::new();
     for entry in listing
         .split(|byte| *byte == 0)
@@ -354,10 +357,20 @@ fn gitlink_entries(root: &Path) -> Result<Vec<(PathBuf, String)>, SourceProvenan
 
 /// Tracks canonicalized repository roots and the inspected-repository count so
 /// traversal is bounded and cannot revisit or cycle.
-#[derive(Default)]
 struct InspectionState {
     visited: BTreeSet<PathBuf>,
     repositories: usize,
+    remaining_bytes: usize,
+}
+
+impl Default for InspectionState {
+    fn default() -> Self {
+        Self {
+            visited: BTreeSet::new(),
+            repositories: 0,
+            remaining_bytes: eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES,
+        }
+    }
 }
 
 /// Resolves one declared Gitlink path to a canonical directory confined strictly
@@ -428,12 +441,12 @@ fn inspect_repository(
     // ancestor/final entry cannot then redirect nested inspection to an
     // external repository.
     let mut children = Vec::new();
-    for (path, declared) in gitlink_entries(root)? {
+    for (path, declared) in gitlink_entries(root, &mut state.remaining_bytes)? {
         let child = root.join(&path);
         let canonical_child = confined_child(root, &canonical_root, &path)?;
         children.push((child, declared, canonical_child));
     }
-    if concealed_entries_present(root)? {
+    if concealed_entries_present(root, &mut state.remaining_bytes)? {
         return Err(if depth == 0 {
             SourceProvenanceError::ConcealedIndex
         } else {
@@ -450,6 +463,7 @@ fn inspect_repository(
             "--ignored=matching",
             "--ignore-submodules=none",
         ],
+        &mut state.remaining_bytes,
     )?;
     let mut dirty = status_has_dirty_content(&status, reserved);
     for (child, declared, canonical_child) in children {
@@ -574,7 +588,8 @@ fn development_git(
     arguments: &[&str],
     limit: usize,
 ) -> Result<Vec<u8>, SourceProvenanceError> {
-    let mut child = Command::new(git)
+    let mut command = Command::new(git);
+    command
         .args([
             "--no-optional-locks",
             "-c",
@@ -589,7 +604,15 @@ fn development_git(
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(root)
+        .current_dir(root);
+    bounded_git_output(&mut command, limit)
+}
+
+fn bounded_git_output(
+    command: &mut Command,
+    limit: usize,
+) -> Result<Vec<u8>, SourceProvenanceError> {
+    let mut child = command
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -647,7 +670,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn development_identity_rejects_oversized_remote() -> Result<(), Box<dyn Error>> {
+    fn source_identity_reads_reject_oversized_remote() -> Result<(), Box<dyn Error>> {
         let repository = repository()?;
         let root = repository.path();
         let remote = format!("https://example.com/{}", "a".repeat(9 * 1024));
@@ -655,6 +678,10 @@ mod tests {
         let executable = Path::new("/usr/bin/git").canonicalize()?;
         assert_eq!(
             inspect_development_identity(root, &executable),
+            Err(SourceProvenanceError::GitOutputLimit)
+        );
+        assert_eq!(
+            inspect_source_provenance(root),
             Err(SourceProvenanceError::GitOutputLimit)
         );
         Ok(())
@@ -1173,8 +1200,8 @@ mod tests {
         let directory = repository()?;
         let root = directory.path();
         let mut counted = InspectionState {
-            visited: BTreeSet::new(),
             repositories: MAX_NESTED_REPOSITORIES,
+            ..InspectionState::default()
         };
         assert_eq!(
             inspect_repository(root, true, 0, &mut counted),
@@ -1182,7 +1209,7 @@ mod tests {
         );
         let mut revisited = InspectionState {
             visited: BTreeSet::from([root.canonicalize()?]),
-            repositories: 0,
+            ..InspectionState::default()
         };
         assert_eq!(
             inspect_repository(root, true, 0, &mut revisited),

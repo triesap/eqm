@@ -2,7 +2,7 @@
 
 use super::{CommandExecution, source_location};
 use crate::cli::ParsedCli;
-use crate::renderer::OutputPayload;
+use crate::renderer::{OutputPayload, bounded_human_json};
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
@@ -12,8 +12,8 @@ use eqm_manifest::{
     project_profile, project_runner, project_surface, project_target, project_waiver,
 };
 use eqm_protocol::{
-    CommandIdentity, DiagnosticDto, EvaluationModeDto, InvocationContextDto, ReportEnvelope,
-    SarifLogDto, ShowResultDto,
+    CommandIdentity, DiagnosticDto, EvaluationModeDto, InvocationContextDto, MAX_REPORT_JSON_BYTES,
+    ReportEnvelope, SarifLogDto, ShowResultDto,
 };
 use serde_json::Value;
 use std::error::Error;
@@ -29,6 +29,7 @@ struct Match {
 /// Returns one exact semantic entity without exposing parser-only fields.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
+    let format = parsed.global.format;
     let entity_kind = parsed.command.operands[0].clone();
     let entity_id = parsed.command.operands[1].clone();
     let request = SessionRequest::new(parsed.global, parsed.command.name);
@@ -62,12 +63,11 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         Some(result),
         Vec::new(),
     )?;
+    let heading = format!("{entity_kind} {entity_id}\nsource: {source_path}\n");
+    let human = bounded_human_json(&found.entity, &heading, format, MAX_REPORT_JSON_BYTES)?;
     Ok(CommandExecution {
         payload: OutputPayload {
-            human: format!(
-                "{entity_kind} {entity_id}\nsource: {source_path}\n{}",
-                serde_json::to_string_pretty(&found.entity)?
-            ),
+            human,
             json: serde_json::from_slice(&envelope.to_json()?)?,
             sarif: None,
             markdown: None,

@@ -37,8 +37,8 @@ pub use inventory::{
     validate_inventory_response,
 };
 pub use normalized::{
-    MAX_RESULT_BYTES, NormalizedTestResult, TestResultReadError, read_test_result,
-    read_test_result_for,
+    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_RESULT_BYTES, NormalizedTestResult,
+    TestResultReadError, read_test_result, read_test_result_for,
 };
 pub use persistence::{
     EvidenceWriteError, EvidenceWriteOutcome, persist_evidence_result,

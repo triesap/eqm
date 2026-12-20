@@ -1,6 +1,7 @@
 //! Deterministic output selection and atomic delivery.
 
 use crate::cli::{ColorWhen, OutputFormat};
+use eqm_protocol::{BoundedJsonError, MAX_OBLIGATION_QUERY_BYTES, to_bounded_json};
 use serde_json::Value;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -49,6 +50,8 @@ pub enum RenderError {
     UnsupportedFormat,
     /// JSON serialization failed.
     Json(serde_json::Error),
+    /// The complete command output, including framing, exceeds its limit.
+    LimitExceeded,
     /// Output filesystem or stream operation failed.
     Io(io::Error),
     /// Explicit output was a symbolic link.
@@ -60,6 +63,9 @@ impl Display for RenderError {
         match self {
             Self::UnsupportedFormat => formatter.write_str("unsupported output format"),
             Self::Json(error) => write!(formatter, "JSON rendering failed: {error}"),
+            Self::LimitExceeded => {
+                formatter.write_str("command output exceeds the complete response byte budget")
+            }
             Self::Io(error) => write!(formatter, "output failed: {error}"),
             Self::SymlinkOutput => {
                 formatter.write_str("explicit output may not be a symbolic link")
@@ -80,16 +86,54 @@ impl From<serde_json::Error> for RenderError {
     }
 }
 
+pub(crate) fn bounded_human_json(
+    value: &impl serde::Serialize,
+    heading: &str,
+    format: OutputFormat,
+    maximum: usize,
+) -> Result<String, Box<dyn Error>> {
+    if format != OutputFormat::Human {
+        return Ok(String::new());
+    }
+    let budget = maximum
+        .checked_sub(heading.len() + 1)
+        .ok_or(BoundedJsonError::LimitExceeded)?;
+    let bytes = eqm_protocol::to_bounded_pretty_json(value, budget)?;
+    Ok(format!("{heading}{}", String::from_utf8(bytes)?))
+}
+
 /// Selects exactly one deterministic representation.
 pub fn render(
     payload: &OutputPayload,
     format: OutputFormat,
 ) -> Result<RenderedDocument, RenderError> {
+    render_bounded(payload, format, MAX_OBLIGATION_QUERY_BYTES)
+}
+
+fn render_bounded(
+    payload: &OutputPayload,
+    format: OutputFormat,
+    limit: usize,
+) -> Result<RenderedDocument, RenderError> {
+    let remaining = limit.checked_sub(1).ok_or(RenderError::LimitExceeded)?;
+    let text = |value: &str| {
+        let value = value.trim_end_matches('\n').as_bytes();
+        if value.len() > remaining {
+            return Err(RenderError::LimitExceeded);
+        }
+        Ok(value.to_vec())
+    };
+    let json = |value: &Value| {
+        to_bounded_json(value, remaining).map_err(|error| match error {
+            BoundedJsonError::LimitExceeded => RenderError::LimitExceeded,
+            BoundedJsonError::Serialize(error) => RenderError::Json(error),
+        })
+    };
     let (mut bytes, machine) = match format {
-        OutputFormat::Human => (payload.human.as_bytes().to_vec(), false),
-        OutputFormat::Json => (serde_json::to_vec(&payload.json)?, true),
+        OutputFormat::Human => (text(&payload.human)?, false),
+        OutputFormat::Json => (json(&payload.json)?, true),
         OutputFormat::Sarif => (
-            serde_json::to_vec(
+            json(
                 payload
                     .sarif
                     .as_ref()
@@ -98,18 +142,15 @@ pub fn render(
             true,
         ),
         OutputFormat::Markdown => (
-            payload
-                .markdown
-                .as_ref()
-                .ok_or(RenderError::UnsupportedFormat)?
-                .as_bytes()
-                .to_vec(),
+            text(
+                payload
+                    .markdown
+                    .as_deref()
+                    .ok_or(RenderError::UnsupportedFormat)?,
+            )?,
             true,
         ),
     };
-    while bytes.last() == Some(&b'\n') {
-        bytes.pop();
-    }
     bytes.push(b'\n');
     Ok(RenderedDocument { bytes, machine })
 }
@@ -228,6 +269,57 @@ mod tests {
     }
 
     #[test]
+    fn compact_output_does_not_require_the_pretty_output_to_fit() -> Result<(), Box<dyn Error>> {
+        let json = serde_json::json!({"fields": ["one", "two"]});
+        let budget = serde_json::to_vec(&json)?.len() + 1;
+        let human = bounded_human_json(&json, "", OutputFormat::Json, budget)?;
+        assert!(human.is_empty());
+        let payload = OutputPayload {
+            human,
+            json: json.clone(),
+            sarif: None,
+            markdown: None,
+        };
+        assert_eq!(
+            render_bounded(&payload, OutputFormat::Json, budget)?
+                .bytes()
+                .len(),
+            budget
+        );
+        match bounded_human_json(&json, "", OutputFormat::Human, budget) {
+            Err(error) => assert!(matches!(
+                error.downcast_ref::<BoundedJsonError>(),
+                Some(BoundedJsonError::LimitExceeded)
+            )),
+            Ok(_) => return Err("over-budget pretty output was accepted".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complete_representation_budget_includes_framing_and_json_escaping()
+    -> Result<(), Box<dyn Error>> {
+        let mut payload = payload();
+        payload.json = serde_json::json!({"result": "\t\n\""});
+        payload.human = "é\n\n".into();
+        for format in [
+            OutputFormat::Json,
+            OutputFormat::Sarif,
+            OutputFormat::Human,
+            OutputFormat::Markdown,
+        ] {
+            let complete = render(&payload, format)?;
+            let limit = complete.bytes().len();
+            assert_eq!(render_bounded(&payload, format, limit)?, complete);
+            assert!(matches!(
+                render_bounded(&payload, format, limit - 1),
+                Err(RenderError::LimitExceeded)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn every_representation_is_one_deterministic_document() -> Result<(), Box<dyn Error>> {
         for format in [
             OutputFormat::Human,
@@ -292,7 +384,7 @@ mod tests {
             "context",
             "account.create.signup.identifier",
             "--max-bytes",
-            "1024",
+            "8192",
             "--no-progress",
         ])?
         else {
@@ -369,7 +461,7 @@ mod tests {
                     "context",
                     "account.create.signup.identifier",
                     "--max-bytes",
-                    "1024",
+                    "8192",
                 ],
                 repository.path(),
             ),

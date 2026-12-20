@@ -4,13 +4,31 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::{self, Display, Formatter};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Existing aggregate byte ceiling used for local document batches.
 pub const MAX_INGRESS_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Existing document-count ceiling used for local directory discovery.
 pub const MAX_INGRESS_ENTRIES: usize = 10_000;
+
+/// Trusted budgets for one repository discovery traversal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkspaceWalkLimits {
+    /// Cumulative entries enumerated, including unselected names.
+    pub entries: usize,
+    /// Maximum nesting below the traversal start.
+    pub depth: usize,
+}
+
+impl Default for WorkspaceWalkLimits {
+    fn default() -> Self {
+        Self {
+            entries: MAX_INGRESS_ENTRIES,
+            depth: 64,
+        }
+    }
+}
 
 /// Why a confined file could not be opened or read.
 #[derive(Debug)]
@@ -25,6 +43,8 @@ pub enum ConfinedReadError {
     TooLarge,
     /// The directory has more entries than the caller may enumerate.
     TooManyEntries,
+    /// The traversal exceeds its directory depth budget.
+    TooDeep,
     /// The file or its location changed after it was opened.
     Changed,
     /// This build has no supported native handle implementation.
@@ -41,6 +61,7 @@ impl Display for ConfinedReadError {
             Self::WrongType => f.write_str("unexpected confined filesystem entry type"),
             Self::TooLarge => f.write_str("confined file exceeds its read budget"),
             Self::TooManyEntries => f.write_str("confined directory exceeds its entry limit"),
+            Self::TooDeep => f.write_str("workspace discovery exceeds its depth budget"),
             Self::Changed => f.write_str("confined file changed after open"),
             Self::UnsupportedHost => f.write_str("native confined reads are unavailable"),
             Self::Io(error) => Display::fmt(error, f),
@@ -192,6 +213,32 @@ pub fn list_confined(
         let _ = (root, relative, limit);
         Err(ConfinedReadError::UnsupportedHost)
     }
+}
+
+/// Enumerates non-directory names below a workspace without walking nested VCS
+/// owners or generated output. Every enumerated directory entry is charged to
+/// one shared counter, including entries that will not match source patterns.
+pub(crate) fn workspace_entries(
+    root: &Path,
+    start: &Path,
+    limits: WorkspaceWalkLimits,
+) -> Result<Vec<(PathBuf, WorkspaceEntryKind)>, ConfinedReadError> {
+    #[cfg(unix)]
+    {
+        native::workspace_entries(root, start, limits)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, start, limits);
+        Err(ConfinedReadError::UnsupportedHost)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorkspaceEntryKind {
+    RegularFile,
+    Symlink,
+    Other,
 }
 
 /// Returns the kernel read-only flag of a canonical directory opened without links.
@@ -456,6 +503,129 @@ mod native {
             return Err(ConfinedReadError::Changed);
         }
         Ok(names)
+    }
+
+    pub(super) fn workspace_entries(
+        root: &Path,
+        start: &Path,
+        limits: WorkspaceWalkLimits,
+    ) -> Result<Vec<(PathBuf, WorkspaceEntryKind)>, ConfinedReadError> {
+        let relative = start
+            .strip_prefix(root)
+            .map_err(|_| ConfinedReadError::InvalidPath)?;
+        let start = if relative.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            checked_path(root, relative)?
+        };
+        let mut pending = vec![(start, 0_usize, None)];
+        let mut files = Vec::new();
+        let mut remaining = limits.entries;
+        while let Some((path, depth, expected)) = pending.pop() {
+            if depth > limits.depth {
+                return Err(ConfinedReadError::TooDeep);
+            }
+            let directory = directory_handle(&path)?;
+            let before = fstat(&directory).map_err(io_error)?;
+            if expected
+                .as_ref()
+                .is_some_and(|expected| !same_snapshot(expected, &before))
+            {
+                return Err(ConfinedReadError::Changed);
+            }
+            if path != root && nested_owner_marker(&directory)? {
+                check_directory_snapshot(&path, &before)?;
+                continue;
+            }
+            for entry in Dir::read_from(&directory).map_err(io_error)? {
+                let entry = entry.map_err(io_error)?;
+                let name = entry.file_name().to_bytes();
+                if matches!(name, b"." | b"..") {
+                    continue;
+                }
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or(ConfinedReadError::TooManyEntries)?;
+                if matches!(name, b".git" | b".eqm") {
+                    continue;
+                }
+                let name = OsStr::from_bytes(name);
+                let stat = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(after_inspection)?;
+                let entry_path = path.join(name);
+                let kind = match FileType::from_raw_mode(stat.st_mode) {
+                    FileType::Directory => {
+                        pending.push((
+                            entry_path,
+                            depth.checked_add(1).ok_or(ConfinedReadError::TooDeep)?,
+                            Some(stat),
+                        ));
+                        continue;
+                    }
+                    FileType::RegularFile => WorkspaceEntryKind::RegularFile,
+                    FileType::Symlink => WorkspaceEntryKind::Symlink,
+                    _ => WorkspaceEntryKind::Other,
+                };
+                files.push((entry_path, kind));
+            }
+            check_directory_snapshot(&path, &before)?;
+        }
+        files.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        Ok(files)
+    }
+
+    fn check_directory_snapshot(path: &Path, before: &Stat) -> Result<(), ConfinedReadError> {
+        let current = directory_handle(path).map_err(|_| ConfinedReadError::Changed)?;
+        if !same_snapshot(before, &fstat(&current).map_err(io_error)?) {
+            return Err(ConfinedReadError::Changed);
+        }
+        Ok(())
+    }
+
+    fn nested_owner_marker(directory: &File) -> Result<bool, ConfinedReadError> {
+        let metadata = match statat(directory, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(metadata) => metadata,
+            Err(Errno::NOENT) => return Ok(false),
+            Err(error) => return Err(io_error(error)),
+        };
+        match FileType::from_raw_mode(metadata.st_mode) {
+            FileType::Directory => Ok(true),
+            FileType::RegularFile => {
+                const MARKER_LIMIT: u64 = 8 * 1024;
+                let marker = File::from(
+                    openat(directory, ".git", INPUT, Mode::empty()).map_err(after_inspection)?,
+                );
+                if !same_snapshot(&metadata, &fstat(&marker).map_err(io_error)?) {
+                    return Err(ConfinedReadError::Changed);
+                }
+                let mut bytes = Vec::new();
+                (&marker)
+                    .take(MARKER_LIMIT + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(ConfinedReadError::Io)?;
+                if bytes.len() as u64 > MARKER_LIMIT {
+                    return Err(ConfinedReadError::TooLarge);
+                }
+                let named = statat(directory, ".git", AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(after_inspection)?;
+                if !same_snapshot(&metadata, &named)
+                    || !same_snapshot(&metadata, &fstat(&marker).map_err(io_error)?)
+                {
+                    return Err(ConfinedReadError::Changed);
+                }
+                let reference = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| text.trim_end_matches(['\r', '\n']).strip_prefix("gitdir: "));
+                if !reference
+                    .is_some_and(|path| !path.is_empty() && !path.contains(['\0', '\r', '\n']))
+                {
+                    return Err(ConfinedReadError::WrongType);
+                }
+                Ok(true)
+            }
+            FileType::Symlink => Err(ConfinedReadError::Symlink),
+            _ => Err(ConfinedReadError::WrongType),
+        }
     }
 
     fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf, ConfinedReadError> {

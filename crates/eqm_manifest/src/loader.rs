@@ -1,12 +1,16 @@
 //! End-to-end authored workspace loading into unresolved graph input.
 
+use crate::config::select_workspace_config_bounded;
+use crate::confined::{MAX_INGRESS_BATCH_BYTES, WorkspaceWalkLimits};
 use crate::conversion::extensions;
+use crate::discovery::discover_sources_bounded;
+use crate::lockfile::load_lockfile_bounded;
+use crate::validation::decode_sources_bounded;
 use crate::{
     ConfigError, ContractEntity, ConversionError, DiscoveryError, DocumentDto, LockError,
     ValidationError, WorkspaceLock, convert_binding_with_roots, convert_cohort, convert_contract,
     convert_participation, convert_policy, convert_profile, convert_provider, convert_runner,
-    convert_scenario, convert_waiver, decode_sources, discover_sources, load_lockfile,
-    select_workspace_config,
+    convert_scenario, convert_waiver,
 };
 use eqm_domain::{
     AdapterLockIdentity, ImportLockIdentity, OwnerRef, ProviderId, RepoPath, RoleId, SchemaVersion,
@@ -60,11 +64,41 @@ pub fn load_workspace(
     start: &Path,
     explicit: Option<&RepoPath>,
 ) -> Result<LoadedWorkspace, LoadError> {
-    let config = select_workspace_config(start, explicit).map_err(LoadError::Config)?;
-    let sources = discover_sources(&config).map_err(LoadError::Discovery)?;
-    let documents =
-        decode_sources(config.repository_root(), &sources).map_err(LoadError::Validation)?;
-    let lock = load_lockfile(&config).map_err(LoadError::Lock)?;
+    load_workspace_with_limits(start, explicit, WorkspaceLoadLimits::default())
+}
+
+/// Trusted resource budgets applied to workspace loading before graph execution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkspaceLoadLimits {
+    /// Entry and depth ceilings for each discovery traversal.
+    pub traversal: WorkspaceWalkLimits,
+    /// Total bytes shared by configuration, source documents and lockfile.
+    pub bytes: usize,
+}
+
+impl Default for WorkspaceLoadLimits {
+    fn default() -> Self {
+        Self {
+            traversal: WorkspaceWalkLimits::default(),
+            bytes: MAX_INGRESS_BATCH_BYTES,
+        }
+    }
+}
+
+/// Loads and validates the whole workspace under trusted input limits.
+pub fn load_workspace_with_limits(
+    start: &Path,
+    explicit: Option<&RepoPath>,
+    limits: WorkspaceLoadLimits,
+) -> Result<LoadedWorkspace, LoadError> {
+    let mut remaining = limits.bytes;
+    let config = select_workspace_config_bounded(start, explicit, limits.traversal, &mut remaining)
+        .map_err(LoadError::Config)?;
+    let sources =
+        discover_sources_bounded(&config, limits.traversal).map_err(LoadError::Discovery)?;
+    let documents = decode_sources_bounded(config.repository_root(), &sources, &mut remaining)
+        .map_err(LoadError::Validation)?;
+    let lock = load_lockfile_bounded(&config, &mut remaining).map_err(LoadError::Lock)?;
 
     let mut input = WorkspaceGraphInput {
         extensions: extensions(&config.dto().extensions, "eqm.toml")

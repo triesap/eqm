@@ -6,6 +6,7 @@ mod acquisition_plan;
 mod adapter;
 mod admission;
 mod attestation;
+mod bounded_json;
 mod canonical;
 mod evidence;
 pub mod query_v2;
@@ -23,6 +24,7 @@ pub use acquisition_plan::*;
 pub use admission::{
     AdmittedEvidenceV2, EvidenceAdmissionContext, EvidenceAdmissionError, admit_evidence,
 };
+pub use bounded_json::{BoundedJsonError, to_bounded_json, to_bounded_pretty_json};
 pub use canonical::{
     CanonicalCollectionError, CanonicalSet, canonical_member_bytes, is_authored_nfc,
 };
@@ -55,8 +57,8 @@ pub use records::{
 };
 pub use report::{
     CommandIdentity, CommandResultDto, DiagnosticDto, EvaluationModeDto, InvocationContextDto,
-    ProfileValueDto, ReportBuildError, ReportEnvelope, ResultSchema, SeverityDto,
-    SourceLocationDto, SourcePositionDto, ToolVersionDto,
+    MAX_REPORT_JSON_BYTES, ProfileValueDto, ReportBuildError, ReportEnvelope, ResultSchema,
+    SeverityDto, SourceLocationDto, SourcePositionDto, ToolVersionDto,
 };
 pub use results::*;
 pub use sarif::{

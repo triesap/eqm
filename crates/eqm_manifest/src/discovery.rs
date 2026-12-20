@@ -1,13 +1,15 @@
 //! Deterministic lexical discovery of authored manifest sources.
 
 use crate::WorkspaceConfig;
+use crate::confined::{
+    ConfinedReadError, WorkspaceEntryKind, WorkspaceWalkLimits, workspace_entries,
+};
 use eqm_domain::RepoPath;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use unicode_normalization::UnicodeNormalization;
 
 /// One closed authored source class.
@@ -54,6 +56,13 @@ impl DiscoveredSource {
 
 /// Expands every configured source class in stable repository-path order.
 pub fn discover_sources(config: &WorkspaceConfig) -> Result<Vec<DiscoveredSource>, DiscoveryError> {
+    discover_sources_bounded(config, WorkspaceWalkLimits::default())
+}
+
+pub(crate) fn discover_sources_bounded(
+    config: &WorkspaceConfig,
+    limits: WorkspaceWalkLimits,
+) -> Result<Vec<DiscoveredSource>, DiscoveryError> {
     let config_directory = config
         .config_path()
         .parent()
@@ -80,13 +89,16 @@ pub fn discover_sources(config: &WorkspaceConfig) -> Result<Vec<DiscoveredSource
         .map(|(class, patterns)| Ok((class, build_matcher(patterns)?)))
         .collect::<Result<Vec<_>, DiscoveryError>>()?;
 
-    let mut candidates = Vec::new();
-    walk(config.repository_root(), config_directory, &mut candidates)?;
-    candidates.sort();
+    let candidates = workspace_entries(config.repository_root(), config_directory, limits)
+        .map_err(|error| match error {
+            ConfinedReadError::TooManyEntries => DiscoveryError::EntryLimit,
+            ConfinedReadError::TooDeep => DiscoveryError::DepthLimit,
+            _ => DiscoveryError::Filesystem,
+        })?;
 
     let mut portable_paths = BTreeMap::<Box<str>, RepoPath>::new();
     let mut discovered = Vec::new();
-    for absolute in candidates {
+    for (absolute, kind) in candidates {
         let relative_to_config = absolute
             .strip_prefix(config_directory)
             .map_err(|_| DiscoveryError::OutsideConfigDirectory)?;
@@ -101,12 +113,11 @@ pub fn discover_sources(config: &WorkspaceConfig) -> Result<Vec<DiscoveredSource
         if matching.len() != 1 {
             return Err(DiscoveryError::MultipleSourceClasses);
         }
-        if fs::symlink_metadata(&absolute)
-            .map_err(|_| DiscoveryError::Filesystem)?
-            .file_type()
-            .is_symlink()
-        {
+        if kind == WorkspaceEntryKind::Symlink {
             return Err(DiscoveryError::SymlinkSource);
+        }
+        if kind != WorkspaceEntryKind::RegularFile {
+            return Err(DiscoveryError::NonRegularSource);
         }
         let relative = absolute
             .strip_prefix(config.repository_root())
@@ -163,34 +174,6 @@ fn validate_pattern(pattern: &str) -> Result<(), DiscoveryError> {
     Ok(())
 }
 
-fn walk(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), DiscoveryError> {
-    if directory != root && directory.join(".git").exists() {
-        return Ok(());
-    }
-    let relative = directory
-        .strip_prefix(root)
-        .map_err(|_| DiscoveryError::OutsideRepository)?;
-    let mut entries =
-        crate::confined::list_confined(root, relative, crate::confined::MAX_INGRESS_ENTRIES)
-            .map_err(|_| DiscoveryError::Filesystem)?;
-    entries.sort_unstable();
-    for name in entries {
-        if name == ".git" || name == ".eqm" {
-            continue;
-        }
-        let path = directory.join(name);
-        let file_type = fs::symlink_metadata(&path)
-            .map_err(|_| DiscoveryError::Filesystem)?
-            .file_type();
-        if file_type.is_dir() {
-            walk(root, &path, files)?;
-        } else if file_type.is_file() || file_type.is_symlink() {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
 fn slash_path(path: &Path) -> Result<String, DiscoveryError> {
     let mut segments = Vec::new();
     for component in path.components() {
@@ -216,6 +199,10 @@ pub enum DiscoveryError {
     InvalidPattern,
     /// Filesystem enumeration or input failed.
     Filesystem,
+    /// Discovery exceeded its cumulative entry budget.
+    EntryLimit,
+    /// Discovery exceeded its nesting budget.
+    DepthLimit,
     /// A discovered path was not normalized and portable.
     InvalidPath,
     /// A candidate escaped the config directory.
@@ -224,6 +211,8 @@ pub enum DiscoveryError {
     OutsideRepository,
     /// Authored metadata was a symlink.
     SymlinkSource,
+    /// Authored metadata matched a non-regular filesystem entry.
+    NonRegularSource,
     /// Two paths collide under portable comparison.
     PortableCollision,
     /// One file matched more than one source class.
@@ -242,6 +231,7 @@ impl Error for DiscoveryError {}
 mod tests {
     use super::*;
     use crate::select_workspace_config;
+    use std::fs;
 
     const CONFIG: &str = r#"schema = "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/manifest/workspace.schema.json"
 contract_sources = ["eqm/contracts/**/*.toml"]
@@ -251,6 +241,57 @@ profile_sources = ["eqm/profiles/**/*.toml"]
 runner_sources = ["eqm/runners/**/*.toml"]
 waiver_sources = ["eqm/waivers/**/*.toml"]
 "#;
+
+    #[test]
+    fn traversal_counts_unselected_entries_across_directories() -> Result<(), Box<dyn Error>> {
+        let fixture = repository()?;
+        let root = fixture.path();
+        for name in ["elsewhere/left", "elsewhere/right"] {
+            fs::create_dir_all(root.join(name))?;
+            for index in 0..5 {
+                fs::write(root.join(name).join(format!("ignored-{index}")), b"ignored")?;
+            }
+        }
+        let config = select_workspace_config(root, Some(&RepoPath::new("eqm.toml")?))?;
+        let limits = WorkspaceWalkLimits {
+            entries: 14,
+            depth: 16,
+        };
+        assert_eq!(
+            discover_sources_bounded(&config, limits),
+            Err(DiscoveryError::EntryLimit)
+        );
+        assert!(discover_sources(&config).is_ok());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_selected_special_entry_is_rejected_without_opening_it() -> Result<(), Box<dyn Error>> {
+        let fixture = repository()?;
+        let root = fixture.path();
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(root.join("eqm/contracts/not-a-file.toml"))
+            .status()?;
+        assert!(fifo.success());
+        let config = select_workspace_config(root, Some(&RepoPath::new("eqm.toml")?))?;
+        assert_eq!(
+            discover_sources(&config),
+            Err(DiscoveryError::NonRegularSource)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_git_marker_cannot_hide_a_workspace_subtree() -> Result<(), Box<dyn Error>> {
+        let fixture = repository()?;
+        let root = fixture.path();
+        std::os::unix::fs::symlink("absent", root.join("eqm/contracts/.git"))?;
+        let config = select_workspace_config(root, Some(&RepoPath::new("eqm.toml")?))?;
+        assert_eq!(discover_sources(&config), Err(DiscoveryError::Filesystem));
+        Ok(())
+    }
 
     fn repository() -> Result<tempfile::TempDir, Box<dyn Error>> {
         let directory = tempfile::tempdir()?;

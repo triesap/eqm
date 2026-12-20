@@ -7,16 +7,20 @@
 
 use crate::host_execution::LocalHostPolicy;
 use eqm_domain::{
-    AdapterDefinition, CampaignId, PlanId, RunId, RunnerBackend, RunnerLimits, Sha256Digest,
+    AdapterDefinition, CampaignId, EvidenceSelector, PlanId, RunId, RunnerBackend, RunnerLimits,
+    Sha256Digest,
 };
+use eqm_manifest::confined::{ConfinedFile, ConfinedReadError, MAX_INGRESS_BATCH_BYTES};
 use eqm_protocol::{AcquisitionPreviewDto, AdapterRequestDto, AdapterResponseDto};
 pub use eqm_runner::{AcquisitionScheduler, ScheduleError, ScheduledJob, ScheduledOutcome};
 use eqm_runner::{
     AdapterExecutionAuthority, AdapterInvocationError, CancellationToken, ContainerAuthority,
     ContainerError, ContainerPlan, EvidenceWriteError, EvidenceWriteOutcome, ExecutionReport,
     InvocationBindings, LocalExecutionContext, LocalExecutionError, LockedLocalProgram,
-    ResolvedProgram, ResolvedRunner, execute_local_process, execute_locked_local_process,
+    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_RESULT_BYTES, NormalizedTestResult, ResolvedProgram,
+    ResolvedRunner, TestResultReadError, execute_local_process, execute_locked_local_process,
     invoke_adapter, persist_evidence_result_cancellable, prepare_container_execution,
+    read_test_result_for,
 };
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -88,6 +92,66 @@ impl Error for BackendExecutionError {
             Self::Local(error) => Some(error),
             Self::Container(error) => Some(error),
         }
+    }
+}
+
+/// Cumulative result and attachment limits for one approved acquisition batch.
+pub struct AcquisitionResultBudget {
+    result_bytes: usize,
+    attachments: usize,
+    attachment_bytes: u64,
+}
+
+impl Default for AcquisitionResultBudget {
+    fn default() -> Self {
+        Self::new(
+            MAX_INGRESS_BATCH_BYTES,
+            MAX_ATTACHMENTS,
+            MAX_ATTACHMENT_BYTES,
+        )
+    }
+}
+
+impl AcquisitionResultBudget {
+    /// Supplies batch-wide limits independently of authored runner inputs.
+    #[must_use]
+    pub const fn new(result_bytes: usize, attachments: usize, attachment_bytes: u64) -> Self {
+        Self {
+            result_bytes,
+            attachments,
+            attachment_bytes,
+        }
+    }
+
+    /// Admits one confined result against its per-result and remaining batch limits.
+    pub fn read(
+        &mut self,
+        file: ConfinedFile,
+        expected: &EvidenceSelector,
+    ) -> Result<NormalizedTestResult, Box<dyn Error>> {
+        let bytes = file
+            .read(MAX_RESULT_BYTES, &mut self.result_bytes)
+            .map_err(|error| -> Box<dyn Error> {
+                match error {
+                    ConfinedReadError::TooLarge => TestResultReadError::TooLarge.into(),
+                    _ => error.into(),
+                }
+            })?;
+        let result = read_test_result_for(&bytes, expected)?;
+        let remaining_attachments = self
+            .attachments
+            .checked_sub(result.attachments().len())
+            .ok_or(TestResultReadError::AttachmentLimit)?;
+        let remaining_bytes = result
+            .attachments()
+            .values()
+            .try_fold(self.attachment_bytes, |remaining, attachment| {
+                remaining.checked_sub(attachment.size())
+            })
+            .ok_or(TestResultReadError::AttachmentLimit)?;
+        self.attachments = remaining_attachments;
+        self.attachment_bytes = remaining_bytes;
+        Ok(result)
     }
 }
 
@@ -541,6 +605,61 @@ pub trait EvidenceVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn result_and_attachment_limits_accumulate_across_confined_workers()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let result_name = Path::new("result.json");
+        let result = serde_json::json!({
+            "schema": eqm_protocol::TEST_RESULT_SCHEMA.to_string(),
+            "selector": { "kind": "test", "framework": "cargo", "test_id": "sample", "suite": null },
+            "attempts": [{ "number": 1, "outcome": "passed", "started_at": "2026-08-07T12:00:00Z", "finished_at": "2026-08-07T12:00:01Z", "message": null }],
+            "counts": { "selected": 1, "passed": 1, "failed": 0, "skipped": 0, "filtered": 0, "quarantined": 0 },
+            "started_at": "2026-08-07T12:00:00Z", "finished_at": "2026-08-07T12:00:01Z",
+            "attachments": [{ "name": "sample.txt", "media_type": "text/plain", "digest": Sha256Digest::hash_content(b"sample").to_string(), "size": 6 }]
+        });
+        let bytes = serde_json::to_vec(&result)?;
+        std::fs::write(root.join(result_name), &bytes)?;
+        let expected = EvidenceSelector::Test {
+            framework: eqm_domain::SelectorText::new("cargo")?,
+            test_id: eqm_domain::SelectorText::new("sample")?,
+            suite: None,
+        };
+        for (mut budget, denial) in [
+            (
+                AcquisitionResultBudget::new(bytes.len(), 2, 12),
+                TestResultReadError::TooLarge,
+            ),
+            (
+                AcquisitionResultBudget::new(2 * bytes.len(), 1, 12),
+                TestResultReadError::AttachmentLimit,
+            ),
+            (
+                AcquisitionResultBudget::new(2 * bytes.len(), 2, 6),
+                TestResultReadError::AttachmentLimit,
+            ),
+        ] {
+            assert_eq!(
+                budget
+                    .read(ConfinedFile::open(&root, result_name)?, &expected)?
+                    .attachments()
+                    .len(),
+                1
+            );
+            let error = budget
+                .read(ConfinedFile::open(&root, result_name)?, &expected)
+                .err()
+                .ok_or("second over-budget result was admitted")?;
+            assert_eq!(error.downcast_ref::<TestResultReadError>(), Some(&denial));
+        }
+        Ok(())
+    }
     use eqm_protocol::{MAX_SAFE_INTEGER, PlannedInvocationDto, WireUint};
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};

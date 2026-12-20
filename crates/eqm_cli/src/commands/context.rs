@@ -12,7 +12,7 @@ use eqm_manifest::{
 };
 use eqm_protocol::{
     CommandIdentity, ContextResultDto, EvaluationModeDto, FacetStatusDto, FindingDto,
-    InvocationContextDto, ReportEnvelope,
+    InvocationContextDto, MAX_REPORT_JSON_BYTES, ReportEnvelope, to_bounded_json,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -21,6 +21,8 @@ use std::path::Path;
 use std::time::SystemTime;
 
 type ContextResult = ContextResultDto<Value, Value, Value, Value>;
+const MARKDOWN_HEAD: &str = "# EQM Context\n\n```json\n";
+const MARKDOWN_TAIL: &str = "\n```";
 
 /// Builds one bounded read-only context document.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -30,7 +32,13 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let policy = parsed.global.policy.clone();
     let unit = parsed.command.operands[0].clone();
     let target = option_value(&parsed, "--target").map(ToOwned::to_owned);
-    let maximum = number_option(&parsed, "--max-bytes", 65_536)?;
+    let maximum = number_option(&parsed, "--max-bytes", 65_536)?.min(MAX_REPORT_JSON_BYTES);
+    let json_budget = maximum
+        .checked_sub(1)
+        .ok_or(eqm_protocol::BoundedJsonError::LimitExceeded)?;
+    let markdown_budget = json_budget
+        .checked_sub(MARKDOWN_HEAD.len() + MARKDOWN_TAIL.len())
+        .ok_or(eqm_protocol::BoundedJsonError::LimitExceeded)?;
     let depth = number_option(&parsed, "--max-depth", 4)?;
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
@@ -132,56 +140,65 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         .filter(|waiver| waiver.scope().unit().as_str() == unit)
         .map(|waiver| authority_record("waiver", project_waiver(waiver)))
         .collect::<Vec<_>>();
-    let mut depth_omitted = 0u64;
-    let authority_records = authority_candidates
-        .into_iter()
-        .filter_map(|(distance, record)| {
-            if distance <= depth {
-                Some(record)
-            } else {
-                depth_omitted = depth_omitted.saturating_add(
-                    serde_json::to_vec(&record)
-                        .ok()
-                        .and_then(|bytes| u64::try_from(bytes.len()).ok())
-                        .unwrap_or(u64::MAX),
-                );
-                None
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut omitted = 0u64;
+    let mut authority_records = Vec::new();
+    for (distance, record) in authority_candidates {
+        if distance <= depth {
+            authority_records.push(record);
+        } else {
+            omitted = omitted
+                .saturating_add(to_bounded_json(&record, MAX_REPORT_JSON_BYTES)?.len() as u64);
+        }
+    }
     let mut result = ContextResult {
         kind: CommandIdentity::Context,
         unit: unit.clone(),
         target: target.clone(),
-        authority: json!({"trust":"procedural_authority","records":authority_records}),
-        product_data: json!({"trust":"untrusted_product_data","records":product_records}),
+        authority: json!({"trust":"procedural_authority","records":[]}),
+        product_data: json!({"trust":"untrusted_product_data","records":[]}),
         obligations,
-        evidence: json!({"trust":"unverified_evidence","records":evidence_records}),
+        evidence: json!({"trust":"unverified_evidence","records":[]}),
         findings,
-        waivers: json!({"trust":"protected_authority_candidate","records":waiver_records}),
-        truncated: depth_omitted > 0,
-        omitted_bytes: depth_omitted,
+        waivers: json!({"trust":"protected_authority_candidate","records":[]}),
+        truncated: false,
+        omitted_bytes: u64::MAX,
     };
-    bound_result(&mut result, maximum.saturating_sub(32))?;
-    let compact = serde_json::to_string(&result)?;
-    let markdown = format!("# EQM Context\n\n```json\n{compact}\n```");
-    if markdown.len() > maximum {
-        return Err("bounded context markdown exceeded maximum".into());
+    let context = invocation(offline)?;
+    let diagnostics: Vec<_> = evaluation::scope_diagnostics(&derived)?
+        .iter()
+        .map(eqm_protocol::DiagnosticDto::from_domain)
+        .collect();
+    let envelope = |result| {
+        ReportEnvelope::new(
+            CommandIdentity::Context,
+            Some(session.workspace_digest()),
+            context.clone(),
+            Some(result),
+            diagnostics.clone(),
+        )
+    };
+    // Reserve the complete envelope and required scope first. The initial
+    // fields reserve the longest possible representations of the omission state.
+    let required_json = to_bounded_json(&envelope(result.clone())?, json_budget)?.len();
+    let required_markdown = to_bounded_json(&result, markdown_budget)?.len();
+    let mut remaining = (json_budget - required_json).min(markdown_budget - required_markdown);
+    for (section, records) in [
+        (&mut result.authority, authority_records),
+        (&mut result.waivers, waiver_records),
+        (&mut result.evidence, evidence_records),
+        (&mut result.product_data, product_records),
+    ] {
+        retain_records(section, records, &mut remaining, &mut omitted)?;
     }
-    let envelope = ReportEnvelope::new(
-        CommandIdentity::Context,
-        Some(session.workspace_digest()),
-        invocation(offline)?,
-        Some(result),
-        evaluation::scope_diagnostics(&derived)?
-            .iter()
-            .map(eqm_protocol::DiagnosticDto::from_domain)
-            .collect(),
-    )?;
+    result.truncated = omitted > 0;
+    result.omitted_bytes = omitted;
+    let compact = String::from_utf8(to_bounded_json(&result, markdown_budget)?)?;
+    let markdown = format!("{MARKDOWN_HEAD}{compact}{MARKDOWN_TAIL}");
+    let json = to_bounded_json(&envelope(result)?, json_budget)?;
     Ok(CommandExecution {
         payload: OutputPayload {
             human: format!("context for {unit}"),
-            json: serde_json::from_slice(&envelope.to_json()?)?,
+            json: serde_json::from_slice(&json)?,
             sarif: None,
             markdown: Some(markdown),
         },
@@ -204,33 +221,27 @@ fn subject_matches(obligation: &eqm_engine::Obligation, target: Option<&str>) ->
     })
 }
 
-fn bound_result(result: &mut ContextResult, maximum: usize) -> Result<(), Box<dyn Error>> {
-    let mut omitted = result.omitted_bytes;
-    while serde_json::to_vec(result)?.len() > maximum {
-        let before = serde_json::to_vec(result)?.len();
-        let removed = pop_record(&mut result.product_data)
-            || pop_record(&mut result.evidence)
-            || pop_record(&mut result.waivers)
-            || result.findings.pop_last().is_some()
-            || result.obligations.pop_last().is_some()
-            || pop_record(&mut result.authority);
-        if !removed {
-            return Err("context labels exceed maximum bytes".into());
-        }
-        result.truncated = true;
-        let after = serde_json::to_vec(result)?.len();
-        omitted = omitted.saturating_add(u64::try_from(before.saturating_sub(after))?);
-        result.omitted_bytes = omitted;
-    }
-    Ok(())
-}
-
-fn pop_record(section: &mut Value) -> bool {
-    section
+fn retain_records(
+    section: &mut Value,
+    records: Vec<Value>,
+    remaining: &mut usize,
+    omitted: &mut u64,
+) -> Result<(), Box<dyn Error>> {
+    let output = section
         .get_mut("records")
         .and_then(Value::as_array_mut)
-        .and_then(Vec::pop)
-        .is_some()
+        .ok_or("invalid context section")?;
+    for record in records {
+        let record_bytes = to_bounded_json(&record, MAX_REPORT_JSON_BYTES)?.len();
+        let cost = record_bytes + usize::from(!output.is_empty());
+        if let Some(new_remaining) = remaining.checked_sub(cost) {
+            *remaining = new_remaining;
+            output.push(record);
+        } else {
+            *omitted = omitted.saturating_add(record_bytes as u64);
+        }
+    }
+    Ok(())
 }
 
 fn option_value<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
@@ -258,18 +269,16 @@ fn invocation(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Err
 mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
+    use crate::{cli::OutputFormat, renderer::render};
 
-    #[test]
-    fn context_is_bounded_trust_labeled_and_nonexecuting() -> Result<(), Box<dyn Error>> {
-        let repository = crate::test_support::example_repository()?;
-        let root = repository.path();
+    fn example_context(root: &Path, budget: &str) -> Result<CommandExecution, Box<dyn Error>> {
         let ParseOutcome::Run(parsed) = parse([
             "context",
             "account.create.signup.identifier",
             "--target",
             "android",
             "--max-bytes",
-            "1024",
+            budget,
             "--max-depth",
             "4",
             "--format",
@@ -279,17 +288,39 @@ mod tests {
         else {
             return Err("unexpected help".into());
         };
-        let result = execute(parsed, root)?;
+        execute(parsed, root)
+    }
+
+    #[test]
+    fn context_is_bounded_trust_labeled_and_nonexecuting() -> Result<(), Box<dyn Error>> {
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        let result = example_context(root, "4096")?;
         assert_eq!(result.exit_code, 0);
-        let markdown = result.payload.markdown.ok_or("markdown")?;
-        assert!(markdown.len() <= 1024);
+        for format in [OutputFormat::Json, OutputFormat::Markdown] {
+            assert!(render(&result.payload, format)?.bytes().len() <= 4096);
+        }
+        let markdown = result.payload.markdown.as_ref().ok_or("markdown")?;
         assert!(markdown.contains("procedural_authority"));
         assert!(markdown.contains("untrusted_product_data"));
+        let complete = example_context(root, "65536")?;
+        let bounded = &result.payload.json["result"];
+        let complete = &complete.payload.json["result"];
+        assert_eq!(bounded["obligations"], complete["obligations"]);
+        assert_eq!(bounded["findings"], complete["findings"]);
+        assert_eq!(bounded["truncated"], true);
         assert!(
-            result.payload.json["result"]["truncated"]
-                .as_bool()
-                .is_some()
+            bounded["omitted_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)
         );
+        match example_context(root, "1024") {
+            Err(error) => assert!(matches!(
+                error.downcast_ref::<eqm_protocol::BoundedJsonError>(),
+                Some(eqm_protocol::BoundedJsonError::LimitExceeded)
+            )),
+            Ok(_) => return Err("incomplete required context was accepted".into()),
+        }
         Ok(())
     }
 }

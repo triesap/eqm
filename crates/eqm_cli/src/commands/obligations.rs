@@ -93,6 +93,9 @@ fn execute_query(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Qu
             SessionError::Resolve(_) | SessionError::Expand(_) | SessionError::Cohort(_) => {
                 ObligationQueryErrorCode::InvalidAuthority
             }
+            SessionError::ExpansionBudget
+            | SessionError::FragmentByteBudget
+            | SessionError::ProfileBudget => ObligationQueryErrorCode::ResourceLimit,
             _ => ObligationQueryErrorCode::InternalFailure,
         };
         let source = match &e {
@@ -169,14 +172,14 @@ fn query_payload(
         sarif: None,
         markdown: None,
     };
-    let rendered = crate::renderer::render(&payload, OutputFormat::Json)
-        .map_err(|e| failed(ObligationQueryErrorCode::InternalFailure, e))?;
-    if rendered.bytes().len() > MAX_OBLIGATION_QUERY_BYTES {
-        return Err(failed(
-            ObligationQueryErrorCode::ResourceLimit,
-            "complete rendered query exceeds byte ceiling",
-        ));
-    }
+    crate::renderer::render(&payload, OutputFormat::Json).map_err(|error| {
+        let code = if matches!(error, crate::renderer::RenderError::LimitExceeded) {
+            ObligationQueryErrorCode::ResourceLimit
+        } else {
+            ObligationQueryErrorCode::InternalFailure
+        };
+        failed(code, error)
+    })?;
     Ok(payload)
 }
 
@@ -208,10 +211,24 @@ fn load_error_code(error: &eqm_manifest::LoadError) -> ObligationQueryErrorCode 
         )
         | LoadError::Discovery(DiscoveryError::Filesystem)
         | LoadError::Lock(LockError::Unavailable) => ObligationQueryErrorCode::UnavailableWorkspace,
+        LoadError::Config(
+            ConfigError::DiscoveryLimit
+            | ConfigError::DiscoveryDepth
+            | ConfigError::TotalBytesExceeded
+            | ConfigError::Parse(eqm_manifest::ParseError::DocumentTooLarge)
+            | ConfigError::ValueBudget(_),
+        )
+        | LoadError::Discovery(DiscoveryError::EntryLimit | DiscoveryError::DepthLimit)
+        | LoadError::Lock(
+            LockError::TotalBytesExceeded
+            | LockError::DocumentBytesExceeded
+            | LockError::ValueBudget(_),
+        ) => ObligationQueryErrorCode::ResourceLimit,
         LoadError::Validation(v) => match v.kind() {
             ValidationErrorKind::Filesystem => ObligationQueryErrorCode::UnavailableWorkspace,
             ValidationErrorKind::TooManyDocuments
             | ValidationErrorKind::TotalBytesExceeded
+            | ValidationErrorKind::DocumentBytesExceeded
             | ValidationErrorKind::NestingExceeded
             | ValidationErrorKind::StringExceeded
             | ValidationErrorKind::ContainerExceeded => ObligationQueryErrorCode::ResourceLimit,

@@ -101,6 +101,15 @@ pub fn decode_sources(
     repository_root: &Path,
     sources: &[DiscoveredSource],
 ) -> Result<Vec<ValidatedDocument>, ValidationError> {
+    let mut remaining = crate::confined::MAX_INGRESS_BATCH_BYTES;
+    decode_sources_bounded(repository_root, sources, &mut remaining)
+}
+
+pub(crate) fn decode_sources_bounded(
+    repository_root: &Path,
+    sources: &[DiscoveredSource],
+    remaining_bytes: &mut usize,
+) -> Result<Vec<ValidatedDocument>, ValidationError> {
     if sources.len() > crate::confined::MAX_INGRESS_ENTRIES {
         return Err(ValidationError::new(
             ValidationErrorKind::TooManyDocuments,
@@ -113,7 +122,6 @@ pub fn decode_sources(
     let repository_root = repository_root
         .canonicalize()
         .map_err(|_| ValidationError::at(ValidationErrorKind::Filesystem, first.path()))?;
-    let mut remaining_bytes = crate::confined::MAX_INGRESS_BATCH_BYTES;
     let mut authorities = BTreeSet::new();
     let mut documents = Vec::with_capacity(sources.len());
     for source in sources {
@@ -122,18 +130,18 @@ pub fn decode_sources(
             Path::new(source.path().as_str()),
         )
         .map_err(|_| ValidationError::at(ValidationErrorKind::Filesystem, source.path()))?;
-        if file.byte_len() > remaining_bytes as u64 {
+        if file.byte_len() > *remaining_bytes as u64 {
             return Err(ValidationError::at(
                 ValidationErrorKind::TotalBytesExceeded,
                 source.path(),
             ));
         }
         let bytes = file
-            .read(crate::parse::MAX_DOCUMENT_BYTES, &mut remaining_bytes)
+            .read(crate::parse::MAX_DOCUMENT_BYTES, remaining_bytes)
             .map_err(|error| {
                 let kind = match error {
                     crate::confined::ConfinedReadError::TooLarge => {
-                        ValidationErrorKind::InvalidToml
+                        ValidationErrorKind::DocumentBytesExceeded
                     }
                     _ => ValidationErrorKind::Filesystem,
                 };
@@ -257,7 +265,7 @@ fn validate_value(value: &toml::Value, depth: usize) -> Result<(), ValidationErr
     }
 }
 
-fn validate_table(table: &toml::Table, depth: usize) -> Result<(), ValidationErrorKind> {
+pub(crate) fn validate_table(table: &toml::Table, depth: usize) -> Result<(), ValidationErrorKind> {
     if depth > MAX_DEPTH {
         return Err(ValidationErrorKind::NestingExceeded);
     }
@@ -377,14 +385,16 @@ impl Error for ValidationError {}
 pub enum ValidationErrorKind {
     /// More than 10,000 documents were supplied.
     TooManyDocuments,
-    /// Aggregate authored bytes exceeded 64 MiB.
+    /// Aggregate authored bytes exceeded the workspace budget.
     TotalBytesExceeded,
     /// Input could not be read or inspected.
     Filesystem,
     /// Repository path could not become a source identity.
     InvalidSourceName,
-    /// TOML was malformed, oversized, or not UTF-8.
+    /// TOML was malformed or not UTF-8.
     InvalidToml,
+    /// One document exceeded its byte limit.
+    DocumentBytesExceeded,
     /// TOML nesting exceeded 64 levels.
     NestingExceeded,
     /// A string exceeded 1 MiB.
@@ -468,7 +478,7 @@ owners = ["owner://team/accounts"]
             decode_sources(&root, &sources)
                 .err()
                 .map(|error| error.kind()),
-            Some(ValidationErrorKind::InvalidToml)
+            Some(ValidationErrorKind::DocumentBytesExceeded)
         );
 
         fs::rename(root.join("eqm"), root.join("other"))?;
@@ -560,7 +570,7 @@ owners = ["owner://team/accounts"]
         let error = decode_sources(repository.path(), &[source("large.toml")?])
             .err()
             .ok_or("oversized document accepted")?;
-        assert_eq!(error.kind(), ValidationErrorKind::InvalidToml);
+        assert_eq!(error.kind(), ValidationErrorKind::DocumentBytesExceeded);
         assert_eq!(error.source().map(RepoPath::as_str), Some("large.toml"));
         Ok(())
     }

@@ -339,7 +339,10 @@ and owned shutdown. See the [S112 report](reports/S112.md).
 S113 qualified bounded UTF-8 retention, secret-bearing output suppression and
 safe structured result rejection. See the [S113 report](reports/S113.md).
 
-There are 113 numbered local acceptances. S114–S211 remain (98 steps). The owner approved the two real product
+S114 qualified workspace and acquisition limits and complete response framing.
+See the [S114 report](reports/S114.md).
+
+There are 114 numbered local acceptances. S115–S211 remain (97 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

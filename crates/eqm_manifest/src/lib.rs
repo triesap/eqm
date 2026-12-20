@@ -54,7 +54,9 @@ pub use discovery::{DiscoveredSource, DiscoveryError, SourceClass, discover_sour
 pub use formatter::{
     FormatError, FormatMode, FormatOutcome, format_manifest, format_manifest_file,
 };
-pub use loader::{LoadError, LoadedWorkspace, load_workspace};
+pub use loader::{
+    LoadError, LoadedWorkspace, WorkspaceLoadLimits, load_workspace, load_workspace_with_limits,
+};
 pub use lockfile::{AdapterLock, ImportLock, LockError, WorkspaceLock, load_lockfile};
 pub use parse::{ParseError, ParsedToml, TomlSyntaxError, parse_toml};
 pub use validation::{

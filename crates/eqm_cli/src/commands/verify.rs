@@ -6,8 +6,9 @@ use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_application::acquisition::{
-    AcquisitionBackend, AcquisitionError, AcquisitionEvent, AcquisitionRunKey, AcquisitionTerminal,
-    LocalPlanApproval, dispatch_acquisition, publish_acquisition_result, record_acquisition_event,
+    AcquisitionBackend, AcquisitionError, AcquisitionEvent, AcquisitionResultBudget,
+    AcquisitionRunKey, AcquisitionTerminal, LocalPlanApproval, dispatch_acquisition,
+    publish_acquisition_result, record_acquisition_event,
 };
 use eqm_application::acquisition_preview::{
     AcquisitionPreviewInput, MAX_PREVIEW_INVOCATIONS, preview_invocation,
@@ -17,15 +18,15 @@ use eqm_application::source::{DevelopmentSource, inspect_development_source};
 use eqm_domain::{
     AttemptAggregate, CampaignId, EvidenceKind, PlanId, RunId, Sha256Digest, TrustLevel, UtcInstant,
 };
-use eqm_manifest::confined::{ConfinedFile, ConfinedReadError};
+use eqm_manifest::confined::ConfinedFile;
 use eqm_protocol::{
     AcquisitionPreviewDto, AttachmentDto, CommandIdentity, EvaluationModeDto, EvidencePayloadDto,
     EvidenceResultDto, EvidenceSelectorDto, FacetStatusDto, InvocationContextDto,
     PlanResolutionErrorDto, ProfileValueDto, ReportEnvelope, VerifyResultDto,
 };
 use eqm_runner::{
-    CancellationToken, InvocationBindings, LocalExecutionContext, MAX_RESULT_BYTES,
-    NormalizedTestResult, OutputRedaction, TestResultReadError, read_test_result_for,
+    CancellationToken, InvocationBindings, LocalExecutionContext, NormalizedTestResult,
+    OutputRedaction, TestResultReadError,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,6 +76,7 @@ fn execute_authorized(
     cancellation: &CancellationToken,
 ) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
+    let format = parsed.global.format;
     let profiles = parsed.global.profiles.clone();
     let scenarios = parsed.global.scenarios.clone();
     let policy = parsed.global.policy.clone();
@@ -140,7 +142,12 @@ fn execute_authorized(
     if dry_run {
         let preview = prepare_preview(&session, &plan, context_digest, offline)?;
         let exit_code = u8::from(!preview.unresolved.is_empty());
-        let display = serde_json::to_string_pretty(&preview)?;
+        let display = crate::renderer::bounded_human_json(
+            &preview,
+            "",
+            format,
+            eqm_protocol::MAX_REPORT_JSON_BYTES,
+        )?;
         let result = VerifyResultDto {
             kind: CommandIdentity::Verify,
             selection: plan
@@ -287,6 +294,7 @@ fn execute_authorized(
     let mut failed = false;
     let mut trust_failed = false;
     let mut entered = BTreeSet::new();
+    let mut result_budget = AcquisitionResultBudget::default();
     let batch_result = (|| -> Result<(), Box<dyn Error>> {
         for ((binding, specification, definition, target, approved_program, _), secrets) in
             admitted.into_iter().zip(batch_secrets)
@@ -386,7 +394,7 @@ fn execute_authorized(
                         terminal = AcquisitionTerminal::Cancelled;
                         return Ok(None);
                     }
-                    let captured = result_file.read(selector);
+                    let captured = result_file.read(selector, &mut result_budget);
                     if cancellation.is_cancelled() {
                         terminal = AcquisitionTerminal::Cancelled;
                         return Ok(None);
@@ -394,7 +402,10 @@ fn execute_authorized(
                     if let Err(error) = &captured {
                         terminal = if matches!(
                             error.downcast_ref::<TestResultReadError>(),
-                            Some(TestResultReadError::TooLarge)
+                            Some(
+                                TestResultReadError::TooLarge
+                                    | TestResultReadError::AttachmentLimit
+                            )
                         ) {
                             AcquisitionTerminal::OutputLimitExceeded
                         } else {
@@ -738,20 +749,11 @@ impl StagedResult<'_> {
     fn read(
         &self,
         expected: &eqm_domain::EvidenceSelector,
+        budget: &mut AcquisitionResultBudget,
     ) -> Result<NormalizedTestResult, Box<dyn Error>> {
         let result = ConfinedFile::open(self.root, Path::new(self.relative.as_str()))?;
         result.require_same_file(&self.owned)?;
-        let mut remaining = MAX_RESULT_BYTES;
-        let bytes =
-            result
-                .read(MAX_RESULT_BYTES, &mut remaining)
-                .map_err(|error| -> Box<dyn Error> {
-                    match error {
-                        ConfinedReadError::TooLarge => TestResultReadError::TooLarge.into(),
-                        _ => error.into(),
-                    }
-                })?;
-        Ok(read_test_result_for(&bytes, expected)?)
+        budget.read(result, expected)
     }
 }
 
@@ -885,6 +887,8 @@ fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>
 mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
+    use eqm_manifest::confined::ConfinedReadError;
+    use eqm_runner::MAX_RESULT_BYTES;
     use std::process::Command;
 
     #[test]
@@ -1300,8 +1304,10 @@ JSON
         };
         let preview = execute_with_host(parsed(true)?, root, Some(&host), None, Some(&provider))?;
         assert_eq!(preview.exit_code, 0);
-        assert!(preview.payload.human.contains(reference.as_str()));
-        assert!(!preview.payload.human.contains(CREDENTIAL));
+        let rendered = crate::renderer::render(&preview.payload, crate::cli::OutputFormat::Json)?;
+        let preview_json = std::str::from_utf8(rendered.bytes())?;
+        assert!(preview_json.contains(reference.as_str()));
+        assert!(!preview_json.contains(CREDENTIAL));
         let denied = |host: &LocalHostPolicy,
                       approval: Option<&LocalPlanApproval>,
                       provider: Option<&dyn HostSecretProvider>,

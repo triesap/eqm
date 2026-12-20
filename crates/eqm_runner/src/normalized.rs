@@ -11,8 +11,10 @@ use std::fmt::{self, Display, Formatter};
 
 /// Inclusive byte ceiling for acquisition and decoding of a normalized result.
 pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ATTACHMENTS: usize = 1_000;
-const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum number of attachments admitted from one normalized result.
+pub const MAX_ATTACHMENTS: usize = 1_000;
+/// Maximum declared attachment bytes admitted from one normalized result.
+pub const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Fully validated normalized runner output.
 #[derive(Clone, Debug, Eq, PartialEq)]

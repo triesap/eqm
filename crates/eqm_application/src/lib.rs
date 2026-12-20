@@ -98,7 +98,7 @@ pub use selection::{
     prepare_obligations, prepare_obligations_from_request, prepare_obligations_with_scope_bindings,
     prepare_protected_obligations, resolve_selection_request,
 };
-pub use session::{PreparedSession, SessionError, SessionRequest, prepare};
+pub use session::{PreparationLimits, PreparedSession, SessionError, SessionRequest, prepare};
 pub use source::{
     SourceProvenance, SourceProvenanceError, inspect_source_provenance,
     normalize_repository_identity, repository_identity,

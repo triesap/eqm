@@ -64,6 +64,10 @@ write. Collision checks and writes are atomic.
 | `explain EQM-CODE` | Explain a stable diagnostic and remediation |
 | `doctor` | Inspect configuration, pins, names, generated state, and toolchain |
 
+`context --max-bytes` limits the full response, including framing. Optional
+records may be omitted with `truncated` and `omitted_bytes` set. A budget that
+cannot hold the obligations and findings returns a limit error.
+
 `obligations` supports human and JSON output. It lists required coordinates as
 `pending`, with every unresolved reason retained as `unknown` or justified
 `not_applicable`. It does not read evidence or infer satisfaction, missing evidence,

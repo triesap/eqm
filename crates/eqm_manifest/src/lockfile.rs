@@ -74,23 +74,36 @@ impl WorkspaceLock {
 
 /// Loads the configured lockfile without any network access.
 pub fn load_lockfile(config: &WorkspaceConfig) -> Result<WorkspaceLock, LockError> {
+    let mut remaining = crate::confined::MAX_INGRESS_BATCH_BYTES;
+    load_lockfile_bounded(config, &mut remaining)
+}
+
+pub(crate) fn load_lockfile_bounded(
+    config: &WorkspaceConfig,
+    remaining_bytes: &mut usize,
+) -> Result<WorkspaceLock, LockError> {
     let relative = RepoPath::new(config.dto().lockfile.as_deref().unwrap_or("eqm.lock"))
         .map_err(|_| LockError::InvalidPath)?;
-    let bytes = crate::confined::read_confined(
-        config.repository_root(),
-        Path::new(relative.as_str()),
-        crate::parse::MAX_DOCUMENT_BYTES,
-    )
-    .map_err(|error| match error {
+    let map_read_error = |error| match error {
         crate::confined::ConfinedReadError::Symlink => LockError::Symlink,
-        crate::confined::ConfinedReadError::TooLarge => LockError::InvalidToml,
+        crate::confined::ConfinedReadError::TooLarge => LockError::DocumentBytesExceeded,
         _ => LockError::Unavailable,
-    })?;
+    };
+    let file =
+        crate::confined::ConfinedFile::open(config.repository_root(), Path::new(relative.as_str()))
+            .map_err(map_read_error)?;
+    if file.byte_len() > *remaining_bytes as u64 {
+        return Err(LockError::TotalBytesExceeded);
+    }
+    let bytes = file
+        .read(crate::parse::MAX_DOCUMENT_BYTES, remaining_bytes)
+        .map_err(map_read_error)?;
     let parsed = parse_toml(
         SourceName::new(relative.as_str()).map_err(|_| LockError::InvalidPath)?,
         &bytes,
     )
     .map_err(|_| LockError::InvalidToml)?;
+    crate::validation::validate_table(parsed.root(), 1).map_err(LockError::ValueBudget)?;
     let dto: LockDto = toml::from_str(parsed.text()).map_err(|_| LockError::InvalidFields)?;
     let schema: SchemaUri = dto.schema.parse().map_err(|_| LockError::WrongSchema)?;
     // The lock reader owns only the exact current v1 contract. A version-
@@ -193,8 +206,14 @@ pub enum LockError {
     Unavailable,
     /// Lockfile or one of its path components was a symlink.
     Symlink,
-    /// Lockfile TOML was invalid or exceeded its bound.
+    /// Lockfile TOML was invalid.
     InvalidToml,
+    /// The lockfile exceeded its per-document byte limit.
+    DocumentBytesExceeded,
+    /// The lockfile would exceed the workspace byte budget.
+    TotalBytesExceeded,
+    /// A parsed lockfile value exceeded its structural budget.
+    ValueBudget(crate::ValidationErrorKind),
     /// Strict lockfile fields were malformed.
     InvalidFields,
     /// Schema URI or lock revision was not exact current v1.
@@ -355,7 +374,10 @@ digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85
         let config = select_workspace_config(repository.path(), None)?;
         fs::File::create(repository.path().join("eqm.lock"))?
             .set_len(crate::parse::MAX_DOCUMENT_BYTES as u64 + 1)?;
-        assert_eq!(load_lockfile(&config), Err(LockError::InvalidToml));
+        assert_eq!(
+            load_lockfile(&config),
+            Err(LockError::DocumentBytesExceeded)
+        );
         Ok(())
     }
 }

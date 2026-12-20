@@ -496,18 +496,10 @@ impl ObligationsReportV2Dto {
     }
     pub fn to_json(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let mut writer = BoundedWriter {
-            bytes: Vec::new(),
-            exceeded: false,
-        };
-        if serde_json::to_writer(&mut writer, self).is_err() {
-            return Err(if writer.exceeded {
-                ObligationQueryError::Limits
-            } else {
-                ObligationQueryError::Json
-            });
-        }
-        Ok(writer.bytes)
+        crate::to_bounded_json(self, MAX_OBLIGATION_QUERY_BYTES).map_err(|error| match error {
+            crate::BoundedJsonError::LimitExceeded => ObligationQueryError::Limits,
+            crate::BoundedJsonError::Serialize(_) => ObligationQueryError::Json,
+        })
     }
     fn validate(&self) -> Result<()> {
         match self {
@@ -627,40 +619,21 @@ impl ObligationsReportV2Dto {
     }
 }
 
-struct BoundedWriter {
-    bytes: Vec<u8>,
-    exceeded: bool,
-}
-impl std::io::Write for BoundedWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.len().saturating_add(bytes.len()) > MAX_OBLIGATION_QUERY_BYTES {
-            self.exceeded = true;
-            return Err(std::io::Error::other("obligation query byte ceiling"));
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     #[test]
     fn complete_envelope_byte_ceiling_is_inclusive_and_never_returns_a_partial_success()
-    -> std::io::Result<()> {
-        let mut writer = BoundedWriter {
-            bytes: Vec::new(),
-            exceeded: false,
-        };
-        writer.write_all(&vec![b' '; MAX_OBLIGATION_QUERY_BYTES])?;
-        assert_eq!(writer.bytes.len(), MAX_OBLIGATION_QUERY_BYTES);
-        assert!(!writer.exceeded);
-        assert!(writer.write_all(b"x").is_err());
-        assert!(writer.exceeded);
-        assert_eq!(writer.bytes.len(), MAX_OBLIGATION_QUERY_BYTES);
+    -> std::result::Result<(), crate::BoundedJsonError> {
+        let value = "x".repeat(MAX_OBLIGATION_QUERY_BYTES - 2);
+        assert_eq!(
+            crate::to_bounded_json(&value, MAX_OBLIGATION_QUERY_BYTES)?.len(),
+            MAX_OBLIGATION_QUERY_BYTES
+        );
+        assert!(matches!(
+            crate::to_bounded_json(&value, MAX_OBLIGATION_QUERY_BYTES - 1),
+            Err(crate::BoundedJsonError::LimitExceeded)
+        ));
         assert_eq!(
             ObligationsReportV2Dto::from_json(&vec![b' '; MAX_OBLIGATION_QUERY_BYTES + 1]),
             Err(ObligationQueryError::Limits)

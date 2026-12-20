@@ -748,6 +748,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn overly_nested_workspace_cannot_prepare_a_release_decision() -> Result<(), Box<dyn Error>> {
+        let fixture = crate::test_support::example_repository()?;
+        let depth = eqm_manifest::confined::WorkspaceWalkLimits::default().depth;
+        let mut nested = fixture.path().to_path_buf();
+        for _ in 0..=depth {
+            nested.push("n");
+        }
+        std::fs::create_dir_all(nested)?;
+        let crate::cli::ParseOutcome::Run(parsed) = crate::cli::parse([
+            "release",
+            "check",
+            "--release-record",
+            "fixture.json",
+            "--config",
+            "eqm.toml",
+        ])?
+        else {
+            return Err("unexpected help".into());
+        };
+        let error = execute(parsed, fixture.path())
+            .err()
+            .ok_or("over-depth workspace admitted a release decision")?;
+        assert!(matches!(
+            error.downcast_ref::<crate::session::SessionError>(),
+            Some(crate::session::SessionError::Load(
+                eqm_manifest::LoadError::Discovery(eqm_manifest::DiscoveryError::DepthLimit)
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn release_record_ingress_honors_the_established_bound() -> Result<(), Box<dyn Error>> {
         // RF07: a valid record padded with JSON whitespace behaves as specified
         // immediately below, at and above the 16 MiB release-record bound.

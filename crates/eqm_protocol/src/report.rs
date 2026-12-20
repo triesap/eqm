@@ -474,6 +474,9 @@ pub trait CommandResultDto {
     }
 }
 
+/// Complete compact report byte ceiling before transport framing.
+pub const MAX_REPORT_JSON_BYTES: usize = crate::MAX_JSON_BYTES;
+
 /// Common JSON response envelope.
 #[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -522,7 +525,10 @@ impl<R: CommandResultDto, S, B> ReportEnvelope<R, S, B> {
         S: Serialize,
         B: Serialize,
     {
-        serde_json::to_vec(self).map_err(|_| ReportBuildError::Json)
+        crate::to_bounded_json(self, MAX_REPORT_JSON_BYTES).map_err(|error| match error {
+            crate::BoundedJsonError::LimitExceeded => ReportBuildError::LimitExceeded,
+            crate::BoundedJsonError::Serialize(_) => ReportBuildError::Json,
+        })
     }
 
     /// Parses an exact envelope, rejecting unknown fields and mismatched commands.
@@ -577,10 +583,15 @@ pub enum ReportBuildError {
     InvalidDiagnostic,
     /// JSON was malformed, non-current, or contained unknown fields.
     Json,
+    /// Complete response serialization exceeds its byte ceiling.
+    LimitExceeded,
 }
 
 impl Display for ReportBuildError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        if *self == Self::LimitExceeded {
+            return formatter.write_str("complete report exceeds its byte budget");
+        }
         write!(formatter, "{self:?}")
     }
 }
