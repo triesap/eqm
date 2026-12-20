@@ -7,9 +7,15 @@
 mod participants;
 pub use participants::{
     AdmittedFacetRequest, AdmittedParticipantConformance, AdmittedParticipantError,
-    AdmittedReferenceInputs, AdmittedVerificationInputs, evaluate_admitted_participant_conformance,
+    AdmittedReferenceInputs, AdmittedVerificationInputs, PreparedParticipantInputs,
+    evaluate_admitted_participant_conformance,
     evaluate_admitted_participant_conformance_with_verification,
 };
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use participants::{FrozenVerificationReports, prepare_frozen_participant_inputs};
 
 use eqm_domain::{EvidenceResult, EvidenceSpecId, SelectorText, UtcInstant};
 use eqm_engine::{

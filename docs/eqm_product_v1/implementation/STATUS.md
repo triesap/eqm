@@ -401,7 +401,10 @@ scope. Q04 and Q15 still govern live activation. See the
 S132 qualified a coherent frozen input manifest and exact original
 capture from one native index generation. See the [S132 report](reports/S132.md).
 
-There are 132 numbered local acceptances. S133–S211 remain (79 steps). The owner approved the two real product
+S133 qualified checked construction from complete frozen input accounting
+with explicit unavailable entries. See the [S133 report](reports/S133.md).
+
+There are 133 numbered local acceptances. S134–S211 remain (78 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

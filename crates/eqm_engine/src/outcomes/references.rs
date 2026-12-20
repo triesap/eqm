@@ -44,7 +44,9 @@ pub enum ReferenceExpectation {
 }
 
 impl ReferenceExpectation {
-    fn kind(&self) -> EvidenceKind {
+    /// Returns the evidence kind to which this comparison applies.
+    #[must_use]
+    pub const fn kind(&self) -> EvidenceKind {
         match self {
             Self::Inventory { .. } => EvidenceKind::StaticInventory,
             Self::Runtime { .. } => EvidenceKind::RuntimeSnapshot,

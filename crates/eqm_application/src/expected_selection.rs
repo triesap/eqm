@@ -1,7 +1,9 @@
 //! Same-session preparation of independently declared expected selections.
 use crate::PreparedObligations;
 use crate::authority::ProtectedWaiverApproval;
-use eqm_domain::{ExpectedSelectionManifestDigest, ObligationDigest, Sha256Digest};
+use eqm_domain::{
+    ExpectedSelectionManifestDigest, ObligationDigest, Sha256Digest, TrustConfigurationDigest,
+};
 use eqm_engine::{
     EvaluationMode, ExpectedSelectionBindingError, ExpectedSelectionMap, FinalizedWorkspaceGraph,
     ObligationKey, RequiredUniverse, bind_expected_selections,
@@ -21,6 +23,7 @@ pub struct PreparedExpectedSelections {
     universe: RequiredUniverse,
     digests: BTreeMap<ObligationKey, Vec<ExpectedSelectionManifestDigest>>,
     evaluator_receipt: Option<Sha256Digest>,
+    trust_configuration: Option<TrustConfigurationDigest>,
     waiver_approvals: BTreeMap<ObligationDigest, Vec<ProtectedWaiverApproval>>,
 }
 impl PreparedExpectedSelections {
@@ -37,6 +40,10 @@ impl PreparedExpectedSelections {
 
     pub(crate) const fn evaluator_receipt(&self) -> Option<Sha256Digest> {
         self.evaluator_receipt
+    }
+
+    pub(crate) const fn trust_configuration(&self) -> Option<TrustConfigurationDigest> {
+        self.trust_configuration
     }
 
     pub(crate) const fn waiver_approvals(
@@ -129,6 +136,7 @@ pub fn prepare_expected_selections(
             .ok_or(ExpectedSelectionPreparationError::ProtectedGraph)?;
         let mut selection = protected.clone();
         selection.evaluator_receipt = Some(receipt.digest());
+        selection.trust_configuration = Some(receipt.trust_configuration());
         for approval in receipt.waiver_approvals() {
             let declaration = approval.waiver();
             let key = (declaration.id().clone(), declaration.revision());
@@ -194,6 +202,7 @@ pub(crate) fn freeze_expected_selections(
         universe,
         digests,
         evaluator_receipt: None,
+        trust_configuration: None,
         waiver_approvals: BTreeMap::new(),
     })
 }

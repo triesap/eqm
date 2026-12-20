@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S133",
+ "next_step": "S134",
  "implementation": "in_progress",
- "local_verification": "S132 accepted. Native macOS arm64 coherent frozen input capture, competing commit, context and missing input refusals, full standard gate and independent review passed. 132 numbered steps accepted.",
+ "local_verification": "S133 accepted. Native macOS arm64 opaque complete frozen accounting, unavailable requirements, exact observations and checked archive provenance, full standard gate and independent review passed. 133 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2800,7 +2800,7 @@
   {
    "id": "S132",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "32dd25b2b62215f9b61201acdcb890ebfd273e9d",
    "report": "implementation/reports/S132.md",
    "verification": ["one read generation with bounded immutable originals and exact evaluator, universe, campaigns, subjects and clock", "competing commit, absent original or required association and foreign context covered", "native owning, standard, package structure and independent source and evidence checks passed"],
    "baseline_exceptions": [],
@@ -2808,11 +2808,12 @@
   },
   {
    "id": "S133",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S133.md",
+   "verification": ["opaque prepared input rejects omitted coordinates and captured retries while retaining independently required unavailable bindings", "native controls reject wrong originals, trust pin and receipt context; public API compile-fail covers synthetic prepared-state construction", "native owning, standard, package structure and independent source and evidence gates passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S134",
@@ -3762,7 +3763,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S132 accepted. S133 pending.",
+ "planning_status": "DEV-037 product scope approved. S133 accepted. S134 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3869,10 +3870,10 @@
    "first_step": "S132",
    "last_step": "S143",
    "status": "in_progress",
-   "completed_steps": 1,
+   "completed_steps": 2,
    "total_steps": 12,
-   "accepted_steps": 1,
-   "next_step": "S133"
+   "accepted_steps": 2,
+   "next_step": "S134"
   },
   {
    "id": "EQM-P10",
@@ -4137,7 +4138,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S133",
+ "next_checkpoint": "S134",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5241,7 +5242,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S133",
+ "first_unfinished_original_step": "S134",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

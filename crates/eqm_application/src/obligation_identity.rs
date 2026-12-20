@@ -7,7 +7,7 @@ use eqm_domain::{
     PolicySelectionInputError, PolicySelectionInputV2, ProviderConfigurationDigest, ProviderId,
     ProviderScopeInputV2, ScenarioSubject, ScopeParticipationV2, SelectedDimensionStateV2,
     SelectedProfileInputV2, SemanticGraphV2Digest, Sha256Digest, TargetConfigurationDigest,
-    TargetId, UtcInstant,
+    TargetId, TrustConfigurationDigest, UtcInstant,
 };
 use eqm_engine::{
     AuthorityOrigin, CompleteCoverageExpectation, CoverageExpectation, CoverageSubjectManifest,
@@ -37,6 +37,7 @@ pub struct PreparedObligationIdentities {
     target_configurations: BTreeMap<TargetId, TargetConfigurationDigest>,
     provider_configurations: BTreeMap<ProviderId, ProviderConfigurationDigest>,
     evaluator_receipt: Option<Sha256Digest>,
+    trust_configuration: Option<TrustConfigurationDigest>,
     waiver_approvals: BTreeMap<eqm_domain::ObligationDigest, Vec<ProtectedWaiverApproval>>,
 }
 impl PreparedObligationIdentities {
@@ -224,6 +225,10 @@ impl PreparedObligationIdentities {
     #[must_use]
     pub const fn evaluator_receipt(&self) -> Option<Sha256Digest> {
         self.evaluator_receipt
+    }
+
+    pub(crate) const fn trust_configuration(&self) -> Option<TrustConfigurationDigest> {
+        self.trust_configuration
     }
 
     /// Returns current operator approvals matching the exact prepared context.
@@ -491,6 +496,7 @@ pub fn prepare_obligation_identities(
         target_configurations: known,
         provider_configurations,
         evaluator_receipt: expected.evaluator_receipt(),
+        trust_configuration: expected.trust_configuration(),
         waiver_approvals: expected.waiver_approvals().clone(),
     })
 }

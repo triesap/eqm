@@ -2077,11 +2077,15 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             identities: &identities,
             campaign: campaign.clone(),
             admitted: &original,
+            context: &context,
             reencoded: &reencoded,
             runtime: (runtime_digest, &runtime_bytes),
             target_configuration: context.target_configuration_digest,
             request: &first,
+            alternate_request: &second,
             report: &evidence_report,
+            facet_expectations: &expected,
+            facet_deliveries: &deliveries,
         })?;
     }
     let required = BTreeMap::from([(

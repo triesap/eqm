@@ -17,16 +17,16 @@ use crate::storage::{
 };
 use crate::{MAX_EVIDENCE_READ, PreparedObligationIdentities};
 use eqm_domain::{
-    EvidenceLineage, EvidenceLineageParts, EvidenceScopeSubject, EvidenceSubject,
+    EvidenceLineage, EvidenceLineageParts, EvidenceScopeSubject, EvidenceSubject, LogicalCaseId,
     MAX_RAW_EVIDENCE_BYTES, RawEvidenceObject, RawObjectDigest, Sha256Digest, SubjectManifest,
     TargetId, UtcInstant,
 };
 use eqm_engine::{
-    CampaignPolicy, EvaluationMode, MAX_COMPLETE_COVERAGE_WORK, ScopeSubject, TruthValue,
-    VerificationBinding,
+    CampaignPolicy, EvaluationMode, MAX_COMPLETE_COVERAGE_WORK, ObligationKey,
+    ReferenceExpectation, ScopeSubject, TruthValue, VerificationBinding,
 };
 use rusqlite::TransactionBehavior;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroUsize;
 
@@ -85,6 +85,10 @@ pub struct FreezeEvaluationRequest<'a> {
     pub supporting: &'a [FrozenSupportingInput<'a>],
     /// Selected verification receipts and their stored material associations.
     pub verification: &'a [FrozenVerificationInput<'a>],
+    /// Independently selected additional verification requirements.
+    pub required_verification: &'a BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
+    /// Independently selected reference comparisons keyed by coordinate and case.
+    pub comparisons: &'a BTreeMap<ObligationKey, BTreeMap<LogicalCaseId, ReferenceExpectation>>,
     /// Explicit instant for future evaluation.
     pub evaluated_at: UtcInstant,
     /// Maximum retained reference count, including receipt material.
@@ -167,6 +171,8 @@ pub struct FrozenEvaluationInputs {
     evidence: Vec<FrozenEvidenceOriginal>,
     supporting: Vec<RawEvidenceObject>,
     verification: Vec<FrozenVerificationOriginal>,
+    required_verification: BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
+    comparisons: BTreeMap<ObligationKey, BTreeMap<LogicalCaseId, ReferenceExpectation>>,
     evaluated_at: UtcInstant,
 }
 
@@ -207,6 +213,22 @@ impl FrozenEvaluationInputs {
         &self.subject_manifest
     }
 
+    pub(crate) fn matches_subjects(
+        &self,
+        primary: &EvidenceSubject,
+        grouped: Option<&eqm_engine::CoverageSubjectManifest>,
+    ) -> bool {
+        subject_in_manifest(primary, &self.subject_manifest)
+            && grouped.is_none_or(|group| {
+                group.subjects.assignments().iter().all(|assignment| {
+                    self.subject_manifest
+                        .assignments()
+                        .binary_search(assignment)
+                        .is_ok()
+                })
+            })
+    }
+
     /// Returns committed evidence references and their exact originals.
     #[must_use]
     pub fn evidence(&self) -> &[FrozenEvidenceOriginal] {
@@ -223,6 +245,18 @@ impl FrozenEvaluationInputs {
     #[must_use]
     pub fn verification(&self) -> &[FrozenVerificationOriginal] {
         &self.verification
+    }
+
+    pub(crate) const fn required_verification(
+        &self,
+    ) -> &BTreeMap<ObligationKey, BTreeSet<VerificationBinding>> {
+        &self.required_verification
+    }
+
+    pub(crate) const fn comparisons(
+        &self,
+    ) -> &BTreeMap<ObligationKey, BTreeMap<LogicalCaseId, ReferenceExpectation>> {
+        &self.comparisons
     }
 
     /// Returns the explicit evaluation clock value.
@@ -313,6 +347,22 @@ fn validate_context(request: &FreezeEvaluationRequest<'_>) -> Result<(), FreezeE
     {
         return Err(LimitExceeded);
     }
+    let preparation_items = request
+        .required_verification
+        .iter()
+        .fold(0_usize, |count, (_, required)| {
+            count.saturating_add(1).saturating_add(required.len())
+        });
+    if request
+        .comparisons
+        .iter()
+        .fold(preparation_items, |count, (_, comparisons)| {
+            count.saturating_add(1).saturating_add(comparisons.len())
+        })
+        > MAX_COMPLETE_COVERAGE_WORK
+    {
+        return Err(LimitExceeded);
+    }
     let identities = request.identities;
     let universe = identities.universe();
     let evaluator = request.evaluator;
@@ -382,6 +432,38 @@ fn validate_context(request: &FreezeEvaluationRequest<'_>) -> Result<(), FreezeE
             return Err(ForeignContext);
         }
     }
+    for (coordinate, required) in request.required_verification {
+        let identity = identities
+            .identities()
+            .get(coordinate)
+            .ok_or(ForeignContext)?;
+        if required.iter().any(|binding| {
+            binding.obligation != identity.digest()
+                || binding.evaluated_at != request.evaluated_at
+                || evaluator.map(ProtectedEvaluatorReceipt::trust_configuration)
+                    != Some(binding.trust_configuration)
+                || !coordinate.subject.targets().iter().any(|target| {
+                    identities.matches_verification_subject(coordinate, target, binding)
+                })
+        }) {
+            return Err(ForeignContext);
+        }
+    }
+    for (coordinate, cases) in request.comparisons {
+        let selections = universe
+            .expected_selections()
+            .and_then(|selections| selections.get(coordinate))
+            .ok_or(ForeignContext)?;
+        if cases.iter().any(|(case, comparison)| {
+            !selections.iter().any(|selection| {
+                selection.kind() == comparison.kind()
+                    && (selection.required().contains(case)
+                        || selection.alternatives().contains_key(case))
+            })
+        }) {
+            return Err(ForeignContext);
+        }
+    }
     Ok(())
 }
 
@@ -439,6 +521,18 @@ fn validate_subjects(
                         .any(|assignment| subjects.assignments().binary_search(assignment).is_err())
                 })
         })
+        || request
+            .required_verification
+            .values()
+            .flatten()
+            .any(|binding| {
+                !subject_in_manifest(&binding.subject, subjects)
+                    || binding.grouped_subjects.as_deref().is_some_and(|group| {
+                        group.subjects.assignments().iter().any(|assignment| {
+                            subjects.assignments().binary_search(assignment).is_err()
+                        })
+                    })
+            })
     {
         return Err(FreezeEvaluationError::ForeignContext);
     }
@@ -695,6 +789,8 @@ impl StoreEvidenceIndex<'_> {
             evidence,
             supporting,
             verification,
+            required_verification: request.required_verification.clone(),
+            comparisons: request.comparisons.clone(),
             evaluated_at: request.evaluated_at,
         })
     }

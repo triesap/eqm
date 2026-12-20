@@ -1,3 +1,4 @@
+use eqm_application::evaluation::{FrozenVerificationReports, prepare_frozen_participant_inputs};
 use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
     sqlite::{
@@ -8,15 +9,21 @@ use eqm_application::storage::{
     stage_evidence_object,
 };
 use eqm_application::{
+    AdmittedFacetRequest, AdmittedParticipantError, CompleteEvidenceDelivery,
     PreparedObligationIdentities, PreparedObligations, VerificationReport, VerificationRequest,
 };
 use eqm_domain::{OccurrenceId, Sha256Digest, TargetConfigurationDigest};
-use eqm_engine::CampaignPolicy;
+use eqm_engine::{
+    CampaignPolicy, CompleteCoverageExpectation, ConformanceError, VerificationBinding,
+    VerificationObject,
+};
 use eqm_protocol::{
-    AdmittedEvidenceV2, CheckedSubjectManifestV2, ExpectedSubjectAxis,
+    AdmittedEvidenceV2, CheckedEvidenceResultV2, CheckedSubjectManifestV2,
+    EvidenceAdmissionContext, EvidencePayloadV2Dto, ExpectedSubjectAxis,
     ExpectedSubjectConfiguration, ExpectedSubjectContext, SUBJECT_MANIFEST_SCHEMA_V2,
     SubjectMatchMode, WireUint,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -27,11 +34,15 @@ pub(super) struct Fixture<'a> {
     pub(super) identities: &'a PreparedObligationIdentities,
     pub(super) campaign: CampaignPolicy,
     pub(super) admitted: &'a AdmittedEvidenceV2,
+    pub(super) context: &'a EvidenceAdmissionContext,
     pub(super) reencoded: &'a AdmittedEvidenceV2,
     pub(super) runtime: (Sha256Digest, &'a [u8]),
     pub(super) target_configuration: TargetConfigurationDigest,
     pub(super) request: &'a VerificationRequest<'a>,
+    pub(super) alternate_request: &'a VerificationRequest<'a>,
     pub(super) report: &'a VerificationReport,
+    pub(super) facet_expectations: &'a [CompleteCoverageExpectation],
+    pub(super) facet_deliveries: &'a [CompleteEvidenceDelivery<'a>],
 }
 
 fn install<'a>(
@@ -108,7 +119,14 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         receipt,
         fixture.request,
     )?];
-    let campaigns = [fixture.campaign];
+    let campaigns = [fixture.campaign.clone()];
+    let coordinate = &fixture.campaign.coordinate;
+    let runtime_binding = VerificationBinding {
+        object: VerificationObject::Runtime(fixture.runtime.0),
+        ..fixture.request.binding().clone()
+    };
+    let mandatory = BTreeMap::from([(coordinate.clone(), BTreeSet::from([runtime_binding]))]);
+    let comparisons = BTreeMap::new();
     let request = || -> Result<_, Box<dyn Error>> {
         Ok(FreezeEvaluationRequest {
             identities: fixture.identities,
@@ -120,6 +138,8 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
             },
             supporting: &runtime,
             verification: &verification,
+            required_verification: &mandatory,
+            comparisons: &comparisons,
             evaluated_at: fixture.request.binding().evaluated_at,
             references: NonZeroUsize::new(16).ok_or("fixture reference budget")?,
             bytes: NonZeroUsize::new(128 * 1024).ok_or("fixture byte budget")?,
@@ -153,6 +173,100 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         frozen.evaluated_at(),
         fixture.request.binding().evaluated_at
     );
+
+    let trust = fixture.request.binding().trust_configuration;
+    let facet = || AdmittedFacetRequest {
+        expected: fixture.facet_expectations,
+        deliveries: fixture.facet_deliveries,
+        campaign: Some(&fixture.campaign),
+        references: None,
+    };
+    let facets = || {
+        let mut inputs: BTreeMap<_, _> = fixture
+            .identities
+            .universe()
+            .coordinates()
+            .iter()
+            .cloned()
+            .map(|key| (key, None))
+            .collect();
+        inputs.insert(coordinate.clone(), Some(facet()));
+        inputs
+    };
+    let reports = [(fixture.request, fixture.report)];
+    let verification = |reports| FrozenVerificationReports {
+        reports,
+        future_skew: None,
+    };
+    let checked =
+        prepare_frozen_participant_inputs(&frozen, facets(), trust, verification(&reports))?;
+    assert_eq!(checked.generation(), frozen.generation());
+    assert_eq!(checked.unavailable_verification_count(), 2);
+    assert_eq!(
+        checked.unavailable_coordinate_count(),
+        fixture.identities.universe().coordinates().len() - 1
+    );
+    let unavailable =
+        prepare_frozen_participant_inputs(&frozen, facets(), trust, verification(&[]))?;
+    assert_eq!(unavailable.unavailable_verification_count(), 3);
+    let mut unavailable_coordinate = facets();
+    unavailable_coordinate.insert(coordinate.clone(), None);
+    let unavailable_coordinate = prepare_frozen_participant_inputs(
+        &frozen,
+        unavailable_coordinate,
+        trust,
+        verification(&[]),
+    )?;
+    assert_eq!(
+        unavailable_coordinate.unavailable_verification_bindings(),
+        &mandatory
+    );
+    let wrong_trust = eqm_domain::TrustConfigurationDigest::hash_content(b"alternate trust pin");
+    assert!(matches!(
+        prepare_frozen_participant_inputs(&frozen, facets(), wrong_trust, verification(&[])),
+        Err(AdmittedParticipantError::Conformance(
+            ConformanceError::ForeignEvaluationContext
+        ))
+    ));
+    let foreign_reports = [(fixture.alternate_request, fixture.report)];
+    assert!(matches!(
+        prepare_frozen_participant_inputs(&frozen, facets(), trust, verification(&foreign_reports)),
+        Err(AdmittedParticipantError::FrozenInput)
+    ));
+    assert!(matches!(
+        prepare_frozen_participant_inputs(&frozen, BTreeMap::new(), trust, verification(&[])),
+        Err(AdmittedParticipantError::Conformance(
+            ConformanceError::IncompletePolicyResolution
+        ))
+    ));
+    let mut incomplete_profile = coordinate.clone();
+    incomplete_profile.profiles.clear();
+    assert!(matches!(
+        prepare_frozen_participant_inputs(
+            &frozen,
+            BTreeMap::from([(incomplete_profile, Some(facet()))]),
+            trust,
+            verification(&[]),
+        ),
+        Err(AdmittedParticipantError::Conformance(
+            ConformanceError::UnexpectedCoordinate
+        ))
+    ));
+    let mut another_transport = fixture.facet_deliveries[0];
+    another_transport.delivery.admitted = fixture.reencoded;
+    let other_deliveries = [another_transport];
+    let mut substituted = facets();
+    substituted.insert(
+        coordinate.clone(),
+        Some(AdmittedFacetRequest {
+            deliveries: &other_deliveries,
+            ..facet()
+        }),
+    );
+    assert!(matches!(
+        prepare_frozen_participant_inputs(&frozen, substituted, trust, verification(&reports),),
+        Err(AdmittedParticipantError::FrozenInput)
+    ));
     let mut wrong_time = request()?;
     wrong_time.evaluated_at = "2026-01-02T03:04:06Z".parse()?;
     assert!(matches!(
@@ -277,13 +391,77 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     pending.execute_batch("ROLLBACK;")?;
     drop(pending);
 
+    let first_lineage = fixture.admitted.lineage();
+    let retry_id = eqm_domain::AttemptId::new("attempt.frozen_retry")?;
+    let retry_lineage =
+        eqm_domain::EvidenceLineage::from_parts(eqm_domain::EvidenceLineageParts {
+            plan: Some(first_lineage.plan().clone()),
+            campaign: Some(first_lineage.campaign().clone()),
+            run: Some(first_lineage.run().clone()),
+            logical_case: Some(first_lineage.logical_case().clone()),
+            attempt: Some(retry_id.clone()),
+        })?;
+    let retry_execution = eqm_domain::EvidenceExecution::new(
+        retry_lineage.run().clone(),
+        retry_lineage.logical_case().clone(),
+        vec![retry_id],
+    )?;
+    let original = CheckedEvidenceResultV2::from_bytes(fixture.admitted.raw_bytes())?;
+    let mut retry_record = original.record().clone();
+    let EvidencePayloadV2Dto::Test { execution } = &mut retry_record.payload else {
+        return Err("fixture executable evidence".into());
+    };
+    execution.attempts[0].outcome = "failed".to_owned();
+    execution.counts.passed = WireUint::new(0);
+    execution.counts.failed = WireUint::new(1);
+    let retry_record = super::seal(retry_record)?;
+    let retry = eqm_application::admit_evidence_bytes(
+        retry_record.raw_bytes(),
+        &retry_lineage,
+        &retry_execution,
+        fixture.context,
+    )?;
+    let installed_retry = install(&store, retry.raw_bytes())?;
+    writer.commit_original(&installed_retry, &retry)?;
+    let with_retry = writer.freeze_evaluation_inputs(request()?)?;
+    let mut retry_delivery = fixture.facet_deliveries[0];
+    retry_delivery.delivery.admitted = &retry;
+    let both_deliveries = [fixture.facet_deliveries[0], retry_delivery];
+    let mut full = facets();
+    full.insert(
+        coordinate.clone(),
+        Some(AdmittedFacetRequest {
+            deliveries: &both_deliveries,
+            ..facet()
+        }),
+    );
+    prepare_frozen_participant_inputs(&with_retry, full, trust, verification(&reports))?;
+    assert!(matches!(
+        prepare_frozen_participant_inputs(&with_retry, facets(), trust, verification(&reports)),
+        Err(AdmittedParticipantError::FrozenInput)
+    ));
+    retry_delivery.coordinate = None;
+    let unmapped_deliveries = [fixture.facet_deliveries[0], retry_delivery];
+    let mut unmapped = facets();
+    unmapped.insert(
+        coordinate.clone(),
+        Some(AdmittedFacetRequest {
+            deliveries: &unmapped_deliveries,
+            ..facet()
+        }),
+    );
+    assert!(matches!(
+        prepare_frozen_participant_inputs(&with_retry, unmapped, trust, verification(&reports)),
+        Err(AdmittedParticipantError::FrozenInput)
+    ));
+
     // A later committed delivery changes the next generation. The
     // already captured originals remain available to the evaluator.
     let encoded_again = install(&store, fixture.reencoded.raw_bytes())?;
     writer.commit_original(&encoded_again, fixture.reencoded)?;
     let later = writer.freeze_evaluation_inputs(request()?)?;
     assert_ne!(later.generation(), frozen.generation());
-    assert_eq!(later.evidence().len(), 2);
+    assert_eq!(later.evidence().len(), 3);
     assert_eq!(frozen.evidence().len(), 1);
     assert_eq!(
         frozen.verification()[0].receipt(),

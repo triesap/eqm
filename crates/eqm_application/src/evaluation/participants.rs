@@ -12,14 +12,15 @@ use eqm_domain::{
 use eqm_engine::{
     CampaignPolicy, CampaignSelectionError, CampaignSelectionReport, CampaignSelectionState,
     CompleteCoverageExpectation, CompleteParticipantConformance, ConformanceError, CoverageStatus,
-    EvidenceOutcome, ExecutableSelectionError, ExecutableSelectionReport, FacetEvaluationInput,
-    FacetEvidence, FacetVerification, FreshnessStatus, ManualReviewError, ManualReviewReport,
-    ObligationKey, PreciseParticipantFacet, ReferenceExpectation, ReferenceObjects,
-    ReferenceSelectionError, ReferenceSelectionReport, SupportingCheck, TrustEvaluation,
-    TruthValue, VerificationAssessment, VerificationBinding, VerificationFacts, VerificationObject,
-    WaiverCandidate, WaiverContext, WaiverEvaluation, WaiverFacetFacts, assess_authorized_campaign,
-    assess_executable_selections, assess_manual_reviews, assess_reference_selections,
-    evaluate_precise_participants, frozen_reference_verification, required_evidence_verification,
+    EvaluationMode, EvidenceOutcome, ExecutableSelectionError, ExecutableSelectionReport,
+    FacetEvaluationInput, FacetEvidence, FacetVerification, FreshnessStatus, ManualReviewError,
+    ManualReviewReport, ObligationKey, PreciseParticipantFacet, ReferenceExpectation,
+    ReferenceObjects, ReferenceSelectionError, ReferenceSelectionReport, SupportingCheck,
+    TrustEvaluation, TruthValue, VerificationAssessment, VerificationBinding, VerificationFacts,
+    VerificationObject, WaiverCandidate, WaiverContext, WaiverEvaluation, WaiverFacetFacts,
+    assess_authorized_campaign, assess_executable_selections, assess_manual_reviews,
+    assess_reference_selections, evaluate_precise_participants, frozen_reference_verification,
+    required_evidence_verification,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -62,6 +63,8 @@ pub struct AdmittedVerificationInputs<'a> {
 pub enum AdmittedParticipantError {
     /// The coordinate, identity or full frozen set did not match actual preparation.
     Context(AdmittedCountConstraintError),
+    /// A delivery, supporting report or campaign did not belong to the frozen inputs.
+    FrozenInput,
     /// Exact campaign interpretation failed.
     Campaign(CampaignSelectionError),
     /// Executable outcomes could not be interpreted.
@@ -84,6 +87,7 @@ impl Error for AdmittedParticipantError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Context(error) => Some(error),
+            Self::FrozenInput => None,
             Self::Campaign(error) => Some(error),
             Self::Executable(error) => Some(error),
             Self::Review(error) => Some(error),
@@ -145,6 +149,267 @@ struct InterpretedFacet<'a, 'v> {
     campaign: CampaignSelectionReport<'a>,
     outcome: Option<OutcomeReport<'a>>,
     required_verification: BTreeMap<VerificationBinding, Option<&'v VerificationFacts>>,
+}
+
+/// Complete checked evaluator inputs with explicit unavailable verification facts.
+///
+/// This carrier can only be built through preparation. It carries no release
+/// authority and can represent failed or unknown observations.
+/// ```compile_fail
+/// let _: eqm_application::evaluation::PreparedParticipantInputs<'_, '_, '_> =
+///     serde_json::from_str(r#"{"complete":true,"verified":true}"#).unwrap();
+/// ```
+pub struct PreparedParticipantInputs<'p, 'a, 'v> {
+    interpreted: InterpretedParticipantInputs<'p, 'a, 'v>,
+    generation: eqm_domain::Sha256Digest,
+    unavailable_bindings: BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
+}
+
+struct InterpretedParticipantInputs<'p, 'a, 'v> {
+    authority: &'p PreparedObligationIdentities,
+    facets: BTreeMap<ObligationKey, InterpretedFacet<'a, 'v>>,
+    evaluated_at: UtcInstant,
+    trust_configuration: TrustConfigurationDigest,
+    future_skew: Option<DurationMillis>,
+    optional_verification: Vec<VerificationAssessment>,
+}
+
+impl PreparedParticipantInputs<'_, '_, '_> {
+    /// Returns the coherent storage generation used during preparation.
+    #[must_use]
+    pub const fn generation(&self) -> eqm_domain::Sha256Digest {
+        self.generation
+    }
+
+    /// Returns how many required verification bindings lack checked facts.
+    #[must_use]
+    pub fn unavailable_verification_count(&self) -> usize {
+        self.interpreted
+            .facets
+            .values()
+            .flat_map(|facet| facet.required_verification.values())
+            .filter(|facts| facts.is_none())
+            .count()
+            + self
+                .unavailable_bindings
+                .values()
+                .map(BTreeSet::len)
+                .sum::<usize>()
+    }
+
+    /// Returns the number of required coordinates explicitly supplied as unavailable.
+    #[must_use]
+    pub fn unavailable_coordinate_count(&self) -> usize {
+        self.interpreted.authority.universe().coordinates().len() - self.interpreted.facets.len()
+    }
+
+    /// Returns requirements retained for explicitly unavailable coordinates.
+    #[must_use]
+    pub const fn unavailable_verification_bindings(
+        &self,
+    ) -> &BTreeMap<ObligationKey, BTreeSet<VerificationBinding>> {
+        &self.unavailable_bindings
+    }
+}
+
+/// Fresh verification reports and the permitted observation clock skew.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub struct FrozenVerificationReports<'v> {
+    /// Each checked report and its exact protected request.
+    pub reports: &'v [(&'v crate::VerificationRequest<'v>, &'v VerificationReport)],
+    /// Explicit maximum skew for admitted observations.
+    pub future_skew: Option<DurationMillis>,
+}
+
+/// Validates admitted evidence and current reports against one frozen capture.
+/// Supply every required coordinate. Use `None` for an unavailable coordinate.
+/// A missing verification report remains an explicit unavailable fact.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub fn prepare_frozen_participant_inputs<'p, 'a, 'v>(
+    frozen: &'p crate::storage::sqlite::FrozenEvaluationInputs,
+    requests: BTreeMap<ObligationKey, Option<AdmittedFacetRequest<'a>>>,
+    trust_configuration: TrustConfigurationDigest,
+    verification: FrozenVerificationReports<'v>,
+) -> Result<PreparedParticipantInputs<'p, 'a, 'v>, AdmittedParticipantError> {
+    use AdmittedParticipantError::FrozenInput;
+
+    let universe = frozen.identities().universe();
+    if requests.keys().any(|key| !universe.contains(key)) {
+        return Err(AdmittedParticipantError::Conformance(
+            ConformanceError::UnexpectedCoordinate,
+        ));
+    }
+    if requests.len() != universe.coordinates().len() {
+        return Err(AdmittedParticipantError::Conformance(
+            ConformanceError::IncompletePolicyResolution,
+        ));
+    }
+    let available: BTreeMap<_, _> = requests
+        .into_iter()
+        .filter_map(|(key, request)| request.map(|request| (key, request)))
+        .collect();
+    let mapping_work = available.values().fold(0_usize, |work, request| {
+        work.saturating_add(
+            request
+                .expected
+                .len()
+                .saturating_mul(request.deliveries.len().max(1)),
+        )
+    });
+    if verification.reports.len() > frozen.verification().len()
+        || mapping_work > eqm_engine::MAX_COMPLETE_COVERAGE_WORK
+        || available.values().fold(0_usize, |count, request| {
+            count.saturating_add(request.deliveries.len())
+        }) > eqm_engine::MAX_CANDIDATE_DELIVERIES
+    {
+        return Err(FrozenInput);
+    }
+    let originals: BTreeSet<_> = frozen
+        .evidence()
+        .iter()
+        .map(|entry| {
+            (
+                entry.reference().raw(),
+                entry.reference().semantic(),
+                entry.lineage(),
+            )
+        })
+        .collect();
+    let mut by_source = BTreeMap::<_, BTreeSet<_>>::new();
+    for entry in frozen.evidence() {
+        let original = eqm_protocol::CheckedEvidenceResultV2::from_bytes(entry.original().bytes())
+            .map_err(|_| FrozenInput)?;
+        let record = original.record();
+        let target = eqm_domain::TargetId::new(record.target.as_str()).map_err(|_| FrozenInput)?;
+        let specification: eqm_domain::Sha256Digest = record
+            .evidence_spec_digest
+            .parse()
+            .map_err(|_| FrozenInput)?;
+        by_source
+            .entry((
+                target,
+                entry.lineage().plan().clone(),
+                entry.lineage().campaign().clone(),
+                specification,
+            ))
+            .or_default()
+            .insert((
+                entry.reference().raw(),
+                entry.reference().semantic(),
+                entry.lineage(),
+            ));
+    }
+    let campaigns: BTreeMap<_, _> = frozen
+        .campaigns()
+        .iter()
+        .map(|campaign| (&campaign.coordinate, campaign))
+        .collect();
+    for (coordinate, request) in &available {
+        let delivered: BTreeSet<_> = request
+            .deliveries
+            .iter()
+            .map(|delivery| {
+                let admitted = delivery.delivery.admitted;
+                (
+                    admitted.raw_identity(),
+                    admitted.semantic_identity().as_digest(),
+                    admitted.lineage(),
+                )
+            })
+            .collect();
+        if campaigns.get(coordinate).copied() != request.campaign
+            || request.expected.iter().any(|expected| {
+                let source = expected.selection.source();
+                !frozen.matches_subjects(&expected.structural.subject, expected.subjects.as_ref())
+                    || by_source
+                        .get(&(
+                            expected.structural.target.clone(),
+                            source.plan.clone(),
+                            source.campaign.clone(),
+                            source.specification_digest.as_digest(),
+                        ))
+                        .is_some_and(|captured| {
+                            let mapped: BTreeSet<_> = request
+                                .deliveries
+                                .iter()
+                                .filter(|delivery| {
+                                    delivery.coordinate == Some(&expected.coordinate)
+                                        && delivery.identity == Some(expected.identity)
+                                        && delivery.subjects == expected.subjects.as_ref()
+                                        && delivery.delivery.evidence_spec_id
+                                            == &expected.structural.evidence_spec_id
+                                })
+                                .map(|delivery| {
+                                    let admitted = delivery.delivery.admitted;
+                                    (
+                                        admitted.raw_identity(),
+                                        admitted.semantic_identity().as_digest(),
+                                        admitted.lineage(),
+                                    )
+                                })
+                                .collect();
+                            !captured.is_subset(&mapped)
+                        })
+            })
+            || !delivered.is_subset(&originals)
+            || request.references.as_ref().is_some_and(|references| {
+                frozen.comparisons().get(coordinate).map_or_else(
+                    || !references.comparisons.is_empty(),
+                    |expected| expected != references.comparisons,
+                )
+            })
+        {
+            return Err(FrozenInput);
+        }
+    }
+    let mut bindings = BTreeSet::new();
+    let reports = verification
+        .reports
+        .iter()
+        .map(|&(request, report)| {
+            let binding = request.binding();
+            if !bindings.insert(binding)
+                || binding.evaluated_at != frozen.evaluated_at()
+                || binding.trust_configuration != trust_configuration
+                || Some(report.evaluator_receipt()) != frozen.identities().evaluator_receipt()
+            {
+                return Err(FrozenInput);
+            }
+            let canonical = crate::trust::provenance::receipt_bytes(request, report)
+                .map_err(|_| FrozenInput)?;
+            if !frozen.verification().iter().any(|retained| {
+                retained.binding() == binding && retained.receipt().bytes() == canonical.as_slice()
+            }) {
+                return Err(FrozenInput);
+            }
+            Ok(report)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (required, unavailable_bindings) = frozen
+        .required_verification()
+        .iter()
+        .map(|(key, bindings)| (key.clone(), bindings.clone()))
+        .partition::<BTreeMap<_, _>, _>(|(key, _)| available.contains_key(key));
+    prepare_participant_inputs(
+        frozen.identities(),
+        available,
+        frozen.evaluated_at(),
+        trust_configuration,
+        &reports,
+        &required,
+        verification.future_skew,
+    )
+    .map(|interpreted| PreparedParticipantInputs {
+        interpreted,
+        generation: frozen.generation(),
+        unavailable_bindings,
+    })
 }
 
 fn interpret_facet<'a, 'v>(
@@ -340,8 +605,41 @@ pub fn evaluate_admitted_participant_conformance_with_verification<'a>(
     trust_configuration: TrustConfigurationDigest,
     verification: AdmittedVerificationInputs<'_>,
 ) -> Result<AdmittedParticipantConformance<'a>, AdmittedParticipantError> {
-    if verification
-        .additional_required
+    evaluate_checked_participant_inputs(prepare_participant_inputs(
+        prepared,
+        requests,
+        evaluated_at,
+        trust_configuration,
+        verification.reports,
+        verification.additional_required,
+        verification.future_skew,
+    )?)
+}
+
+fn prepare_participant_inputs<'p, 'a, 'v>(
+    prepared: &'p PreparedObligationIdentities,
+    requests: BTreeMap<ObligationKey, AdmittedFacetRequest<'a>>,
+    evaluated_at: UtcInstant,
+    trust_configuration: TrustConfigurationDigest,
+    reports: &[&'v VerificationReport],
+    additional_required: &BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
+    future_skew: Option<DurationMillis>,
+) -> Result<InterpretedParticipantInputs<'p, 'a, 'v>, AdmittedParticipantError> {
+    let universe = prepared.universe();
+    if universe.mode() != EvaluationMode::Development
+        && (prepared.evaluator_receipt().is_none()
+            || prepared.trust_configuration() != Some(trust_configuration))
+    {
+        return Err(AdmittedParticipantError::Conformance(
+            ConformanceError::ForeignEvaluationContext,
+        ));
+    }
+    if requests.keys().any(|key| !universe.contains(key)) {
+        return Err(AdmittedParticipantError::Conformance(
+            ConformanceError::UnexpectedCoordinate,
+        ));
+    }
+    if additional_required
         .keys()
         .any(|key| !requests.contains_key(key))
     {
@@ -349,14 +647,14 @@ pub fn evaluate_admitted_participant_conformance_with_verification<'a>(
             AdmittedCountConstraintError::FrozenContext,
         ));
     }
-    let mut reports = BTreeMap::new();
-    for &report in verification.reports {
-        reports
+    let mut by_binding = BTreeMap::new();
+    for &report in reports {
+        by_binding
             .entry(report.assessment().binding())
             .and_modify(|slot| *slot = None)
             .or_insert(Some(report));
     }
-    let interpreted = requests
+    let facets = requests
         .into_iter()
         .map(|(key, request)| {
             let facet = interpret_facet(
@@ -365,12 +663,43 @@ pub fn evaluate_admitted_participant_conformance_with_verification<'a>(
                 request,
                 evaluated_at,
                 trust_configuration,
-                verification.additional_required.get(&key),
-                &reports,
+                additional_required.get(&key),
+                &by_binding,
             )?;
             Ok((key, facet))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let required: BTreeSet<_> = facets
+        .values()
+        .flat_map(|facet| facet.required_verification.keys())
+        .collect();
+    let optional_verification = reports
+        .iter()
+        .map(|report| report.assessment())
+        .filter(|assessment| !required.contains(assessment.binding()))
+        .cloned()
+        .collect();
+    Ok(InterpretedParticipantInputs {
+        authority: prepared,
+        facets,
+        evaluated_at,
+        trust_configuration,
+        future_skew,
+        optional_verification,
+    })
+}
+
+fn evaluate_checked_participant_inputs<'a>(
+    inputs: InterpretedParticipantInputs<'_, 'a, '_>,
+) -> Result<AdmittedParticipantConformance<'a>, AdmittedParticipantError> {
+    let InterpretedParticipantInputs {
+        authority: prepared,
+        facets: interpreted,
+        evaluated_at,
+        trust_configuration,
+        future_skew,
+        optional_verification,
+    } = inputs;
     let approvals: BTreeMap<_, Vec<_>> = interpreted
         .iter()
         .map(|(key, facet)| (key, prepared.approved_waivers(&facet.context, evaluated_at)))
@@ -408,7 +737,7 @@ pub fn evaluate_admitted_participant_conformance_with_verification<'a>(
                     verification: FacetVerification {
                         configuration: trust_configuration,
                         evaluated_at,
-                        future_skew: verification.future_skew,
+                        future_skew,
                         inputs: &prepared.required_verification,
                     },
                 },
@@ -422,17 +751,6 @@ pub fn evaluate_admitted_participant_conformance_with_verification<'a>(
         facets,
     )
     .map_err(AdmittedParticipantError::Conformance)?;
-    let required: BTreeSet<_> = interpreted
-        .values()
-        .flat_map(|facet| facet.required_verification.keys())
-        .collect();
-    let optional_verification = verification
-        .reports
-        .iter()
-        .map(|report| report.assessment())
-        .filter(|assessment| !required.contains(assessment.binding()))
-        .cloned()
-        .collect();
     let campaigns = interpreted
         .into_iter()
         .map(|(key, prepared)| (key, prepared.campaign))
