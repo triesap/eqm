@@ -28,6 +28,13 @@ use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 use std::time::Instant;
 
+mod verification;
+pub use verification::{
+    PreparedVerificationPlan, VerificationExecution, VerificationExecutionRequest,
+    VerificationPublication, VerificationReceiptPending, VerificationScope,
+    execute_verification_plan, prepare_verification_plan,
+};
+
 /// Operator-selected time and cancellation limits for material acquisition.
 #[derive(Clone, Copy)]
 pub struct MaterialAcquisitionLimits<'a> {

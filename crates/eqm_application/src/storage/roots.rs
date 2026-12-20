@@ -225,3 +225,24 @@ pub fn open_read_only_store(
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 mod native;
+
+pub(crate) fn create_verification_stage(
+    repository: &Path,
+    relative: &Path,
+) -> Result<File, StoreRootError> {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        native::create_verification_stage(repository, relative)
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        let _ = (repository, relative);
+        Err(StoreRootError::UnsupportedHost)
+    }
+}

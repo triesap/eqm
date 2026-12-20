@@ -46,7 +46,7 @@ impl SessionRequest {
         }
     }
 
-    fn application(&self) -> Result<eqm_application::SessionRequest, SessionError> {
+    pub(crate) fn application(&self) -> Result<eqm_application::SessionRequest, SessionError> {
         let config = self
             .global
             .config

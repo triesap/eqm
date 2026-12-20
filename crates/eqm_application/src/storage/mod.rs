@@ -15,6 +15,7 @@ use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroUsize;
 
 mod roots;
+pub(crate) use roots::create_verification_stage;
 pub use roots::{
     ReadOnlyStore, StoreLocation, StoreRootError, StoreRoots, initialize_store_roots,
     open_read_only_store,

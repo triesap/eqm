@@ -216,6 +216,40 @@ fn open_store_child(parent: &File, name: &str) -> Result<Option<File>, StoreRoot
     Ok(child)
 }
 
+pub(crate) fn create_verification_stage(
+    repository: &Path,
+    relative: &Path,
+) -> Result<File, StoreRootError> {
+    let parent = relative.parent().ok_or(StoreRootError::InvalidLocation)?;
+    let name = relative
+        .file_name()
+        .ok_or(StoreRootError::InvalidLocation)?;
+    let mut directory = open_chain(repository, false)?.opened;
+    let mut path = repository.to_path_buf();
+    for component in parent.components() {
+        let Component::Normal(name) = component else {
+            return Err(StoreRootError::InvalidLocation);
+        };
+        directory = match open_optional(&directory, name)? {
+            Some(existing) => existing,
+            None => {
+                require_current_directory(&directory, &path, false)?;
+                create_directory(&directory, name)?
+            }
+        };
+        path.push(name);
+    }
+    require_current_directory(&directory, &path, false)?;
+    let file = openat(
+        &directory,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(directory_error)?;
+    Ok(File::from(file))
+}
+
 fn protected_root(
     directory: &Path,
     candidate_repository: &Path,

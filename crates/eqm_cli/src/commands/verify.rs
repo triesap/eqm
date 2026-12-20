@@ -1,38 +1,23 @@
-//! Explicit bounded evidence runner execution and immutable result persistence.
+//! Verification plan presentation and authorized application dispatch.
 
 use super::{CommandExecution, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
-use crate::session::{PreparedSession, SessionRequest, prepare};
+use crate::session::{PreparedSession, SessionRequest};
 use eqm_application::acquisition::{
-    AcquisitionBackend, AcquisitionError, AcquisitionEvent, AcquisitionResultBudget,
-    AcquisitionRunKey, AcquisitionTerminal, LocalPlanApproval, dispatch_acquisition,
-    publish_acquisition_result, record_acquisition_event,
+    LocalPlanApproval, VerificationExecutionRequest, VerificationScope, execute_verification_plan,
+    prepare_verification_plan,
 };
-use eqm_application::acquisition_preview::{
-    AcquisitionPreviewInput, MAX_PREVIEW_INVOCATIONS, preview_invocation,
-};
-use eqm_application::evaluation::local_acquisition_profiles;
-use eqm_application::host_execution::{HostExecutionError, HostSecretProvider, LocalHostPolicy};
-use eqm_application::source::{DevelopmentSource, inspect_development_source};
-use eqm_domain::{
-    AttemptAggregate, CampaignId, EvidenceKind, PlanId, RunId, Sha256Digest, TrustLevel, UtcInstant,
-};
-use eqm_manifest::confined::ConfinedFile;
+use eqm_application::host_execution::{HostSecretProvider, LocalHostPolicy};
+use eqm_domain::{AttemptAggregate, UtcInstant};
 use eqm_protocol::{
-    AcquisitionPreviewDto, AttachmentDto, CommandIdentity, EvaluationModeDto, EvidencePayloadDto,
-    EvidenceResultDto, EvidenceSelectorDto, FacetStatusDto, InvocationContextDto,
-    PlanResolutionErrorDto, ProfileValueDto, ReportEnvelope, VerifyResultDto,
+    CommandIdentity, EvaluationModeDto, FacetStatusDto, InvocationContextDto, ReportEnvelope,
+    VerifyResultDto,
 };
-use eqm_runner::{
-    CancellationToken, InvocationBindings, LocalExecutionContext, NormalizedTestResult,
-    OutputRedaction, TestResultReadError,
-};
-use serde_json::Value;
+use eqm_runner::CancellationToken;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Executes selected executable evidence specifications or reports a dry-run plan.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -89,60 +74,22 @@ fn execute_authorized(
     if affected {
         return Err("verify --affected requires a resolved acquisition selection".into());
     }
+    let selection =
+        evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
     let request = SessionRequest::new(parsed.global, parsed.command.name);
-    let session = prepare(&request, start)?;
-    let graph = session.finalized().graph();
+    let preparation = request.application()?;
+    let session = eqm_application::session::prepare(&preparation, start)?;
+    let plan = prepare_verification_plan(
+        &session,
+        &VerificationScope {
+            selection: &selection,
+            unit: unit.as_deref(),
+            target: target.as_deref(),
+            offline,
+        },
+    )?;
     if dry_run {
-        if let Some(unit) = &unit
-            && !graph.surfaces().keys().any(|id| id.as_str() == unit)
-        {
-            return Err("verify selected an unknown unit".into());
-        }
-        if let Some(target) = &target
-            && !graph.targets().keys().any(|id| id.as_str() == target)
-        {
-            return Err("verify selected an unknown target".into());
-        }
-    }
-    let (selection, obligations) =
-        evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)?;
-    let selected_profiles = local_acquisition_profiles(&selection)?;
-    let mut plan = Vec::new();
-    for binding in graph.bindings().values().filter(|binding| {
-        unit.as_deref()
-            .is_none_or(|value| binding.unit().as_str() == value)
-            && target
-                .as_deref()
-                .is_none_or(|value| binding.target().as_str() == value)
-    }) {
-        for specification in binding
-            .evidence()
-            .values()
-            .filter(|specification| specification.runner().is_some())
-        {
-            if dry_run && plan.len() == MAX_PREVIEW_INVOCATIONS {
-                return Err("acquisition preview exceeds the invocation limit".into());
-            }
-            plan.push((binding, specification));
-        }
-    }
-    plan.sort_by_cached_key(|(binding, specification)| {
-        format!("{}:{}", binding.id(), specification.id())
-    });
-    let scenarios: BTreeSet<_> = scenarios.into_iter().collect();
-    let approval_workspace = session.approval_workspace_digest()?;
-    let context_digest = Sha256Digest::hash_content(&serde_json::to_vec(&(
-        "eqm:acquisition-context:v1",
-        approval_workspace.to_string(),
-        &selected_profiles,
-        policy,
-        scenarios,
-        unit,
-        target,
-        offline,
-    ))?);
-    if dry_run {
-        let preview = prepare_preview(&session, &plan, context_digest, offline)?;
+        let preview = plan.preview()?;
         let exit_code = u8::from(!preview.unresolved.is_empty());
         let heading = if preview.invocations.is_empty() && preview.unresolved.is_empty() {
             "Verification dry run\nNo invocations selected\n".to_owned()
@@ -155,10 +102,7 @@ fn execute_authorized(
         };
         let result = VerifyResultDto {
             kind: CommandIdentity::Verify,
-            selection: plan
-                .iter()
-                .map(|(binding, specification)| format!("{}:{}", binding.id(), specification.id()))
-                .collect::<BTreeSet<_>>(),
+            selection: plan.selections(),
             evidence_results: BTreeSet::<String>::new(),
             summary: BTreeMap::new(),
             plan: Some(preview),
@@ -168,7 +112,7 @@ fn execute_authorized(
             offline,
             result,
             exit_code,
-            evaluation::scope_diagnostics(&obligations)?,
+            evaluation::scope_diagnostics(plan.obligations())?,
         )?;
         report.payload.human = crate::renderer::bounded_human_json(
             &report.payload.json,
@@ -178,646 +122,64 @@ fn execute_authorized(
         )?;
         return Ok(report);
     }
-    if plan.is_empty() || cancellation.is_cancelled() {
-        return render(
-            &session,
-            offline,
-            VerifyResultDto {
-                kind: CommandIdentity::Verify,
-                selection: BTreeSet::<String>::new(),
-                evidence_results: BTreeSet::<String>::new(),
-                summary: BTreeMap::new(),
-                plan: None,
-            },
-            if cancellation.is_cancelled() {
-                super::ACQUISITION_CANCELLED_EXIT
-            } else {
-                0
-            },
-            evaluation::scope_diagnostics(&obligations)?,
-        );
-    }
-    let host = host.ok_or(HostExecutionError::MissingAuthority)?;
-    if offline {
-        return Err("offline runner execution requires a network-enforced backend".into());
-    }
-    let candidate = prepare_preview(&session, &plan, context_digest, offline)?;
-    let mut admitted = Vec::with_capacity(plan.len());
-    for &(binding, specification) in &plan {
-        let definition = selected_runner(&session, specification)?;
-        let target_authority = session
-            .finalized()
-            .graph()
-            .targets()
-            .get(binding.target())
-            .ok_or("binding target")?;
-        let (resolved, _) = host.resolve(
-            session.repository_root(),
-            target_authority.root(),
-            definition,
-        )?;
-        let eqm_runner::ResolvedProgram::Repository { digest, .. } = resolved.program() else {
-            return Err(AcquisitionError::Unauthorized.into());
-        };
-        admitted.push((
-            binding,
-            specification,
-            definition,
-            target_authority.root(),
-            *digest,
-            resolved,
-        ));
-    }
-    let approval = approval.ok_or(AcquisitionError::Unauthorized)?;
-    approval.verify(host, &candidate)?;
-    let reviewed = candidate
-        .invocations
-        .iter()
-        .map(|invocation| (invocation.selection.as_str(), invocation))
-        .collect::<BTreeMap<_, _>>();
-    for (binding, specification, _, _, digest, _) in &admitted {
-        let selection = format!("{}:{}", binding.id(), specification.id());
-        if !reviewed
-            .get(selection.as_str())
-            .is_some_and(|invocation| invocation.executable_digest == digest.to_string())
-        {
-            return Err(AcquisitionError::Unauthorized.into());
-        }
-    }
-    let batch_secrets = admitted
-        .iter()
-        .take_while(|_| !cancellation.is_cancelled())
-        .map(|(_, _, _, _, _, runner)| host.resolve_secrets(runner, secret_provider))
-        .collect::<Result<Vec<_>, _>>()?;
-    let plan_digest = approval.plan_digest();
-    let plan_id = PlanId::new(format!("local.{}", digest_id_segments(plan_digest)))?;
-    let mut random = [0_u8; 16];
-    getrandom::fill(&mut random).map_err(|_| "cannot allocate acquisition campaign identity")?;
-    let campaign = CampaignId::new(format!(
-        "local.{}",
-        digest_id_segments(Sha256Digest::hash_content(&random))
-    ))?;
-    let invocations = reviewed
-        .keys()
-        .map(|&selection| {
-            let run = RunId::new(format!(
-                "invocation.{}",
-                digest_id_segments(Sha256Digest::hash_content(selection.as_bytes()))
-            ))?;
-            Ok::<_, eqm_domain::IdParseError>((selection, run))
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let journal = |run: &RunId, event| {
-        record_acquisition_event(
-            session.repository_root(),
-            &AcquisitionRunKey {
-                plan: &plan_id,
-                plan_digest,
-                campaign: &campaign,
-                run,
-            },
-            event,
-        )
-    };
-    let mut registered = Vec::new();
-    for (&selection, run) in &invocations {
-        let invocation = reviewed
-            .get(selection)
-            .ok_or(AcquisitionError::Unauthorized)?;
-        let start = AcquisitionEvent::Started {
-            selection,
-            expected_cases: &invocation.expected_cases,
-        };
-        if let Err(error) = journal(run, start) {
-            for run in registered {
-                journal(
-                    run,
-                    AcquisitionEvent::Terminal(AcquisitionTerminal::Skipped),
-                )?;
-            }
-            return Err(error);
-        }
-        registered.push(run);
-    }
+    let acquired = execute_verification_plan(
+        &plan,
+        &VerificationExecutionRequest {
+            preparation: &preparation,
+            start,
+            host,
+            approval,
+            secret_provider,
+            cancellation,
+        },
+    )?;
     let mut results = BTreeSet::new();
     let mut summary = BTreeMap::new();
     let mut failed = false;
     let mut trust_failed = false;
-    let mut entered = BTreeSet::new();
-    let mut result_budget = AcquisitionResultBudget::default();
-    let batch_result = (|| -> Result<(), Box<dyn Error>> {
-        for ((binding, specification, definition, target, approved_program, _), secrets) in
-            admitted.into_iter().zip(batch_secrets)
-        {
-            if cancellation.is_cancelled() {
-                break;
+    for publication in acquired.publications {
+        let status = if publication.insufficient_trust {
+            FacetStatusDto::Unknown
+        } else {
+            match publication.aggregate {
+                AttemptAggregate::Satisfied => FacetStatusDto::Satisfied,
+                AttemptAggregate::Failed => FacetStatusDto::Failed,
+                AttemptAggregate::Unstable => FacetStatusDto::Unstable,
+                AttemptAggregate::Missing => FacetStatusDto::Missing,
+                AttemptAggregate::Unknown => FacetStatusDto::Unknown,
             }
-            // Earlier processes may have changed later runner inputs or the workspace.
-            let (resolved, target_root) =
-                host.resolve(session.repository_root(), target, definition)?;
-            let current = prepare(&request, start)?;
-            if current.approval_workspace_digest()? != approval_workspace
-                || current.repository_root() != session.repository_root()
-            {
-                return Err(AcquisitionError::Unauthorized.into());
-            }
-            let selection = format!("{}:{}", binding.id(), specification.id());
-            let approved = reviewed
-                .get(selection.as_str())
-                .ok_or(AcquisitionError::Unauthorized)?;
-            let fresh = prepare_preview(
-                &current,
-                &[(binding, specification)],
-                context_digest,
-                offline,
-            )?;
-            if fresh.invocations.len() != 1 || fresh.invocations.first() != Some(*approved) {
-                return Err(AcquisitionError::Unauthorized.into());
-            }
-            if !matches!(resolved.program(), eqm_runner::ResolvedProgram::Repository { digest, .. }
-            if *digest == approved_program)
-            {
-                return Err(AcquisitionError::Unauthorized.into());
-            }
-            let runner_id = resolved.definition().id();
-            let run = invocations
-                .get(selection.as_str())
-                .ok_or(AcquisitionError::Unauthorized)?;
-            entered.insert(run);
-            let key = AcquisitionRunKey {
-                plan: &plan_id,
-                plan_digest,
-                campaign: &campaign,
-                run,
-            };
-            let mut terminal = AcquisitionTerminal::Failed;
-            let publication = (|| -> Result<_, Box<dyn Error>> {
-                let before = inspect_development_source(&host.workspace, &host.development_git)?;
-                if cancellation.is_cancelled() {
-                    terminal = AcquisitionTerminal::Cancelled;
-                    return Ok(None);
-                }
-                let mut result_file =
-                    stage_result(&host.workspace, &approved.result_path, !secrets.is_empty())?;
-                let selector = specification.selector().ok_or("executable selector")?;
-                let selector_json = serde_json::to_string(&EvidenceSelectorDto::from(selector))?;
-                let bindings =
-                    InvocationBindings::new(target_root, &selector_json, result_file.path())?;
-                let context = LocalExecutionContext {
-                    workspace_root: session.repository_root().to_path_buf(),
-                    trusted_path: host.trusted_path.clone().unwrap_or_default(),
-                    secrets,
-                    cancellation: cancellation.clone(),
-                };
-                let redaction = OutputRedaction::new(&context.secrets);
-                let normalized = (|| -> Result<_, Box<dyn Error>> {
-                    let report = dispatch_acquisition(
-                        &resolved,
-                        &bindings,
-                        AcquisitionBackend::Local {
-                            context: &context,
-                            locked_program: None,
-                        },
-                    )?;
-                    match report.outcome {
-                        eqm_runner::ExecutionOutcome::Succeeded => {}
-                        eqm_runner::ExecutionOutcome::Cancelled => {
-                            terminal = AcquisitionTerminal::Cancelled;
-                            return Ok(None);
-                        }
-                        outcome => {
-                            terminal = match outcome {
-                                eqm_runner::ExecutionOutcome::TimedOut => {
-                                    AcquisitionTerminal::TimedOut
-                                }
-                                eqm_runner::ExecutionOutcome::OutputLimitExceeded => {
-                                    AcquisitionTerminal::OutputLimitExceeded
-                                }
-                                _ => AcquisitionTerminal::Failed,
-                            };
-                            return Err(
-                                format!("runner `{runner_id}` failed with {outcome:?}").into()
-                            );
-                        }
-                    }
-                    if cancellation.is_cancelled() {
-                        terminal = AcquisitionTerminal::Cancelled;
-                        return Ok(None);
-                    }
-                    let captured = result_file.read(selector, &mut result_budget);
-                    if cancellation.is_cancelled() {
-                        terminal = AcquisitionTerminal::Cancelled;
-                        return Ok(None);
-                    }
-                    if let Err(error) = &captured {
-                        terminal = if matches!(
-                            error.downcast_ref::<TestResultReadError>(),
-                            Some(
-                                TestResultReadError::TooLarge
-                                    | TestResultReadError::AttachmentLimit
-                            )
-                        ) {
-                            AcquisitionTerminal::OutputLimitExceeded
-                        } else {
-                            AcquisitionTerminal::InvalidResult
-                        };
-                    }
-                    captured
-                        .map(Some)
-                        .map_err(|error| redaction.result_error(error))
-                })();
-                result_file.clear_sensitive_contents()?;
-                let Some(normalized) = normalized? else {
-                    return Ok(None);
-                };
-                if cancellation.is_cancelled() {
-                    terminal = AcquisitionTerminal::Cancelled;
-                    return Ok(None);
-                }
-                let provenance = before.confirm(&inspect_development_source(
-                    &host.workspace,
-                    &host.development_git,
-                )?)?;
-                let minimum = specification
-                    .minimum_count()
-                    .unwrap_or(eqm_domain::PositiveCount::ONE);
-                let insufficient_trust = obligations.obligations.values().any(|obligation| {
-                    obligation.key.unit == *binding.unit()
-                        && specification
-                            .requirements()
-                            .contains(&obligation.key.requirement)
-                        && specification.facets().contains(&obligation.key.facet)
-                        && matches!(
-                            &obligation.key.subject,
-                            eqm_engine::ScopeSubject::Target(target) if target == binding.target()
-                        )
-                        && obligation.strength.minimum_trust > TrustLevel::UntrustedLocal
-                });
-                let status = if insufficient_trust {
-                    FacetStatusDto::Unknown
-                } else {
-                    match normalized.execution().aggregate(minimum) {
-                        AttemptAggregate::Satisfied => FacetStatusDto::Satisfied,
-                        AttemptAggregate::Failed => FacetStatusDto::Failed,
-                        AttemptAggregate::Unstable => FacetStatusDto::Unstable,
-                        AttemptAggregate::Missing => FacetStatusDto::Missing,
-                        AttemptAggregate::Unknown => FacetStatusDto::Unknown,
-                    }
-                };
-                let evidence = evidence_value(
-                    &session,
-                    binding,
-                    specification,
-                    resolved.digest(),
-                    &selected_profiles,
-                    &normalized,
-                    &provenance,
-                )?;
-                redaction.check_evidence(&evidence["payload"], &evidence["attachments"])?;
-                let bytes = serde_json::to_vec(&evidence)?;
-                let digest = evidence["result_digest"]
-                    .as_str()
-                    .ok_or("validated evidence digest is missing")?
-                    .parse()?;
-                record_acquisition_event(
-                    session.repository_root(),
-                    &key,
-                    AcquisitionEvent::Publication(digest),
-                )?;
-                let Some(outcome) =
-                    publish_acquisition_result(session.repository_root(), &bytes, cancellation)?
-                else {
-                    terminal = AcquisitionTerminal::Cancelled;
-                    return Ok(None);
-                };
-                terminal = AcquisitionTerminal::Published(outcome.digest);
-                Ok(Some((outcome, status, insufficient_trust)))
-            })();
-            record_acquisition_event(
-                session.repository_root(),
-                &key,
-                AcquisitionEvent::Terminal(terminal),
-            )?;
-            let Some((outcome, status, insufficient_trust)) = publication? else {
-                break;
-            };
-            results.insert(outcome.digest.to_string());
-            trust_failed |= insufficient_trust;
-            failed |= status != FacetStatusDto::Satisfied;
-            *summary.entry(status).or_insert(0) += 1;
-        }
-        Ok(())
-    })();
-    let not_run = if cancellation.is_cancelled() {
-        AcquisitionTerminal::Cancelled
-    } else {
-        AcquisitionTerminal::Skipped
-    };
-    for run in invocations.values().filter(|run| !entered.contains(*run)) {
-        journal(run, AcquisitionEvent::Terminal(not_run))?;
+        };
+        results.insert(publication.digest.to_string());
+        trust_failed |= publication.insufficient_trust;
+        failed |= status != FacetStatusDto::Satisfied;
+        *summary.entry(status).or_insert(0) += 1;
     }
-    batch_result?;
     let result = VerifyResultDto {
         kind: CommandIdentity::Verify,
-        selection: BTreeSet::from_iter(results.iter().map(|digest| format!("evidence:{digest}"))),
+        selection: results
+            .iter()
+            .map(|digest| format!("evidence:{digest}"))
+            .collect(),
         evidence_results: results,
         summary,
         plan: None,
+    };
+    let exit_code = if acquired.cancelled {
+        super::ACQUISITION_CANCELLED_EXIT
+    } else if trust_failed {
+        7
+    } else if failed {
+        1
+    } else {
+        0
     };
     render(
         &session,
         offline,
         result,
-        if cancellation.is_cancelled() {
-            super::ACQUISITION_CANCELLED_EXIT
-        } else if trust_failed {
-            7
-        } else if failed {
-            1
-        } else {
-            0
-        },
-        evaluation::scope_diagnostics(&obligations)?,
+        exit_code,
+        evaluation::scope_diagnostics(plan.obligations())?,
     )
-}
-
-fn digest_id_segments(digest: Sha256Digest) -> String {
-    let rendered = digest.to_string();
-    let (first, second) = rendered.trim_start_matches("sha256:").split_at(32);
-    format!("d{first}.d{second}")
-}
-
-fn selected_runner<'a>(
-    session: &'a PreparedSession,
-    specification: &eqm_domain::EvidenceSpecification,
-) -> Result<&'a eqm_domain::RunnerDefinition, Box<dyn Error>> {
-    let id = specification.runner().ok_or("selection has no runner")?;
-    let mut definitions = session
-        .finalized()
-        .graph()
-        .runners()
-        .values()
-        .filter(|definition| definition.id() == id);
-    let definition = definitions
-        .next()
-        .ok_or_else(|| format!("runner `{id}` is unavailable"))?;
-    if definitions.next().is_some() {
-        return Err(format!("runner `{id}` did not resolve uniquely").into());
-    }
-    Ok(definition)
-}
-
-fn prepare_preview(
-    session: &PreparedSession,
-    selected: &[(&eqm_domain::Binding, &eqm_domain::EvidenceSpecification)],
-    context: Sha256Digest,
-    offline: bool,
-) -> Result<AcquisitionPreviewDto, Box<dyn Error>> {
-    if selected.len() > MAX_PREVIEW_INVOCATIONS {
-        return Err("acquisition preview exceeds the invocation limit".into());
-    }
-    let mut invocations = Vec::new();
-    let mut unresolved = Vec::new();
-    let mut remaining_bytes = 4 * eqm_domain::MAX_RAW_EVIDENCE_BYTES;
-    let mut remaining_payload = eqm_domain::MAX_RAW_EVIDENCE_BYTES;
-    for (binding, specification) in selected {
-        let resolved = (|| -> Result<_, Box<dyn Error>> {
-            let runner = selected_runner(session, specification)?;
-            let target = session
-                .finalized()
-                .graph()
-                .targets()
-                .get(binding.target())
-                .ok_or("target is unavailable")?;
-            let selector = specification
-                .selector()
-                .ok_or("evidence selector is unavailable")?;
-            Ok(preview_invocation(
-                &AcquisitionPreviewInput {
-                    workspace: session.repository_root(),
-                    binding: binding.id(),
-                    specification: specification.id(),
-                    target: binding.target(),
-                    target_root: target.root(),
-                    selector,
-                    runner,
-                    offline,
-                },
-                &mut remaining_bytes,
-            )?)
-        })();
-        match resolved {
-            Ok(invocation) => {
-                charge_preview_bytes(&mut remaining_payload, &invocation)?;
-                invocations.push(invocation);
-            }
-            Err(error) => {
-                let failure = PlanResolutionErrorDto {
-                    selection: format!("{}:{}", binding.id(), specification.id()),
-                    reason: error.to_string(),
-                };
-                charge_preview_bytes(&mut remaining_payload, &failure)?;
-                unresolved.push(failure);
-            }
-        }
-    }
-    Ok(AcquisitionPreviewDto::new(
-        session.workspace_digest(),
-        context,
-        invocations,
-        unresolved,
-    )?)
-}
-
-fn charge_preview_bytes(
-    remaining: &mut usize,
-    record: &impl serde::Serialize,
-) -> Result<(), eqm_protocol::BoundedJsonError> {
-    let available = remaining
-        .checked_sub(1)
-        .ok_or(eqm_protocol::BoundedJsonError::LimitExceeded)?;
-    let size = eqm_protocol::to_bounded_json(record, available)?.len();
-    *remaining = available - size;
-    Ok(())
-}
-
-fn evidence_value(
-    session: &PreparedSession,
-    binding: &eqm_domain::Binding,
-    specification: &eqm_domain::EvidenceSpecification,
-    runner_digest: Sha256Digest,
-    profiles: &[ProfileValueDto],
-    normalized: &eqm_runner::NormalizedTestResult,
-    provenance: &DevelopmentSource,
-) -> Result<Value, Box<dyn Error>> {
-    let repository = provenance.repository().as_str().to_owned();
-    let source_commit = provenance.source_commit().as_str().to_owned();
-    let coordinate = format!("{}:{}", binding.id(), specification.id());
-    let coordinate_digest = Sha256Digest::hash_content(coordinate.as_bytes());
-    let payload = match specification.kind() {
-        EvidenceKind::StructuralCheck => EvidencePayloadDto::StructuralCheck {
-            execution: normalized.execution().into(),
-        },
-        EvidenceKind::Test => EvidencePayloadDto::Test {
-            execution: normalized.execution().into(),
-        },
-        EvidenceKind::Snapshot => EvidencePayloadDto::Snapshot {
-            execution: normalized.execution().into(),
-        },
-        _ => return Err("non-executable evidence reached runner execution".into()),
-    };
-    let mut value = serde_json::to_value(EvidenceResultDto {
-        schema: eqm_protocol::EVIDENCE_RESULT_SCHEMA.to_string(),
-        id: String::new(),
-        subject: eqm_protocol::EvidenceSubjectDto {
-            repository: repository.clone(),
-            repository_id_digest: Sha256Digest::hash_content(repository.as_bytes()).to_string(),
-            scope: eqm_protocol::ScopeSubjectDto::Target {
-                target: binding.target().as_str().to_owned(),
-            },
-            source_commit,
-            build_id: None,
-            artifact_digest: None,
-            target_configuration_digest: session.workspace_digest().to_string(),
-        },
-        target: binding.target().as_str().to_owned(),
-        unit: binding.unit().as_str().to_owned(),
-        requirements: specification
-            .requirements()
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-        facets: specification
-            .facets()
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-        kind: specification.kind().to_string(),
-        evidence_spec_digest: coordinate_digest.to_string(),
-        contract_digest: session.workspace_digest().to_string(),
-        binding_digest: coordinate_digest.to_string(),
-        policy_digest: session.workspace_digest().to_string(),
-        runner_digest: Some(runner_digest.to_string()),
-        adapter_digest: None,
-        runtime_facts_digest: None,
-        release_record_digest: None,
-        profile_values: profiles.to_vec(),
-        producer: if provenance.untracked_inputs() {
-            "producer://local/eqm/v1-development-dirty"
-        } else {
-            "producer://local/eqm/v1-development-unverified"
-        }
-        .to_owned(),
-        claimed_trust: "untrusted_local".to_owned(),
-        observed_at: evaluated_at()?.to_string(),
-        payload,
-        attachments: normalized
-            .attachments()
-            .values()
-            .map(AttachmentDto::from)
-            .collect(),
-        result_digest: String::new(),
-    })?;
-    {
-        let object = value.as_object_mut().ok_or("evidence object")?;
-        object.remove("id");
-        object.remove("result_digest");
-    }
-    let digest = Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&value)?).to_string();
-    let object = value.as_object_mut().ok_or("evidence object")?;
-    object.insert("id".to_owned(), Value::String(digest.clone()));
-    object.insert("result_digest".to_owned(), Value::String(digest));
-    Ok(value)
-}
-
-struct StagedResult<'a> {
-    root: &'a Path,
-    relative: eqm_domain::RepoPath,
-    owned: fs::File,
-    sensitive: bool,
-}
-
-impl StagedResult<'_> {
-    fn path(&self) -> PathBuf {
-        self.root.join(self.relative.as_str())
-    }
-
-    fn clear_sensitive_contents(&mut self) -> std::io::Result<()> {
-        if self.sensitive {
-            // Only discard contents of the fresh inode EQM created for this
-            // invocation. A substituted result at the name is foreign.
-            self.owned.set_len(0)?;
-            self.sensitive = false;
-        }
-        Ok(())
-    }
-
-    fn read(
-        &self,
-        expected: &eqm_domain::EvidenceSelector,
-        budget: &mut AcquisitionResultBudget,
-    ) -> Result<NormalizedTestResult, Box<dyn Error>> {
-        let result = ConfinedFile::open(self.root, Path::new(self.relative.as_str()))?;
-        result.require_same_file(&self.owned)?;
-        budget.read(result, expected)
-    }
-}
-
-impl Drop for StagedResult<'_> {
-    fn drop(&mut self) {
-        if self.clear_sensitive_contents().is_err() {
-            return;
-        }
-        // A worker-controlled replacement does not belong to this staging handle.
-        if let Ok(file) = ConfinedFile::open(self.root, Path::new(self.relative.as_str())) {
-            let _ = file.retire_owned(&self.owned);
-        }
-    }
-}
-
-fn stage_result<'a>(
-    root: &'a Path,
-    approved_path: &str,
-    sensitive: bool,
-) -> Result<StagedResult<'a>, Box<dyn Error>> {
-    let coordinate = eqm_domain::RepoPath::new(approved_path)?;
-    let relative = Path::new(coordinate.as_str());
-    let parent = relative
-        .parent()
-        .ok_or("approved result has no directory")?;
-    if !parent.starts_with(".eqm/work") {
-        return Err(AcquisitionError::Unauthorized.into());
-    }
-    let mut directory = root.to_path_buf();
-    for component in parent.components() {
-        directory.push(component.as_os_str());
-        match fs::create_dir(&directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        if !fs::symlink_metadata(&directory)?.is_dir() {
-            return Err("unsafe generated work directory".into());
-        }
-    }
-    let path = root.join(relative);
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let owned = options.open(&path)?;
-    let result = StagedResult {
-        root,
-        relative: coordinate,
-        owned,
-        sensitive,
-    };
-    ConfinedFile::open(root, Path::new(result.relative.as_str()))?
-        .require_same_file(&result.owned)?;
-    Ok(result)
 }
 
 fn render(
@@ -892,9 +254,24 @@ fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>
 mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
+    use eqm_application::acquisition::{
+        AcquisitionBackend, AcquisitionError, AcquisitionTerminal, dispatch_acquisition,
+    };
+    use eqm_application::host_execution::HostExecutionError;
+    use eqm_domain::{PlanId, Sha256Digest};
     use eqm_manifest::confined::ConfinedReadError;
+    use eqm_protocol::{AcquisitionPreviewDto, EvidenceResultDto};
     use eqm_runner::MAX_RESULT_BYTES;
+    use eqm_runner::{InvocationBindings, LocalExecutionContext, TestResultReadError};
+    use std::fs;
+    use std::path::PathBuf;
     use std::process::Command;
+
+    fn digest_id_segments(digest: Sha256Digest) -> String {
+        let rendered = digest.to_string();
+        let (first, second) = rendered.trim_start_matches("sha256:").split_at(32);
+        format!("d{first}.d{second}")
+    }
 
     #[test]
     fn dry_run_returns_an_exact_plan_without_execution_or_writes() -> Result<(), Box<dyn Error>> {
@@ -1095,29 +472,6 @@ mod tests {
             )
         );
         assert!(!repository.path().join(".eqm").exists());
-        Ok(())
-    }
-
-    #[test]
-    fn preview_budget_counts_unresolved_rows_and_their_framing() -> Result<(), Box<dyn Error>> {
-        let failure = PlanResolutionErrorDto {
-            selection: "binding.fixture:case".to_owned(),
-            reason: "fixture program is unavailable".to_owned(),
-        };
-        let needed = serde_json::to_vec(&failure)?.len() + 1;
-        let mut remaining = needed;
-        charge_preview_bytes(&mut remaining, &failure)?;
-        assert_eq!(remaining, 0);
-        assert!(matches!(
-            charge_preview_bytes(&mut remaining, &failure),
-            Err(eqm_protocol::BoundedJsonError::LimitExceeded)
-        ));
-        let mut insufficient = needed - 1;
-        assert!(matches!(
-            charge_preview_bytes(&mut insufficient, &failure),
-            Err(eqm_protocol::BoundedJsonError::LimitExceeded)
-        ));
-        assert_eq!(insufficient, needed - 1);
         Ok(())
     }
 
@@ -1409,6 +763,50 @@ JSON
         )?;
         host.environment.insert(EnvironmentName::new("TZ")?);
         let approval = fixture_approval(args, root, &host)?;
+        let request = parsed(false)?;
+        let request = SessionRequest::new(request.global, request.command.name);
+        let preparation = request.application()?;
+        let session = eqm_application::session::prepare(&preparation, root)?;
+        let selection = evaluation::selection_request_with_scopes(None, &[], &[])?;
+        let plan = prepare_verification_plan(
+            &session,
+            &VerificationScope {
+                selection: &selection,
+                unit: None,
+                target: Some("android"),
+                offline: false,
+            },
+        )?;
+        assert_eq!(
+            plan.preview()?.plan_digest.as_deref(),
+            Some(approval.plan_digest().to_string().as_str())
+        );
+        let changed = configuration.replace(
+            "source = \"utc_timezone\"",
+            "source = \"literal\"\nvalue = \"UTC\"",
+        );
+        fs::write(&runner_path, changed)?;
+        let stale = execute_verification_plan(
+            &plan,
+            &VerificationExecutionRequest {
+                preparation: &preparation,
+                start: root,
+                host: Some(&host),
+                approval: Some(&approval),
+                secret_provider: Some(&provider),
+                cancellation: &CancellationToken::default(),
+            },
+        )
+        .err()
+        .ok_or("stale verification plan ran")?;
+        assert_eq!(
+            stale.downcast_ref::<AcquisitionError>(),
+            Some(&AcquisitionError::Unauthorized),
+            "{stale}"
+        );
+        assert_eq!(provider.calls.get(), 0);
+        assert!(!root.join(".eqm").exists());
+        fs::write(&runner_path, &configuration)?;
         let mut other_host = host.clone();
         other_host.secret_references.insert(
             runner,

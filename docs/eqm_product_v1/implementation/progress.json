@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S150",
+ "next_step": "S151",
  "implementation": "in_progress",
- "local_verification": "S149 accepted. Native macOS arm64 complete verification dry-run plans, full standard gate and independent review passed. 149 numbered steps accepted.",
+ "local_verification": "S150 accepted. Native macOS arm64 authorized verification acquisition, full standard gate and independent review passed. 150 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2953,7 +2953,7 @@
   {
    "id": "S149",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "acbc92c858dec88f981f1acaf02f93bcb8b53c38",
    "report": "implementation/reports/S149.md",
    "verification": ["human and JSON dry-run forms share the typed complete plan and required scope diagnostics", "unknown selectors, inaccessible programs or working directories, unresolved payload bounds, empty selections and provider references are qualified without worker or provider execution", "native CLI and protocol owning, full standard, package structure and independent source and evidence gates passed"],
    "baseline_exceptions": [],
@@ -2961,11 +2961,12 @@
   },
   {
    "id": "S150",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S150.md",
+   "verification": ["verification shares a bounded application plan and requires exact independent host approval for its acquisition batch", "synthetic acquisition covers exact receipts and evidence, refusal of unsupported guarantees and absent secret authority, and retention across cancellation", "native CLI, application and runner owning, full standard, package structure and independent source and evidence gates passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S151",
@@ -3779,7 +3780,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S149 accepted. S150 pending.",
+ "planning_status": "DEV-037 product scope approved. S150 accepted. S151 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3895,10 +3896,10 @@
    "first_step": "S144",
    "last_step": "S157",
    "status": "in_progress",
-   "completed_steps": 6,
+   "completed_steps": 7,
    "total_steps": 14,
-   "accepted_steps": 6,
-   "next_step": "S150"
+   "accepted_steps": 7,
+   "next_step": "S151"
   },
   {
    "id": "EQM-P11",
@@ -4155,7 +4156,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S150",
+ "next_checkpoint": "S151",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5259,7 +5260,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S150",
+ "first_unfinished_original_step": "S151",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",
