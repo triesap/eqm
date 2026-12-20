@@ -409,6 +409,11 @@ where
                     takes_value: true,
                     repeatable: false,
                 },
+                OptionSpec {
+                    name: "--approve-plan",
+                    takes_value: true,
+                    repeatable: false,
+                },
             ],
         ),
         "reconcile" => (

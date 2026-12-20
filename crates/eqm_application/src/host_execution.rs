@@ -18,7 +18,7 @@ pub(crate) fn supports_native_local(definition: &RunnerDefinition) -> bool {
         && definition.guarantees().is_empty()
 }
 
-fn supports_local_host(os: &str, arch: &str) -> bool {
+pub(crate) fn supports_local_host(os: &str, arch: &str) -> bool {
     matches!((os, arch), ("macos", "aarch64") | ("linux", "x86_64"))
 }
 

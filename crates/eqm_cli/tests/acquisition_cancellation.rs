@@ -1,6 +1,9 @@
 //! Native host cancellation through the installed command dispatcher.
 
-#![cfg(any(target_os = "macos", target_os = "linux"))]
+#![cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 
 #[path = "../src/test_support.rs"]
 #[allow(dead_code)] // The shared helper also serves other fixture families.
@@ -60,6 +63,42 @@ fn host_signals_cancel_a_real_cli_adapter_and_reap_the_worker() -> Result<(), Bo
         ],
     )?;
 
+    let candidate_bin = root.join("candidate-bin");
+    fs::create_dir(&candidate_bin)?;
+    let candidate_git = candidate_bin.join("git");
+    fs::write(
+        &candidate_git,
+        b"#!/bin/sh\nprintf ran > path-git-marker\nexit 1\n",
+    )?;
+    fs::set_permissions(candidate_git, fs::Permissions::from_mode(0o700))?;
+    let preview = Command::new(env!("CARGO_BIN_EXE_eqm"))
+        .args([
+            "discover",
+            "--adapter",
+            "adapter.test",
+            "--target",
+            "android",
+            "--format",
+            "json",
+            "--no-progress",
+        ])
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", candidate_bin)
+        .output()?;
+    assert_eq!(preview.status.code(), Some(4));
+    assert!(!target.join("started.pid").exists());
+    assert!(!root.join("path-git-marker").exists());
+    let preview: Value = serde_json::from_slice(&preview.stdout)?;
+    let approval = preview["diagnostics"][0]["message"]
+        .as_str()
+        .and_then(|value| {
+            value.strip_prefix(
+                "adapter `adapter.test` invocation failed: discovery requires approval of plan ",
+            )
+        })
+        .ok_or("preview approval digest")?;
+
     for signal in ["-INT", "-TERM", "-HUP"] {
         let mut cli = Command::new(env!("CARGO_BIN_EXE_eqm"))
             .args([
@@ -68,7 +107,8 @@ fn host_signals_cancel_a_real_cli_adapter_and_reap_the_worker() -> Result<(), Bo
                 "adapter.test",
                 "--target",
                 "android",
-                "--offline",
+                "--approve-plan",
+                approval,
                 "--format",
                 "json",
                 "--no-progress",

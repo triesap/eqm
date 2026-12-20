@@ -5,22 +5,20 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use chrono::{DateTime, SecondsFormat, Utc};
+use eqm_application::acquisition::{DiscoveryExecutionError, execute_discovery};
+use eqm_application::source::inspect_development_identity;
 use eqm_domain::{
     AdapterDefinition, AdapterId, AdapterLimits, Diagnostic, DiagnosticCode, DurationMillis,
-    InventoryCompleteness, PositiveCount, RepositoryIdentity, Severity, Sha256Digest, TargetId,
-    UtcInstant,
+    InventoryCompleteness, PositiveCount, Severity, Sha256Digest, TargetId, UtcInstant,
 };
 use eqm_protocol::{
     ADAPTER_REQUEST_SCHEMA, AdapterLimitsDto, AdapterOperationDto, CommandIdentity, DiagnosticDto,
     DiscoverResultDto, EvaluationModeDto, EvidenceSubjectDto, InventoryDto, InvocationContextDto,
     ReportEnvelope, ScopeSubjectDto,
 };
-use eqm_runner::{
-    AdapterExecutionAuthority, CancellationToken, invoke_adapter, validate_inventory_response,
-};
+use eqm_runner::{AdapterExecutionAuthority, CancellationToken, validate_inventory_response};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::SystemTime;
 
 const TIMEOUT_MS: u64 = 30_000;
@@ -29,12 +27,6 @@ const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENTRIES: u64 = 250_000;
 const MAX_DEPTH: u64 = 64;
 
-/// Invokes exactly one committed adapter pin without acquisition or persistence.
-#[cfg(test)]
-pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
-    execute_cancellable(parsed, start, &CancellationToken::default())
-}
-
 /// Discovers inventory under the acquisition lifecycle.
 pub fn execute_cancellable(
     parsed: ParsedCli,
@@ -42,6 +34,9 @@ pub fn execute_cancellable(
     cancellation: &CancellationToken,
 ) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
+    let approval = option(&parsed, "--approve-plan")
+        .map(str::parse::<Sha256Digest>)
+        .transpose()?;
     let adapter = option(&parsed, "--adapter")
         .ok_or("adapter required")?
         .to_owned();
@@ -52,6 +47,13 @@ pub fn execute_cancellable(
     let session = prepare(&request, start)?;
     if cancellation.is_cancelled() {
         return cancelled_discovery(&session, offline);
+    }
+    if offline {
+        return adapter_failure(
+            &session,
+            offline,
+            "native discovery cannot enforce offline execution".into(),
+        );
     }
     let graph = session.finalized().graph();
     let adapter_id = AdapterId::new(adapter.as_str())?;
@@ -96,9 +98,9 @@ pub fn execute_cancellable(
         repository_root: session.repository_root().to_path_buf(),
         cancellation: cancellation.clone(),
     };
-    let response = match invoke_adapter(&definition, &request, &authority) {
+    let response = match execute_discovery(&definition, &request, &authority, approval, offline) {
         Ok(response) => response,
-        Err(eqm_runner::AdapterInvocationError::Cancelled) => {
+        Err(DiscoveryExecutionError::Adapter(eqm_runner::AdapterInvocationError::Cancelled)) => {
             return cancelled_discovery(&session, offline);
         }
         Err(error) => {
@@ -192,8 +194,9 @@ fn adapter_request_with_random(
     target_root: &Path,
     random: impl FnOnce(&mut [u8]) -> Result<(), &'static str>,
 ) -> Result<eqm_protocol::AdapterRequestDto, Box<dyn Error>> {
-    let repository = repository_identity(session.repository_root())?;
-    let source_commit = git_output(session.repository_root(), &["rev-parse", "HEAD"])?;
+    let git = Path::new("/usr/bin/git").canonicalize()?;
+    let (repository, source_commit) =
+        inspect_development_identity(session.repository_root(), &git)?;
     let request_id = invocation_request_id(random)?;
     Ok(eqm_protocol::AdapterRequestDto {
         schema: ADAPTER_REQUEST_SCHEMA.to_string(),
@@ -208,7 +211,7 @@ fn adapter_request_with_random(
             scope: ScopeSubjectDto::Target {
                 target: target.as_str().to_owned(),
             },
-            source_commit,
+            source_commit: source_commit.as_str().to_owned(),
             build_id: None,
             artifact_digest: None,
             target_configuration_digest: session.workspace_digest().to_string(),
@@ -235,21 +238,6 @@ fn invocation_request_id(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     Ok(format!("discover-{random_hex}"))
-}
-
-fn repository_identity(root: &Path) -> Result<RepositoryIdentity, Box<dyn Error>> {
-    Ok(eqm_application::source::repository_identity(root)?)
-}
-
-fn git_output(root: &Path, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
-    let output = Command::new("git")
-        .args(arguments)
-        .current_dir(root)
-        .output()?;
-    if !output.status.success() {
-        return Err("Git identity acquisition failed".into());
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 fn installed_executable(root: &Path, digest: Sha256Digest) -> PathBuf {
@@ -350,7 +338,13 @@ fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>
     )?)
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )
+))]
 mod tests {
     use super::*;
     #[cfg(unix)]
@@ -359,6 +353,11 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+        execute_cancellable(parsed, start, &CancellationToken::default())
+    }
 
     #[test]
     fn invocation_id_uses_all_injected_128_random_bits() -> Result<(), Box<dyn Error>> {
@@ -405,7 +404,7 @@ mod tests {
             ],
         )?;
         let lock_path = root.join("eqm.lock");
-        let script = b"#!/bin/sh\nexit 9\n";
+        let script = b"#!/bin/sh\nprintf ran > adapter-marker\nexit 9\n";
         let digest = Sha256Digest::hash_content(script);
         let executable = installed_executable(root, digest);
         fs::create_dir_all(executable.parent().ok_or("adapter parent")?)?;
@@ -422,7 +421,6 @@ mod tests {
                 "adapter.test",
                 "--target",
                 "android",
-                "--offline",
                 "--format",
                 "json",
                 "--no-progress",
@@ -437,6 +435,45 @@ mod tests {
                 "EQM-E0700"
             );
             assert!(execution.payload.json["result"].is_null());
+            let marker = root.join("apps/android/adapter-marker");
+            assert!(!marker.exists());
+            let message = execution.payload.json["diagnostics"][0]["message"]
+                .as_str()
+                .ok_or("approval diagnostic")?;
+            let digest = message.strip_prefix("adapter `adapter.test` invocation failed: discovery requires approval of plan ")
+                .ok_or("approval digest")?;
+            let ParseOutcome::Run(approved) = parse([
+                "discover",
+                "--adapter",
+                "adapter.test",
+                "--target",
+                "android",
+                "--approve-plan",
+                digest,
+            ])?
+            else {
+                return Err("unexpected help".into());
+            };
+            let approved = execute(approved, root)?;
+            assert_eq!(approved.exit_code, 4);
+            assert_eq!(fs::read_to_string(&marker)?, "ran");
+            fs::remove_file(&marker)?;
+            let ParseOutcome::Run(offline) = parse([
+                "discover",
+                "--adapter",
+                "adapter.test",
+                "--target",
+                "android",
+                "--approve-plan",
+                digest,
+                "--offline",
+            ])?
+            else {
+                return Err("unexpected help".into());
+            };
+            let offline = execute(offline, root)?;
+            assert_eq!(offline.exit_code, 4);
+            assert!(!marker.exists());
             fs::write(&executable, b"#!/bin/sh\nexit 0\n")?;
             let ParseOutcome::Run(parsed) = parse([
                 "discover",
@@ -444,12 +481,20 @@ mod tests {
                 "adapter.test",
                 "--target",
                 "android",
+                "--approve-plan",
+                digest,
             ])?
             else {
                 return Err("unexpected help".into());
             };
             let mismatch = execute(parsed, root)?;
             assert_eq!(mismatch.exit_code, 4);
+            assert!(
+                mismatch.payload.json["diagnostics"][0]["message"]
+                    .as_str()
+                    .ok_or("pin diagnostic")?
+                    .contains("PinMismatch")
+            );
             Ok::<_, Box<dyn Error>>(())
         })()
     }

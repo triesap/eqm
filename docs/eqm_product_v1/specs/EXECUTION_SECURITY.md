@@ -91,6 +91,13 @@ verified container plan. Its executor owns the resource bounds, cancellation and
 cleanup. Container environment and secret bindings remain unavailable in this
 path. Missing or mismatched capabilities fail before launch.
 
+Executable discovery first prepares a read-only digest of the selected adapter
+request and host paths. Execution requires explicit approval of that exact
+plan and uses the bounded adapter supervisor. Changing the workspace contract,
+target or pin invalidates the approval. The request nonce is generated for
+each invocation and remains checked against the response. Native discovery
+requires an ambient-access grant and rejects requests for offline execution.
+
 ## Environment and secrets
 
 Clear ambient environment; provide an operator-authorized host PATH and explicitly declared inputs, not a hardcoded Unix PATH on all systems. Resolve secret references through an explicit provider. Redact retained outputs and structured errors with bounded behavior, but do not claim redaction stops a malicious authorized process exfiltrating secrets. Avoid giving untrusted workers secrets at all. Logging, plans, reports and test fixtures must not include production credentials.

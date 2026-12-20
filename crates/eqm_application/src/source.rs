@@ -507,6 +507,35 @@ pub fn inspect_development_source(
     root: &Path,
     git: &Path,
 ) -> Result<DevelopmentSource, SourceProvenanceError> {
+    let (repository, source_commit) = inspect_development_identity(root, git)?;
+    let names = development_git(
+        git,
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--directory",
+            "--no-empty-directory",
+        ],
+        eqm_domain::MAX_RAW_EVIDENCE_BYTES,
+    )?;
+    let untracked_inputs = names
+        .split(|byte| *byte == 0)
+        .any(|entry| !entry.is_empty() && !entry.starts_with(b".eqm/"));
+    Ok(DevelopmentSource {
+        repository,
+        source_commit,
+        untracked_inputs,
+    })
+}
+
+/// Reads the local origin and HEAD through bounded, read-only Git plumbing.
+pub fn inspect_development_identity(
+    root: &Path,
+    git: &Path,
+) -> Result<(RepositoryIdentity, SourceCommit), SourceProvenanceError> {
+    const IDENTITY_BYTES: usize = 8 * 1024;
     if !git.is_absolute() || git.canonicalize().ok().as_deref() != Some(git) || !git.is_file() {
         return Err(SourceProvenanceError::GitUnavailable);
     }
@@ -520,41 +549,30 @@ pub fn inspect_development_source(
             "--get",
             "remote.origin.url",
         ],
+        IDENTITY_BYTES,
     )?;
     let remote =
         std::str::from_utf8(&remote).map_err(|_| SourceProvenanceError::UnsupportedRemote)?;
     let repository = normalize_repository_identity(remote)?;
-    let commit = development_git(git, root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let commit = development_git(
+        git,
+        root,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        IDENTITY_BYTES,
+    )?;
     let commit = std::str::from_utf8(&commit).map_err(|_| SourceProvenanceError::GitFailed)?;
     let source_commit = commit
         .trim()
         .parse()
         .map_err(SourceProvenanceError::Commit)?;
-    let names = development_git(
-        git,
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--others",
-            "--directory",
-            "--no-empty-directory",
-        ],
-    )?;
-    let untracked_inputs = names
-        .split(|byte| *byte == 0)
-        .any(|entry| !entry.is_empty() && !entry.starts_with(b".eqm/"));
-    Ok(DevelopmentSource {
-        repository,
-        source_commit,
-        untracked_inputs,
-    })
+    Ok((repository, source_commit))
 }
 
 fn development_git(
     git: &Path,
     root: &Path,
     arguments: &[&str],
+    limit: usize,
 ) -> Result<Vec<u8>, SourceProvenanceError> {
     let mut child = Command::new(git)
         .args([
@@ -577,7 +595,6 @@ fn development_git(
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|_| SourceProvenanceError::GitUnavailable)?;
-    let limit = eqm_domain::MAX_RAW_EVIDENCE_BYTES;
     let mut bytes = Vec::new();
     let read = child
         .stdout
@@ -624,6 +641,21 @@ mod tests {
         assert_eq!(
             source.confirm(&dirty),
             Err(SourceProvenanceError::ExecutionSourceChanged)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn development_identity_rejects_oversized_remote() -> Result<(), Box<dyn Error>> {
+        let repository = repository()?;
+        let root = repository.path();
+        let remote = format!("https://example.com/{}", "a".repeat(9 * 1024));
+        git(root, &["config", "remote.origin.url", &remote])?;
+        let executable = Path::new("/usr/bin/git").canonicalize()?;
+        assert_eq!(
+            inspect_development_identity(root, &executable),
+            Err(SourceProvenanceError::GitOutputLimit)
         );
         Ok(())
     }

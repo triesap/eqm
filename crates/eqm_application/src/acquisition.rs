@@ -6,14 +6,14 @@
 //! not authorized.
 
 use crate::host_execution::LocalHostPolicy;
-use eqm_domain::{RunnerBackend, RunnerLimits, Sha256Digest};
-use eqm_protocol::AcquisitionPreviewDto;
+use eqm_domain::{AdapterDefinition, RunnerBackend, RunnerLimits, Sha256Digest};
+use eqm_protocol::{AcquisitionPreviewDto, AdapterRequestDto, AdapterResponseDto};
 use eqm_runner::{
-    CancellationToken, ContainerAuthority, ContainerError, ContainerPlan, EvidenceWriteError,
-    EvidenceWriteOutcome, ExecutionReport, InvocationBindings, LocalExecutionContext,
-    LocalExecutionError, LockedLocalProgram, ResolvedProgram, ResolvedRunner,
-    execute_local_process, execute_locked_local_process, persist_evidence_result_cancellable,
-    prepare_container_execution,
+    AdapterExecutionAuthority, AdapterInvocationError, CancellationToken, ContainerAuthority,
+    ContainerError, ContainerPlan, EvidenceWriteError, EvidenceWriteOutcome, ExecutionReport,
+    InvocationBindings, LocalExecutionContext, LocalExecutionError, LockedLocalProgram,
+    ResolvedProgram, ResolvedRunner, execute_local_process, execute_locked_local_process,
+    invoke_adapter, persist_evidence_result_cancellable, prepare_container_execution,
 };
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -144,6 +144,72 @@ pub fn dispatch_acquisition(
         _ => Err(BackendExecutionError::Unavailable),
     }
 }
+
+/// Identifies the exact discovery plan without executing it. The request ID is
+/// allocated per invocation and remains bound by adapter response validation.
+pub fn discovery_plan_digest(
+    request: &AdapterRequestDto,
+    authority: &AdapterExecutionAuthority,
+) -> Result<Sha256Digest, AcquisitionError> {
+    let mut stable = request.clone();
+    stable.request_id.clear();
+    let bytes = serde_json::to_vec(&(
+        "eqm:discovery-acquisition:v1",
+        stable,
+        &authority.repository_root,
+        &authority.executable,
+    ))
+    .map_err(|_| AcquisitionError::Failed)?;
+    Ok(Sha256Digest::hash_content(&bytes))
+}
+
+/// Authorizes one bounded native adapter call using the reviewed discovery plan.
+pub fn execute_discovery(
+    definition: &AdapterDefinition,
+    request: &AdapterRequestDto,
+    authority: &AdapterExecutionAuthority,
+    approval: Option<Sha256Digest>,
+    offline: bool,
+) -> Result<AdapterResponseDto, DiscoveryExecutionError> {
+    if offline
+        || !crate::host_execution::supports_local_host(std::env::consts::OS, std::env::consts::ARCH)
+    {
+        return Err(DiscoveryExecutionError::Unavailable);
+    }
+    let digest = discovery_plan_digest(request, authority)
+        .map_err(|_| DiscoveryExecutionError::Unavailable)?;
+    if approval != Some(digest) {
+        return Err(DiscoveryExecutionError::ApprovalRequired(digest));
+    }
+    invoke_adapter(definition, request, authority).map_err(DiscoveryExecutionError::Adapter)
+}
+
+/// An executable discovery request was denied or failed.
+#[derive(Debug)]
+pub enum DiscoveryExecutionError {
+    /// The exact plan requires a fresh explicit approval.
+    ApprovalRequired(Sha256Digest),
+    /// The native development capability is unavailable for the request.
+    Unavailable,
+    /// Bounded execution or result validation failed.
+    Adapter(AdapterInvocationError),
+}
+
+impl Display for DiscoveryExecutionError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ApprovalRequired(digest) => {
+                write!(f, "discovery requires approval of plan {digest}")
+            }
+            Self::Unavailable => {
+                f.write_str("native discovery is unavailable or cannot enforce offline execution")
+            }
+            Self::Adapter(error) => Display::fmt(error, f),
+        }
+    }
+}
+
+impl Error for DiscoveryExecutionError {}
 
 /// Publishes validated acquisition evidence under the invocation's lifecycle.
 /// Returns `None` if cancellation won before publication.

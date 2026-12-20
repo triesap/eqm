@@ -93,7 +93,7 @@ missing, wrongly typed or forbidden symlinked artifacts remain blocking findings
 
 | Command | Purpose |
 | --- | --- |
-| `discover --adapter ID --target ID` | Invoke one exact pinned inventory adapter |
+| `discover --adapter ID --target ID [--approve-plan DIGEST]` | Inspect a discovery plan or execute it with explicit approval |
 | `reconcile --target ID [--unit ID] [--inventory PATH]` | Compare inventory with authored exposure |
 | `verify [--unit ID] [--target ID] [--affected] [--dry-run]` | Plan or execute bounded evidence runners |
 | `attest [--evidence PATH] [--signer PATH]` | Build an in-toto statement; signing is explicit |
@@ -118,9 +118,13 @@ signatures. Until a protected provider is configured, a well-formed invocation
 returns Unknown (exit 7); omitted or invalid selections remain errors. Local
 synthetic test providers demonstrate semantics and do not establish live trust.
 
-`discover`, non-dry-run `verify`, and an explicitly enabled MCP verify tool are
-execution boundaries. Treat them as requiring separate authority. `attest`
-without a signer remains explicitly unsigned.
+Executable `discover`, non-dry-run `verify`, and an explicitly enabled MCP
+verify tool require separate authority. To run native discovery, inspect the
+plan digest reported by `discover` and rerun with `--approve-plan DIGEST` after
+reviewing the exact adapter and target. Approval permits ordinary local
+development execution with ambient OS permissions and network access. Native
+discovery declines `--offline`. `attest` without a signer remains explicitly
+unsigned.
 
 ## Output and exit behavior
 
