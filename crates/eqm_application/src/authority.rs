@@ -5,8 +5,13 @@
 //! permissive fallback: a use case that requires authority and does not have
 //! the capability receives an explicit error.
 
-use eqm_domain::RequirementScenarioBindings;
-use eqm_engine::{EvaluationMode, FinalizedWorkspaceGraph};
+use eqm_domain::{
+    AuthorityDigest, ContractDigest, ExpectedSelectionManifestDigest, ParticipationDigest,
+    PolicySelectionDigest, ProducerRef, RequirementScenarioBindings,
+    RequirementScenarioBindingsDigest, Sha256Digest, TrustConfigurationDigest,
+};
+use eqm_engine::{AuthorityOrigin, EvaluationMode, FinalizedWorkspaceGraph, VerificationDimension};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -48,6 +53,170 @@ impl Display for AuthorityError {
 }
 
 impl Error for AuthorityError {}
+
+/// Exact baseline projections supplied by the operator before examining a candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BaselineExpectations {
+    /// Identity of the complete protected authority projection.
+    pub authority: AuthorityDigest,
+    /// Contract that supplies the protected requirements.
+    pub contract: ContractDigest,
+    /// Required target and provider participation.
+    pub participation: BTreeSet<ParticipationDigest>,
+    /// Selected policy, profile revisions and exact profile values.
+    pub policy_selection: PolicySelectionDigest,
+    /// Required scope and scenario bindings.
+    pub scope: RequirementScenarioBindingsDigest,
+    /// Evidence selections required by the protected baseline.
+    pub evidence_selections: BTreeSet<ExpectedSelectionManifestDigest>,
+}
+
+/// Identity and exact artifact selected by the operator for a trusted program.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorityProgram {
+    /// Exact program identity.
+    pub identity: ProducerRef,
+    /// Content digest of the selected artifact.
+    pub artifact: Sha256Digest,
+}
+
+/// A verifier explicitly admitted by the operator and the checks it must cover.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifierAuthority {
+    /// Exact verifier identity and artifact.
+    pub program: AuthorityProgram,
+    /// Explicit declarations of the verification dimensions.
+    pub dimensions: Vec<VerificationDimension>,
+}
+
+/// Invalid or incomplete configuration at the protected authority boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthorityConfigurationError {
+    /// The requested mode requires a different authority origin.
+    InvalidOrigin,
+    /// No verification authority was supplied for protected evaluation.
+    MissingVerifier,
+    /// A program identity is repeated in the configured authority.
+    DuplicateIdentity,
+    /// A verifier's declared dimensions omit or repeat a required check.
+    InvalidDimensions,
+}
+
+impl Display for AuthorityConfigurationError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidOrigin => "protected evaluation requires an independently supplied origin",
+            Self::MissingVerifier => "no verifier is configured for protected evaluation",
+            Self::DuplicateIdentity => "protected authority repeats a program identity",
+            Self::InvalidDimensions => "verifier must declare each required check exactly once",
+        })
+    }
+}
+
+impl Error for AuthorityConfigurationError {}
+
+/// Validated operator configuration for one protected evaluation mode.
+///
+/// Its fields are expectations. Configuration itself supplies no verified
+/// facts and grants no release authorization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtectedAuthorityConfiguration {
+    mode: EvaluationMode,
+    origin: AuthorityOrigin,
+    baseline: BaselineExpectations,
+    evaluator: AuthorityProgram,
+    verifiers: BTreeMap<ProducerRef, (Sha256Digest, BTreeSet<VerificationDimension>)>,
+    trust_configuration: TrustConfigurationDigest,
+}
+
+impl ProtectedAuthorityConfiguration {
+    /// Checks independently supplied configuration without reading candidate files.
+    pub fn new(
+        mode: EvaluationMode,
+        origin: AuthorityOrigin,
+        baseline: BaselineExpectations,
+        evaluator: AuthorityProgram,
+        verifiers: Vec<VerifierAuthority>,
+        trust_configuration: TrustConfigurationDigest,
+    ) -> Result<Self, AuthorityConfigurationError> {
+        if !matches!(
+            (mode, origin),
+            (
+                EvaluationMode::PullRequest,
+                AuthorityOrigin::TrustedInvocation | AuthorityOrigin::ProtectedBaseline
+            ) | (EvaluationMode::Release, AuthorityOrigin::ProtectedBaseline)
+        ) {
+            return Err(AuthorityConfigurationError::InvalidOrigin);
+        }
+        if verifiers.is_empty() {
+            return Err(AuthorityConfigurationError::MissingVerifier);
+        }
+        let required: BTreeSet<_> = VerificationDimension::ALL.into_iter().collect();
+        let mut configured = BTreeMap::new();
+        for verifier in verifiers {
+            let dimension_count = verifier.dimensions.len();
+            let dimensions: BTreeSet<_> = verifier.dimensions.into_iter().collect();
+            if dimensions != required || dimension_count != required.len() {
+                return Err(AuthorityConfigurationError::InvalidDimensions);
+            }
+            let AuthorityProgram { identity, artifact } = verifier.program;
+            if identity == evaluator.identity
+                || configured
+                    .insert(identity, (artifact, dimensions))
+                    .is_some()
+            {
+                return Err(AuthorityConfigurationError::DuplicateIdentity);
+            }
+        }
+        Ok(Self {
+            mode,
+            origin,
+            baseline,
+            evaluator,
+            verifiers: configured,
+            trust_configuration,
+        })
+    }
+
+    /// Returns whether this configuration was admitted for the exact request.
+    #[must_use]
+    pub fn matches_request(&self, request: AuthorityRequest) -> bool {
+        self.mode == request.mode
+    }
+
+    /// Returns the origin chosen at the operator boundary.
+    #[must_use]
+    pub const fn origin(&self) -> AuthorityOrigin {
+        self.origin
+    }
+
+    /// Returns the expected baseline projections.
+    #[must_use]
+    pub const fn baseline(&self) -> &BaselineExpectations {
+        &self.baseline
+    }
+
+    /// Returns the exact evaluator expected by the operator.
+    #[must_use]
+    pub const fn evaluator(&self) -> &AuthorityProgram {
+        &self.evaluator
+    }
+
+    /// Returns the exact artifact and required checks for an admitted verifier.
+    #[must_use]
+    pub fn verifier(
+        &self,
+        identity: &ProducerRef,
+    ) -> Option<&(Sha256Digest, BTreeSet<VerificationDimension>)> {
+        self.verifiers.get(identity)
+    }
+
+    /// Returns the independently expected trust-configuration identity.
+    #[must_use]
+    pub const fn trust_configuration(&self) -> TrustConfigurationDigest {
+        self.trust_configuration
+    }
+}
 
 /// One immutable provider-owned graph and explicit scope-binding selection.
 ///
@@ -95,4 +264,222 @@ pub trait AuthorityProvider {
         &self,
         request: &AuthorityRequest,
     ) -> Result<ProtectedAuthority<'_>, AuthorityError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_program(role: &str) -> Result<AuthorityProgram, Box<dyn Error>> {
+        Ok(AuthorityProgram {
+            identity: format!("producer://release/test_authority/{role}").parse()?,
+            artifact: Sha256Digest::hash_content(role.as_bytes()),
+        })
+    }
+
+    fn fixture_verifier() -> Result<VerifierAuthority, Box<dyn Error>> {
+        Ok(VerifierAuthority {
+            program: fixture_program("test-verifier")?,
+            dimensions: VerificationDimension::ALL.to_vec(),
+        })
+    }
+
+    fn fixture_configuration(
+        mode: EvaluationMode,
+        origin: AuthorityOrigin,
+        verifiers: Vec<VerifierAuthority>,
+    ) -> Result<ProtectedAuthorityConfiguration, Box<dyn Error>> {
+        let baseline = BaselineExpectations {
+            authority: AuthorityDigest::hash_content(b"test authority"),
+            contract: ContractDigest::hash_content(b"test contract"),
+            participation: BTreeSet::from([
+                ParticipationDigest::hash_content(b"test participation A"),
+                ParticipationDigest::hash_content(b"test participation B"),
+            ]),
+            policy_selection: PolicySelectionDigest::hash_content(b"test policy selection"),
+            scope: RequirementScenarioBindingsDigest::hash_content(b"test scope"),
+            evidence_selections: BTreeSet::from([
+                ExpectedSelectionManifestDigest::hash_content(b"test selection A"),
+                ExpectedSelectionManifestDigest::hash_content(b"test selection B"),
+            ]),
+        };
+        Ok(ProtectedAuthorityConfiguration::new(
+            mode,
+            origin,
+            baseline,
+            fixture_program("test-evaluator")?,
+            verifiers,
+            TrustConfigurationDigest::hash_content(b"test trust configuration"),
+        )?)
+    }
+
+    #[test]
+    fn candidate_origin_cannot_supply_protected_configuration() -> Result<(), Box<dyn Error>> {
+        for (mode, origin, allowed) in [
+            (
+                EvaluationMode::Development,
+                AuthorityOrigin::ProtectedBaseline,
+                false,
+            ),
+            (
+                EvaluationMode::PullRequest,
+                AuthorityOrigin::CandidateLocal,
+                false,
+            ),
+            (
+                EvaluationMode::PullRequest,
+                AuthorityOrigin::TrustedInvocation,
+                true,
+            ),
+            (
+                EvaluationMode::PullRequest,
+                AuthorityOrigin::ProtectedBaseline,
+                true,
+            ),
+            (
+                EvaluationMode::Release,
+                AuthorityOrigin::CandidateLocal,
+                false,
+            ),
+            (
+                EvaluationMode::Release,
+                AuthorityOrigin::TrustedInvocation,
+                false,
+            ),
+            (
+                EvaluationMode::Release,
+                AuthorityOrigin::ProtectedBaseline,
+                true,
+            ),
+        ] {
+            match fixture_configuration(mode, origin, vec![fixture_verifier()?]) {
+                Ok(configuration) => {
+                    assert!(allowed);
+                    assert_eq!(configuration.origin(), origin);
+                    assert!(configuration.matches_request(AuthorityRequest::new(mode)));
+                    assert!(
+                        !configuration
+                            .matches_request(AuthorityRequest::new(EvaluationMode::Development))
+                    );
+                }
+                Err(error) => {
+                    assert!(!allowed);
+                    assert_eq!(
+                        error.downcast_ref(),
+                        Some(&AuthorityConfigurationError::InvalidOrigin)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_ambiguous_verification_configuration_is_rejected() -> Result<(), Box<dyn Error>> {
+        let verifier = fixture_verifier()?;
+        let mut other_artifact = verifier.clone();
+        other_artifact.program.artifact = Sha256Digest::hash_content(b"another test artifact");
+        let mut evaluator_collision = verifier.clone();
+        evaluator_collision.program.identity = fixture_program("test-evaluator")?.identity;
+        let mut missing_check = verifier.clone();
+        missing_check.dimensions.pop();
+        let mut duplicate_check = missing_check.clone();
+        duplicate_check
+            .dimensions
+            .push(VerificationDimension::Signature);
+        for (verifiers, expected) in [
+            (vec![], AuthorityConfigurationError::MissingVerifier),
+            (
+                vec![verifier, other_artifact],
+                AuthorityConfigurationError::DuplicateIdentity,
+            ),
+            (
+                vec![evaluator_collision],
+                AuthorityConfigurationError::DuplicateIdentity,
+            ),
+            (
+                vec![missing_check],
+                AuthorityConfigurationError::InvalidDimensions,
+            ),
+            (
+                vec![duplicate_check],
+                AuthorityConfigurationError::InvalidDimensions,
+            ),
+        ] {
+            let error = fixture_configuration(
+                EvaluationMode::Release,
+                AuthorityOrigin::ProtectedBaseline,
+                verifiers,
+            )
+            .err()
+            .ok_or("invalid test configuration was admitted")?;
+            assert_eq!(error.downcast_ref(), Some(&expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_configuration_retains_each_exact_operator_input() -> Result<(), Box<dyn Error>> {
+        let verifier = fixture_verifier()?;
+        let program = verifier.program.clone();
+        let configuration = fixture_configuration(
+            EvaluationMode::Release,
+            AuthorityOrigin::ProtectedBaseline,
+            vec![verifier],
+        )?;
+        assert!(!configuration.matches_request(AuthorityRequest::new(EvaluationMode::PullRequest)));
+        assert_eq!(
+            configuration.evaluator(),
+            &fixture_program("test-evaluator")?
+        );
+        let (artifact, dimensions) = configuration
+            .verifier(&program.identity)
+            .ok_or("test verifier")?;
+        assert_eq!(*artifact, program.artifact);
+        assert_eq!(
+            *dimensions,
+            VerificationDimension::ALL.into_iter().collect()
+        );
+        assert!(
+            configuration
+                .verifier(&configuration.evaluator().identity)
+                .is_none()
+        );
+        let baseline = configuration.baseline();
+        assert_eq!(
+            baseline.authority,
+            AuthorityDigest::hash_content(b"test authority")
+        );
+        assert_eq!(
+            baseline.contract,
+            ContractDigest::hash_content(b"test contract")
+        );
+        assert_eq!(
+            baseline.participation,
+            BTreeSet::from([
+                ParticipationDigest::hash_content(b"test participation A"),
+                ParticipationDigest::hash_content(b"test participation B"),
+            ])
+        );
+        assert_eq!(
+            baseline.policy_selection,
+            PolicySelectionDigest::hash_content(b"test policy selection")
+        );
+        assert_eq!(
+            baseline.scope,
+            RequirementScenarioBindingsDigest::hash_content(b"test scope")
+        );
+        assert_eq!(
+            baseline.evidence_selections,
+            BTreeSet::from([
+                ExpectedSelectionManifestDigest::hash_content(b"test selection A"),
+                ExpectedSelectionManifestDigest::hash_content(b"test selection B"),
+            ])
+        );
+        assert_eq!(
+            configuration.trust_configuration(),
+            TrustConfigurationDigest::hash_content(b"test trust configuration")
+        );
+        Ok(())
+    }
 }

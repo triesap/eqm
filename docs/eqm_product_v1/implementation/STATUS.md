@@ -345,7 +345,10 @@ See the [S114 report](reports/S114.md).
 S115 completed EQM-P07 with 22 named native security cases, the full standard
 gate and independent review. See the [S115 report](reports/S115.md).
 
-There are 115 numbered local acceptances. S116–S211 remain (96 steps). The owner approved the two real product
+S116 qualified strict protected authority configuration. See the
+[S116 report](reports/S116.md).
+
+There are 116 numbered local acceptances. S117–S211 remain (95 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and
