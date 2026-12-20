@@ -614,9 +614,9 @@ fn check_security_matrix() -> Result<()> {
         println!("security-case name={case_name} status=ok");
         count += 1;
     }
-    if count != 12 {
+    if count != 22 {
         return Err(Error::message(format!(
-            "expected 12 security cases, found {count}"
+            "expected 22 security cases, found {count}"
         )));
     }
     println!("security-matrix cases={count} status=ok");
