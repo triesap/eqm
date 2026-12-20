@@ -1144,6 +1144,7 @@ struct ObservationSelectionAuthority<'a> {
     scopes: eqm_domain::RequirementScenarioBindings,
     selection: eqm_application::PolicySelectionRequest,
     selections: eqm_engine::ExpectedSelectionMap,
+    trust_configuration: Option<eqm_domain::TrustConfigurationDigest>,
 }
 impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
     fn load_authority(
@@ -1156,12 +1157,143 @@ impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
             selection: self.selection.clone(),
             expected_selections: self.selections.clone(),
         };
-        let configuration = configured_baseline::configuration(*request, &material)?;
+        let configuration = match self.trust_configuration {
+            Some(trust) => configured_baseline::configuration_with_pins(
+                *request,
+                &material,
+                configured_baseline::evaluator_identity()?,
+                trust,
+            )?,
+            None => configured_baseline::configuration(*request, &material)?,
+        };
         Ok(
             eqm_application::ProtectedAuthority::new(configuration, material)
                 .with_evaluator_observation(configured_baseline::observation(*request)?),
         )
     }
+}
+
+#[test]
+fn protected_signature_request_binds_admitted_semantics_to_each_original()
+-> Result<(), Box<dyn Error>> {
+    use eqm_application::{
+        PolicyReference, PolicySelectionRequest, ProfileSelection, VerificationCoordinates,
+        VerificationError, VerificationMaterialRole, VerificationPolicy, VerificationRequest,
+        prepare_expected_selections, prepare_obligation_identities, prepare_protected_obligations,
+    };
+    use eqm_engine::{ScopeSubject, VerificationBinding, VerificationObject};
+
+    let repository = example()?;
+    let session = session_for(repository.path())?;
+    let graph = session.finalized();
+    let (record, context) = record_for_kind(&projections(&session)?, EvidenceKind::Test)?;
+    let sealed = seal(record)?;
+    let original = admit_evidence_bytes(sealed.raw_bytes(), &lineage()?, &execution()?, &context)?;
+    let value: serde_json::Value = serde_json::from_slice(sealed.raw_bytes())?;
+    let reencoded = admit_evidence_bytes(
+        &serde_json::to_vec_pretty(&value)?,
+        &lineage()?,
+        &execution()?,
+        &context,
+    )?;
+    assert_eq!(original.semantic_identity(), reencoded.semantic_identity());
+    assert_ne!(original.raw_identity(), reencoded.raw_identity());
+    let policy = VerificationPolicy {
+        verifier: "producer://release/test_baseline/test-verifier".parse()?,
+        signer: eqm_domain::SelectorText::new("fixture signer")?,
+        issuer: eqm_domain::SelectorText::new("fixture issuer")?,
+        signer_authorization: Sha256Digest::hash_content(b"fixture authorization"),
+        builder: "producer://ci/fixture/builder".parse()?,
+        producer: "producer://ci/fixture/producer".parse()?,
+        required_material: BTreeMap::from([(
+            Sha256Digest::hash_content(b"fixture trust root"),
+            VerificationMaterialRole::TrustRoots,
+        )]),
+    };
+    let selection = PolicySelectionRequest::development(
+        Some(PolicyReference::new(
+            PolicyId::new("consumer.critical_flow")?,
+            Some(Revision::new(1)?),
+        )),
+        vec![ProfileSelection::new(
+            ProfileId::new("audience.default")?,
+            Some(Revision::new(1)?),
+            vec![(
+                DimensionId::new("region")?,
+                Some(SymbolicValueId::new("us")?),
+            )],
+        )],
+    );
+    let authority = ObservationSelectionAuthority {
+        graph,
+        scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
+        selection: selection.clone(),
+        selections: BTreeMap::new(),
+        trust_configuration: Some(policy.digest()?),
+    };
+    let prepared = prepare_protected_obligations(
+        graph,
+        EvaluationMode::Release,
+        &selection,
+        Some(&authority),
+        None,
+    )?;
+    let selected = prepare_expected_selections(graph, &prepared, None)?;
+    let identities = prepare_obligation_identities(graph, &selected)?;
+    let target = TargetId::new("android")?;
+    let (coordinate, identity) = identities
+        .identities()
+        .iter()
+        .find(|(key, _)| key.subject == ScopeSubject::Target(target.clone()))
+        .ok_or("fixture target obligation")?;
+    let binding = VerificationBinding {
+        object: VerificationObject::Evidence(original.semantic_identity()),
+        obligation: identity.digest(),
+        subject: original.result().subject().clone(),
+        grouped_subjects: None,
+        trust_configuration: policy.digest()?,
+        evaluated_at: "2026-01-02T03:04:05Z".parse()?,
+    };
+    let coordinates = VerificationCoordinates {
+        preparation: &prepared,
+        identities: &identities,
+        coordinate,
+        target: &target,
+        binding: &binding,
+    };
+    let first =
+        VerificationRequest::for_evidence(&original, BTreeMap::new(), coordinates, &policy)?;
+    let second =
+        VerificationRequest::for_evidence(&reencoded, BTreeMap::new(), coordinates, &policy)?;
+    assert_eq!(first.binding(), second.binding());
+    assert_eq!(first.originals().payload, original.raw_bytes());
+    assert_eq!(second.originals().payload, reencoded.raw_bytes());
+    assert_eq!(first.raw_evidence_identity(), Some(original.raw_identity()));
+    assert_eq!(
+        second.raw_evidence_identity(),
+        Some(reencoded.raw_identity())
+    );
+    assert_ne!(first.identity(), second.identity());
+
+    let foreign = VerificationBinding {
+        object: VerificationObject::Evidence(eqm_domain::SemanticEvidenceDigest::hash_content(
+            b"foreign evidence result",
+        )),
+        ..binding.clone()
+    };
+    assert!(matches!(
+        VerificationRequest::for_evidence(
+            &original,
+            BTreeMap::new(),
+            VerificationCoordinates {
+                binding: &foreign,
+                ..coordinates
+            },
+            &policy,
+        ),
+        Err(VerificationError::InvalidRequest)
+    ));
+    Ok(())
 }
 
 fn complete_coordinates_with_selection(
@@ -1285,6 +1417,7 @@ fn prepared_coordinates_with_selection(
         scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
         selection: request.clone(),
         selections: BTreeMap::from([(baseline_key, vec![selected.clone()])]),
+        trust_configuration: None,
     };
     let prepared = if protected {
         eqm_application::prepare_protected_obligations(
@@ -4093,6 +4226,7 @@ fn actual_protected_policy_strengthening_rejects_prior_revision_evidence()
             scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
             selection: request.clone(),
             selections: BTreeMap::from([(coordinate.clone(), vec![selection_manifest.clone()])]),
+            trust_configuration: None,
         };
         let obligations = prepare_protected_obligations(
             graph,

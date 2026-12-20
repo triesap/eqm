@@ -12,7 +12,7 @@ pub use adapter::{
     VerificationMaterial, VerificationMaterialRole, VerificationOriginals, VerificationPolicy,
     VerificationReport, VerificationRequest, verify_protected_input,
 };
-pub use sigstore::{SigstoreBundleVerifier, SigstoreVerificationError};
+pub use sigstore::{SigstoreBundleVerifier, SigstoreEvidenceVerifier, SigstoreVerificationError};
 
 use crate::{PreparedObligationIdentities, PreparedObligations};
 use eqm_domain::Sha256Digest;

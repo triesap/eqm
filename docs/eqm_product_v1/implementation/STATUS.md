@@ -364,7 +364,11 @@ See the [S120 report](reports/S120.md).
 S121 qualified the pinned offline Sigstore backend and the dependency
 and timestamp compatibility checks. See the [S121 report](reports/S121.md).
 
-There are 121 numbered local acceptances. S122–S211 remain (90 steps). The owner approved the two real product
+S122 qualified protected exact-original signature verification and the link
+between admitted raw bytes and their semantic result.
+See the [S122 report](reports/S122.md).
+
+There are 122 numbered local acceptances. S123–S211 remain (89 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

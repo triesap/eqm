@@ -4,14 +4,15 @@ use super::protected_verification_binding_digest;
 use crate::authority::AuthorityProgram;
 use crate::{PreparedObligationIdentities, PreparedObligations};
 use eqm_domain::{
-    EvidenceSubject, MAX_RAW_EVIDENCE_BYTES, ProducerRef, SelectorText, Sha256Digest, TargetId,
-    TrustConfigurationDigest, TrustLevel,
+    EvidenceSubject, MAX_RAW_EVIDENCE_BYTES, ProducerRef, RawObjectDigest, SelectorText,
+    Sha256Digest, TargetId, TrustConfigurationDigest, TrustLevel,
 };
 use eqm_engine::{
     ObligationKey, VerificationAssessment, VerificationBinding, VerificationCheck,
-    VerificationDimension, VerificationFacts, assess_independent_verification,
+    VerificationDimension, VerificationFacts, VerificationObject, assess_independent_verification,
 };
 use eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES;
+use eqm_protocol::AdmittedEvidenceV2;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -133,6 +134,7 @@ pub struct VerificationCoordinates<'a> {
 /// Bounded request built only after checking protected preparation and pins.
 pub struct VerificationRequest<'a> {
     originals: VerificationOriginals<'a>,
+    raw_evidence: Option<RawObjectDigest>,
     coordinates: VerificationCoordinates<'a>,
     policy: &'a VerificationPolicy,
     verifier: AuthorityProgram,
@@ -141,9 +143,46 @@ pub struct VerificationRequest<'a> {
 }
 
 impl<'a> VerificationRequest<'a> {
-    /// Checks the immutable originals and the operator's exact trust policy.
+    /// Checks exact originals for a candidate, release, runtime or inventory request.
+    /// Use [Self::for_evidence] when the binding names an evidence result.
     pub fn new(
         originals: VerificationOriginals<'a>,
+        coordinates: VerificationCoordinates<'a>,
+        policy: &'a VerificationPolicy,
+    ) -> Result<Self, VerificationError> {
+        if matches!(coordinates.binding.object, VerificationObject::Evidence(_)) {
+            return Err(VerificationError::InvalidRequest);
+        }
+        Self::prepare(originals, None, coordinates, policy)
+    }
+
+    /// Builds an evidence request from the checked raw and semantic identities of the same original.
+    pub fn for_evidence(
+        evidence: &'a AdmittedEvidenceV2,
+        material: BTreeMap<Sha256Digest, VerificationMaterial<'a>>,
+        coordinates: VerificationCoordinates<'a>,
+        policy: &'a VerificationPolicy,
+    ) -> Result<Self, VerificationError> {
+        if coordinates.binding.object != VerificationObject::Evidence(evidence.semantic_identity())
+            || &coordinates.binding.subject != evidence.result().subject()
+        {
+            return Err(VerificationError::InvalidRequest);
+        }
+        Self::prepare(
+            VerificationOriginals {
+                payload: evidence.raw_bytes(),
+                payload_digest: Sha256Digest::hash_content(evidence.raw_bytes()),
+                material,
+            },
+            Some(evidence.raw_identity()),
+            coordinates,
+            policy,
+        )
+    }
+
+    fn prepare(
+        originals: VerificationOriginals<'a>,
+        raw_evidence: Option<RawObjectDigest>,
         coordinates: VerificationCoordinates<'a>,
         policy: &'a VerificationPolicy,
     ) -> Result<Self, VerificationError> {
@@ -194,6 +233,7 @@ impl<'a> VerificationRequest<'a> {
         .map_err(|_| VerificationError::InvalidRequest)?;
         Ok(Self {
             originals,
+            raw_evidence,
             coordinates,
             policy,
             verifier,
@@ -206,6 +246,12 @@ impl<'a> VerificationRequest<'a> {
     #[must_use]
     pub const fn originals(&self) -> &VerificationOriginals<'a> {
         &self.originals
+    }
+
+    /// Returns the admitted, domain-separated raw identity of an evidence object.
+    #[must_use]
+    pub const fn raw_evidence_identity(&self) -> Option<RawObjectDigest> {
+        self.raw_evidence
     }
 
     /// Returns the exact expected object, subject and protected evaluation time.

@@ -308,51 +308,46 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     };
     use std::collections::BTreeMap;
 
-    // Public Ed25519 test 2 from RFC 8032 section 7.1. The adapter fixture
-    // exercises transport and assessment using these original byte sequences.
-    let message = b"r";
-    let signature = [
-        0x92, 0xa0, 0x09, 0xa9, 0xf0, 0xd4, 0xca, 0xb8, 0x72, 0x0e, 0x82, 0x0b, 0x5f, 0x64, 0x25,
-        0x40, 0xa2, 0xb2, 0x7b, 0x54, 0x16, 0x50, 0x3f, 0x8f, 0xb3, 0x76, 0x22, 0x23, 0xeb, 0xdb,
-        0x69, 0xda, 0x08, 0x5a, 0xc1, 0xe4, 0x3e, 0x15, 0x99, 0x6e, 0x45, 0x8f, 0x36, 0x13, 0xd0,
-        0xf1, 0x1d, 0x8c, 0x38, 0x7b, 0x2e, 0xae, 0xb4, 0x30, 0x2a, 0xee, 0xb0, 0x0d, 0x29, 0x16,
-        0x12, 0xbb, 0x0c, 0x00,
-    ];
-    let public_key = [
-        0x3d, 0x40, 0x17, 0xc3, 0xe8, 0x43, 0x89, 0x5a, 0x92, 0xb7, 0x0a, 0xa7, 0x4d, 0x1b, 0x7e,
-        0xbc, 0x9c, 0x98, 0x2c, 0xcf, 0x2e, 0xc4, 0x96, 0x8c, 0xc0, 0xcd, 0x55, 0xf1, 0x2a, 0xf4,
-        0x66, 0x0c,
-    ];
+    use eqm_application::trust::SigstoreEvidenceVerifier;
+    use sigstore_verify::trust_root::SIGSTORE_STAGING_TRUSTED_ROOT;
+
+    let message = include_bytes!("fixtures/sigstore/staging-rekor-v2.txt");
+    let bundle = include_bytes!("fixtures/sigstore/staging-rekor-v2.txt.sigstore.json");
+    let root = SIGSTORE_STAGING_TRUSTED_ROOT.as_bytes();
     let raw_digest = Sha256Digest::hash_content(message);
-    let signature_digest = Sha256Digest::hash_content(&signature);
-    let root_digest = Sha256Digest::hash_content(&public_key);
+    let root_digest =
+        "sha256:44deb991d4bbf2150751ccee235d9810bce4434383c26d8898c1bcadbace6ed8".parse()?;
     let policy = VerificationPolicy {
         verifier: "producer://release/test_baseline/test-verifier".parse()?,
-        signer: SelectorText::new("test signer")?,
-        issuer: SelectorText::new("test issuer")?,
+        signer: SelectorText::new("jku@goto.fi")?,
+        issuer: SelectorText::new("https://github.com/login/oauth")?,
         signer_authorization: Sha256Digest::hash_content(b"test signer grant"),
         builder: "producer://ci/fixture/builder".parse()?,
         producer: "producer://ci/fixture/producer".parse()?,
         required_material: BTreeMap::from([(root_digest, VerificationMaterialRole::TrustRoots)]),
     };
-    let material_originals = || {
+    fn material_originals<'a>(
+        bundle_bytes: &'a [u8],
+        root: &'a [u8],
+        root_digest: Sha256Digest,
+    ) -> BTreeMap<Sha256Digest, VerificationMaterial<'a>> {
         BTreeMap::from([
             (
-                signature_digest,
+                Sha256Digest::hash_content(bundle_bytes),
                 VerificationMaterial {
-                    role: VerificationMaterialRole::Signature,
-                    bytes: signature.as_slice(),
+                    role: VerificationMaterialRole::Bundle,
+                    bytes: bundle_bytes,
                 },
             ),
             (
                 root_digest,
                 VerificationMaterial {
                     role: VerificationMaterialRole::TrustRoots,
-                    bytes: public_key.as_slice(),
+                    bytes: root,
                 },
             ),
         ])
-    };
+    }
     let repository = example()?;
     let time = evaluation_time()?;
     let session = prepare(&SessionRequest::new(None, time), repository.path())?;
@@ -424,7 +419,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     let originals = || VerificationOriginals {
         payload: message,
         payload_digest: raw_digest,
-        material: material_originals(),
+        material: material_originals(bundle, root, root_digest),
     };
     let request = VerificationRequest::new(originals(), coordinates, &policy)?;
     let observed = AdapterVerification {
@@ -440,7 +435,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         producer: Some(policy.producer.clone()),
         subject: Some(binding.subject.clone()),
         material: Some(
-            material_originals()
+            material_originals(bundle, root, root_digest)
                 .into_iter()
                 .map(|(digest, value)| (digest, value.role))
                 .collect(),
@@ -452,6 +447,134 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         identity: policy.verifier.clone(),
         artifact: Sha256Digest::hash_content(b"test-verifier"),
     };
+    let sigstore = SigstoreEvidenceVerifier::new(program.clone());
+    let actual = verify_protected_input(&request, &sigstore)?;
+    assert_eq!(actual.request(), request.identity());
+    assert_eq!(actual.assessment().status(), VerificationStatus::Unknown);
+    assert!(
+        !actual
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::MissingDimension(
+                VerificationDimension::Signature
+            ))
+    );
+    assert!(
+        !actual
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::Signature
+            ))
+    );
+    assert!(
+        actual
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::MissingDimension(
+                VerificationDimension::Subject
+            ))
+    );
+
+    let mut wrong_digest: serde_json::Value = serde_json::from_slice(bundle)?;
+    wrong_digest["messageSignature"]["messageDigest"]["digest"] =
+        serde_json::Value::String(format!("{}=", "A".repeat(43)));
+    let mut wrong_algorithm: serde_json::Value = serde_json::from_slice(bundle)?;
+    wrong_algorithm["messageSignature"]["messageDigest"]["algorithm"] =
+        serde_json::Value::String("SHA2_512".to_owned());
+    wrong_algorithm["messageSignature"]["messageDigest"]["digest"] =
+        serde_json::Value::String(format!("{}==", "A".repeat(86)));
+    let mut wrong_signature: serde_json::Value = serde_json::from_slice(bundle)?;
+    let signature = wrong_signature["messageSignature"]["signature"]
+        .as_str()
+        .ok_or("test fixture signature")?;
+    let lead = if signature.starts_with('A') { 'B' } else { 'A' };
+    wrong_signature["messageSignature"]["signature"] =
+        serde_json::Value::String(format!("{lead}{}", &signature[1..]));
+    for (payload, bundle) in [
+        (b"different payload".as_slice(), bundle.to_vec()),
+        (message.as_slice(), b"not a bundle".to_vec()),
+        (message.as_slice(), serde_json::to_vec(&wrong_digest)?),
+        (message.as_slice(), serde_json::to_vec(&wrong_algorithm)?),
+        (message.as_slice(), serde_json::to_vec(&wrong_signature)?),
+    ] {
+        let request = VerificationRequest::new(
+            VerificationOriginals {
+                payload,
+                payload_digest: Sha256Digest::hash_content(payload),
+                material: material_originals(&bundle, root, root_digest),
+            },
+            coordinates,
+            &policy,
+        )?;
+        let actual = verify_protected_input(&request, &sigstore)?;
+        assert_eq!(actual.assessment().status(), VerificationStatus::Unknown);
+        assert!(
+            actual
+                .assessment()
+                .reasons()
+                .contains(&VerificationReason::RejectedDimension(
+                    VerificationDimension::Signature
+                ))
+        );
+    }
+    for (role, replace_original) in [
+        (VerificationMaterialRole::TrustRoots, false),
+        (VerificationMaterialRole::Bundle, false),
+        (VerificationMaterialRole::TrustRoots, true),
+    ] {
+        let mut substituted = originals();
+        if replace_original {
+            substituted
+                .material
+                .retain(|_, original| original.role != role);
+        }
+        let bytes = b"other material";
+        substituted.material.insert(
+            Sha256Digest::hash_content(bytes),
+            VerificationMaterial { role, bytes },
+        );
+        let request = VerificationRequest::new(substituted, coordinates, &policy)?;
+        let actual = verify_protected_input(&request, &sigstore)?;
+        assert!(
+            actual
+                .assessment()
+                .reasons()
+                .contains(&VerificationReason::RejectedDimension(
+                    VerificationDimension::Signature
+                ))
+        );
+    }
+    let mut missing_bundle = originals();
+    missing_bundle
+        .material
+        .retain(|_, item| item.role != VerificationMaterialRole::Bundle);
+    let missing_bundle = VerificationRequest::new(missing_bundle, coordinates, &policy)?;
+    assert!(
+        verify_protected_input(&missing_bundle, &sigstore)?
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::MissingDimension(
+                VerificationDimension::Signature
+            ))
+    );
+    let claimed_evidence = VerificationBinding {
+        object: VerificationObject::Evidence(eqm_domain::SemanticEvidenceDigest::hash_content(
+            b"unrelated semantic result",
+        )),
+        ..binding.clone()
+    };
+    assert!(matches!(
+        VerificationRequest::new(
+            originals(),
+            VerificationCoordinates {
+                binding: &claimed_evidence,
+                ..coordinates
+            },
+            &policy
+        ),
+        Err(VerificationError::InvalidRequest)
+    ));
     let mut adapter = VerificationFixtureAdapter {
         program: program.clone(),
         result: observed.clone(),
