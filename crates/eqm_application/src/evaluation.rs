@@ -10,6 +10,7 @@ pub use participants::{
     AdmittedReferenceInputs, AdmittedVerificationInputs, PreparedParticipantInputs,
     evaluate_admitted_participant_conformance,
     evaluate_admitted_participant_conformance_with_verification,
+    evaluate_frozen_participant_conformance,
 };
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),

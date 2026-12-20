@@ -1238,6 +1238,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
     struct FixtureVerifier(
         AuthorityProgram,
         std::cell::RefCell<Option<AdapterVerification>>,
+        std::cell::Cell<usize>,
     );
     impl EvidenceVerifier for FixtureVerifier {
         fn program(&self) -> &AuthorityProgram {
@@ -1248,6 +1249,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             &self,
             _: &VerificationRequest<'_>,
         ) -> Result<AdapterVerification, VerificationError> {
+            self.2.set(self.2.get() + 1);
             self.1
                 .borrow()
                 .clone()
@@ -1420,6 +1422,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             artifact: Sha256Digest::hash_content(b"test-verifier"),
         },
         std::cell::RefCell::new(None),
+        std::cell::Cell::new(0),
     );
     let mut authority = ObservationSelectionAuthority {
         graph,
@@ -2052,7 +2055,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     ))]
-    if case == ProtectedAdmissionCase::RequiredInputs {
+    {
         let replacement_authority = ObservationSelectionAuthority {
             graph: authority.graph,
             scopes: authority.scopes.clone(),
@@ -2084,6 +2087,17 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             request: &first,
             alternate_request: &second,
             report: &evidence_report,
+            supporting_reports: [
+                (&release_request, &release_report),
+                (&runtime_request, &runtime_report),
+            ],
+            expected_status: match case {
+                ProtectedAdmissionCase::RequiredInputs => eqm_engine::FacetStatus::Satisfied,
+                ProtectedAdmissionCase::ApprovedWaiver => eqm_engine::FacetStatus::Waived,
+                _ => eqm_engine::FacetStatus::Failed,
+            },
+            extended_checks: case == ProtectedAdmissionCase::RequiredInputs,
+            verifier_calls: &verifier.2,
             facet_expectations: &expected,
             facet_deliveries: &deliveries,
         })?;

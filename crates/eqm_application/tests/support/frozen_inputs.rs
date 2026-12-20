@@ -2,20 +2,25 @@ use eqm_application::evaluation::{FrozenVerificationReports, prepare_frozen_part
 use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
     sqlite::{
-        FreezeEvaluationError, FreezeEvaluationRequest, FrozenSupportingInput,
-        FrozenVerificationInput, StoreEvidenceIndex, SupportingRecordError,
+        FreezeEvaluationError, FreezeEvaluationRequest, FrozenEvaluationInputs,
+        FrozenSupportingInput, FrozenVerificationInput, StoreEvidenceIndex, SupportingRecordError,
         SupportingRecordExpectation,
     },
     stage_evidence_object,
 };
 use eqm_application::{
-    AdmittedFacetRequest, AdmittedParticipantError, CompleteEvidenceDelivery,
-    PreparedObligationIdentities, PreparedObligations, VerificationReport, VerificationRequest,
+    AdmittedFacetRequest, AdmittedParticipantConformance, AdmittedParticipantError,
+    CompleteEvidenceDelivery, PreparedObligationIdentities, PreparedObligations,
+    VerificationReport, VerificationRequest,
+    evaluate_admitted_participant_conformance_with_verification,
+    evaluate_frozen_participant_conformance,
 };
-use eqm_domain::{OccurrenceId, Sha256Digest, TargetConfigurationDigest};
+use eqm_domain::{
+    DurationMillis, OccurrenceId, Sha256Digest, TargetConfigurationDigest, TrustConfigurationDigest,
+};
 use eqm_engine::{
-    CampaignPolicy, CompleteCoverageExpectation, ConformanceError, VerificationBinding,
-    VerificationObject,
+    CampaignPolicy, CompleteCoverageExpectation, ConformanceError, FacetStatus, ObligationKey,
+    VerificationBinding, VerificationObject,
 };
 use eqm_protocol::{
     AdmittedEvidenceV2, CheckedEvidenceResultV2, CheckedSubjectManifestV2,
@@ -41,8 +46,74 @@ pub(super) struct Fixture<'a> {
     pub(super) request: &'a VerificationRequest<'a>,
     pub(super) alternate_request: &'a VerificationRequest<'a>,
     pub(super) report: &'a VerificationReport,
+    pub(super) supporting_reports: [(&'a VerificationRequest<'a>, &'a VerificationReport); 2],
+    pub(super) expected_status: FacetStatus,
+    pub(super) extended_checks: bool,
+    pub(super) verifier_calls: &'a std::cell::Cell<usize>,
     pub(super) facet_expectations: &'a [CompleteCoverageExpectation],
     pub(super) facet_deliveries: &'a [CompleteEvidenceDelivery<'a>],
+}
+
+#[derive(Default)]
+struct AcquisitionSpy(std::cell::Cell<usize>);
+
+impl eqm_application::Executor for AcquisitionSpy {
+    fn execute(
+        &self,
+        _: &eqm_application::AcquisitionRequest,
+    ) -> Result<eqm_application::AcquisitionReceipt, eqm_application::AcquisitionError> {
+        self.0.set(self.0.get() + 1);
+        Err(eqm_application::AcquisitionError::Failed)
+    }
+}
+
+fn compare_evaluators<'a, 'v>(
+    frozen: &FrozenEvaluationInputs,
+    make_requests: impl Fn() -> BTreeMap<ObligationKey, Option<AdmittedFacetRequest<'a>>>,
+    trust: TrustConfigurationDigest,
+    reports: &'v [(&'v VerificationRequest<'v>, &'v VerificationReport)],
+    mandatory: &BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
+) -> Result<AdmittedParticipantConformance<'a>, Box<dyn Error>> {
+    let future_skew = Some(DurationMillis::new(1)?);
+    let prepared = prepare_frozen_participant_inputs(
+        frozen,
+        make_requests(),
+        trust,
+        FrozenVerificationReports {
+            reports,
+            future_skew,
+        },
+    )?;
+    let actual = evaluate_frozen_participant_conformance(prepared)?;
+    let selected_reports: Vec<_> = reports.iter().map(|(_, report)| *report).collect();
+    let available: BTreeMap<_, _> = make_requests()
+        .into_iter()
+        .filter_map(|(key, request)| request.map(|request| (key, request)))
+        .collect();
+    let applicable: BTreeMap<_, _> = mandatory
+        .iter()
+        .filter(|(key, _)| available.contains_key(*key))
+        .map(|(key, bindings)| (key.clone(), bindings.clone()))
+        .collect();
+    let reference = evaluate_admitted_participant_conformance_with_verification(
+        frozen.identities(),
+        available,
+        frozen.evaluated_at(),
+        trust,
+        eqm_application::evaluation::AdmittedVerificationInputs {
+            reports: &selected_reports,
+            additional_required: &applicable,
+            future_skew,
+        },
+    )?;
+    assert_eq!(actual.conformance(), reference.conformance());
+    assert_eq!(actual.campaigns(), reference.campaigns());
+    assert_eq!(
+        actual.optional_verification(),
+        reference.optional_verification()
+    );
+    assert_eq!(actual.frozen_generation(), Some(frozen.generation()));
+    Ok(actual)
 }
 
 fn install<'a>(
@@ -141,7 +212,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
             required_verification: &mandatory,
             comparisons: &comparisons,
             evaluated_at: fixture.request.binding().evaluated_at,
-            references: NonZeroUsize::new(16).ok_or("fixture reference budget")?,
+            references: NonZeroUsize::new(32).ok_or("fixture reference budget")?,
             bytes: NonZeroUsize::new(128 * 1024).ok_or("fixture byte budget")?,
         })
     };
@@ -194,6 +265,43 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         inputs
     };
     let reports = [(fixture.request, fixture.report)];
+    let [release, runtime_report] = fixture.supporting_reports;
+    let full_reports = [reports[0], release, runtime_report];
+    let full_verification = [
+        FrozenVerificationInput::for_checked_request(receipt, fixture.request)?,
+        FrozenVerificationInput::for_checked_request(
+            writer.commit_checked_verification(release.0, release.1)?,
+            release.0,
+        )?,
+        FrozenVerificationInput::for_checked_request(
+            writer.commit_checked_verification(runtime_report.0, runtime_report.1)?,
+            runtime_report.0,
+        )?,
+    ];
+    let mut full_request = request()?;
+    full_request.verification = &full_verification;
+    let full_capture = writer.freeze_evaluation_inputs(full_request)?;
+    let acquisition = AcquisitionSpy::default();
+    let capabilities = eqm_application::Capabilities::new().with_executor(&acquisition);
+    let before_calls = fixture.verifier_calls.get();
+    let full_result = compare_evaluators(&full_capture, facets, trust, &full_reports, &mandatory)?;
+    assert_eq!(fixture.verifier_calls.get(), before_calls);
+    assert_eq!(acquisition.0.get(), 0);
+    assert_eq!(
+        capabilities
+            .executor()?
+            .execute(&eqm_application::AcquisitionRequest::new(
+                Sha256Digest::hash_content(b"fixture acquisition spy control"),
+            )),
+        Err(eqm_application::AcquisitionError::Failed)
+    );
+    assert_eq!(acquisition.0.get(), 1);
+    let decision = &full_result.conformance().resolution().decisions()[coordinate];
+    assert_eq!(decision.status(), fixture.expected_status, "{decision:?}");
+    assert_eq!(decision.verification().len(), full_reports.len());
+    if !fixture.extended_checks {
+        return Ok(());
+    }
     let verification = |reports| FrozenVerificationReports {
         reports,
         future_skew: None,
@@ -220,6 +328,40 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert_eq!(
         unavailable_coordinate.unavailable_verification_bindings(),
         &mandatory
+    );
+    let missing = compare_evaluators(
+        &frozen,
+        || {
+            let mut requests = facets();
+            requests.insert(coordinate.clone(), None);
+            requests
+        },
+        trust,
+        &[],
+        &mandatory,
+    )?;
+    assert_eq!(missing.unavailable_verification(), &mandatory);
+    assert!(
+        !missing
+            .conformance()
+            .resolution()
+            .decisions()
+            .contains_key(coordinate)
+    );
+
+    let mut expired = request()?;
+    expired.evaluated_at = "2026-08-01T05:00:00Z".parse()?;
+    expired.verification = &[];
+    let no_requirements = BTreeMap::new();
+    expired.required_verification = &no_requirements;
+    let stale = writer.freeze_evaluation_inputs(expired)?;
+    let stale = compare_evaluators(&stale, facets, trust, &[], &no_requirements)?;
+    assert!(
+        stale.conformance().resolution().decisions()[coordinate]
+            .reasons()
+            .contains(&eqm_engine::FacetReason::Freshness(
+                eqm_engine::FreshnessStatus::Stale
+            ))
     );
     let wrong_trust = eqm_domain::TrustConfigurationDigest::hash_content(b"alternate trust pin");
     assert!(matches!(
@@ -370,6 +512,37 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         writer.freeze_evaluation_inputs(foreign_runtime),
         Err(FreezeEvaluationError::ForeignContext)
     ));
+    let mut wrong_expectations = fixture.facet_expectations.to_vec();
+    wrong_expectations[0].structural.subject = wrong_subject;
+    let wrong_facet = || AdmittedFacetRequest {
+        expected: &wrong_expectations,
+        ..facet()
+    };
+    let mut wrong_subject_requests = facets();
+    wrong_subject_requests.insert(coordinate.clone(), Some(wrong_facet()));
+    assert!(
+        prepare_frozen_participant_inputs(
+            &frozen,
+            wrong_subject_requests,
+            trust,
+            verification(&reports),
+        )
+        .is_err()
+    );
+    assert!(
+        evaluate_admitted_participant_conformance_with_verification(
+            frozen.identities(),
+            BTreeMap::from([(coordinate.clone(), wrong_facet())]),
+            frozen.evaluated_at(),
+            trust,
+            eqm_application::evaluation::AdmittedVerificationInputs {
+                reports: &[fixture.report],
+                additional_required: &mandatory,
+                future_skew: None,
+            },
+        )
+        .is_err()
+    );
     let mut no_space = request()?;
     no_space.bytes = NonZeroUsize::MIN;
     assert!(matches!(
@@ -427,15 +600,30 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     let mut retry_delivery = fixture.facet_deliveries[0];
     retry_delivery.delivery.admitted = &retry;
     let both_deliveries = [fixture.facet_deliveries[0], retry_delivery];
-    let mut full = facets();
-    full.insert(
-        coordinate.clone(),
-        Some(AdmittedFacetRequest {
-            deliveries: &both_deliveries,
-            ..facet()
-        }),
+    let unstable = compare_evaluators(
+        &with_retry,
+        || {
+            let mut full = facets();
+            full.insert(
+                coordinate.clone(),
+                Some(AdmittedFacetRequest {
+                    deliveries: &both_deliveries,
+                    ..facet()
+                }),
+            );
+            full
+        },
+        trust,
+        &reports,
+        &mandatory,
+    )?;
+    assert!(
+        unstable.conformance().resolution().decisions()[coordinate]
+            .reasons()
+            .contains(&eqm_engine::FacetReason::Outcome(
+                eqm_engine::EvidenceOutcome::Unstable
+            ))
     );
-    prepare_frozen_participant_inputs(&with_retry, full, trust, verification(&reports))?;
     assert!(matches!(
         prepare_frozen_participant_inputs(&with_retry, facets(), trust, verification(&reports)),
         Err(AdmittedParticipantError::FrozenInput)
@@ -485,9 +673,9 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         rusqlite::Connection::open(repository.join(".eqm/store/index/evidence.sqlite3"))?;
     assert_eq!(
         fixture_connection.execute(
-            "DELETE FROM main.verification_material WHERE material_digest =
-             (SELECT material_digest FROM main.verification_material ORDER BY material_digest LIMIT 1)",
-            [],
+            "DELETE FROM main.verification_material WHERE receipt_digest = ?1 AND material_digest =
+             (SELECT material_digest FROM main.verification_material WHERE receipt_digest = ?1 ORDER BY material_digest LIMIT 1)",
+            [receipt.as_digest().as_bytes().as_slice()],
         )?,
         1
     );

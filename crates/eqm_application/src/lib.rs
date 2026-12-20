@@ -72,8 +72,8 @@ pub use evaluation::{
     assess_admitted_manual_reviews, collect_admitted_observations,
     evaluate_admitted_participant_conformance,
     evaluate_admitted_participant_conformance_with_verification,
-    evaluate_prepared_participant_conformance, match_admitted_evidence,
-    normalize_admitted_evidence,
+    evaluate_frozen_participant_conformance, evaluate_prepared_participant_conformance,
+    match_admitted_evidence, normalize_admitted_evidence,
 };
 pub use evidence_conversion::{EvidenceConversionError, admit_evidence_bytes};
 pub use expected_selection::{

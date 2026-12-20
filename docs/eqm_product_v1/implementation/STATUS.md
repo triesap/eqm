@@ -404,7 +404,10 @@ capture from one native index generation. See the [S132 report](reports/S132.md)
 S133 qualified checked construction from complete frozen input accounting
 with explicit unavailable entries. See the [S133 report](reports/S133.md).
 
-There are 133 numbered local acceptances. S134–S211 remain (78 steps). The owner approved the two real product
+S134 qualified the shared whole-evaluation operation and compared its
+frozen outcomes with the reference path. See the [S134 report](reports/S134.md).
+
+There are 134 numbered local acceptances. S135–S211 remain (77 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

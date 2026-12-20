@@ -105,6 +105,8 @@ pub struct AdmittedParticipantConformance<'a> {
     conformance: CompleteParticipantConformance,
     campaigns: BTreeMap<ObligationKey, CampaignSelectionReport<'a>>,
     optional_verification: Vec<VerificationAssessment>,
+    frozen_generation: Option<eqm_domain::Sha256Digest>,
+    unavailable_verification: BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
 }
 
 impl<'a> AdmittedParticipantConformance<'a> {
@@ -124,6 +126,20 @@ impl<'a> AdmittedParticipantConformance<'a> {
     #[must_use]
     pub fn optional_verification(&self) -> &[VerificationAssessment] {
         &self.optional_verification
+    }
+
+    /// Returns the storage generation for a decision over frozen inputs.
+    #[must_use]
+    pub const fn frozen_generation(&self) -> Option<eqm_domain::Sha256Digest> {
+        self.frozen_generation
+    }
+
+    /// Returns requirements retained for explicitly unavailable coordinates.
+    #[must_use]
+    pub const fn unavailable_verification(
+        &self,
+    ) -> &BTreeMap<ObligationKey, BTreeSet<VerificationBinding>> {
+        &self.unavailable_verification
     }
 }
 
@@ -616,6 +632,32 @@ pub fn evaluate_admitted_participant_conformance_with_verification<'a>(
     )?)
 }
 
+/// Runs the reference evaluator over complete checked input accounting.
+///
+/// This operation consumes prepared data and an already captured instant.
+/// It performs no acquisition, verification dispatch, or storage access.
+/// ```compile_fail
+/// fn evaluate_with_executor(
+///     prepared: eqm_application::evaluation::PreparedParticipantInputs<'_, '_, '_>,
+///     capabilities: &eqm_application::Capabilities<'_>,
+/// ) {
+///     let _ = eqm_application::evaluate_frozen_participant_conformance(prepared, capabilities);
+/// }
+/// ```
+pub fn evaluate_frozen_participant_conformance<'a>(
+    prepared: PreparedParticipantInputs<'_, 'a, '_>,
+) -> Result<AdmittedParticipantConformance<'a>, AdmittedParticipantError> {
+    let PreparedParticipantInputs {
+        interpreted,
+        generation,
+        unavailable_bindings,
+    } = prepared;
+    let mut decision = evaluate_checked_participant_inputs(interpreted)?;
+    decision.frozen_generation = Some(generation);
+    decision.unavailable_verification = unavailable_bindings;
+    Ok(decision)
+}
+
 fn prepare_participant_inputs<'p, 'a, 'v>(
     prepared: &'p PreparedObligationIdentities,
     requests: BTreeMap<ObligationKey, AdmittedFacetRequest<'a>>,
@@ -759,5 +801,7 @@ fn evaluate_checked_participant_inputs<'a>(
         conformance,
         campaigns,
         optional_verification,
+        frozen_generation: None,
+        unavailable_verification: BTreeMap::new(),
     })
 }
