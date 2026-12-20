@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S145",
+ "next_step": "S146",
  "implementation": "in_progress",
- "local_verification": "S144 accepted. Native macOS arm64 application-owned CLI obligation scope, full standard gate and independent review passed. 144 numbered steps accepted.",
+ "local_verification": "S145 accepted. Native macOS arm64 read-only local acquisition evidence in development checks, full standard gate and independent review passed. 145 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2908,7 +2908,7 @@
   {
    "id": "S144",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "dc9065d345ae8f880a0b191f2fd10c4b3fa9b683",
    "report": "implementation/reports/S144.md",
    "verification": ["CLI obligations and existing development derivation use one application operation for policy, scope, expectations and exact identities", "actual process JSON matches the complete application scope including provider and scenario references, unknown and inapplicable states, and structured duplicate/ambiguous selection refusals", "native CLI and application owning, full standard, package structure and independent source and evidence gates passed"],
    "baseline_exceptions": [],
@@ -2916,11 +2916,12 @@
   },
   {
    "id": "S145",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S145.md",
+   "verification": ["bounded existing local acquisition history and checked published originals bind exact pre-run case, source, runner and development scope", "stored passing, stale, failed, insufficient trust and competing campaign results, complete counts under filters, invalid/empty scope refusals and non-executing verify-to-check fixture", "native CLI and application owning, full standard, package structure and independent source and evidence gates passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S146",
@@ -3774,7 +3775,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S144 accepted. S145 pending.",
+ "planning_status": "DEV-037 product scope approved. S145 accepted. S146 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3890,10 +3891,10 @@
    "first_step": "S144",
    "last_step": "S157",
    "status": "in_progress",
-   "completed_steps": 1,
+   "completed_steps": 2,
    "total_steps": 14,
-   "accepted_steps": 1,
-   "next_step": "S145"
+   "accepted_steps": 2,
+   "next_step": "S146"
   },
   {
    "id": "EQM-P11",
@@ -4150,7 +4151,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S145",
+ "next_checkpoint": "S146",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5254,7 +5255,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S145",
+ "first_unfinished_original_step": "S146",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

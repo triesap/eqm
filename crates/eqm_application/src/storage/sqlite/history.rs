@@ -7,7 +7,9 @@
 
 use super::contention::data_version;
 use super::publication::check_current_database;
-use super::{IndexSchemaError, StoreEvidenceIndex, verify_schema};
+use super::{
+    BusyBudget, IndexSchemaError, ReadOnlyEvidenceIndex, StoreEvidenceIndex, verify_schema,
+};
 use crate::acquisition::{
     AcquisitionOutcome, AcquisitionReceipt, AcquisitionRunKey, AcquisitionTerminal,
 };
@@ -151,6 +153,15 @@ pub struct RecordedInvocation {
     pub publication_digest: Option<Sha256Digest>,
     /// Terminal receipt, or `None` when no terminal state was committed.
     pub terminal: Option<AcquisitionTerminal>,
+}
+
+pub(crate) struct LocalAcquisition {
+    pub(crate) plan: PlanId,
+    pub(crate) campaign: CampaignId,
+    pub(crate) selection: String,
+    pub(crate) expected_cases: Vec<String>,
+    pub(crate) digest: Sha256Digest,
+    pub(crate) complete: bool,
 }
 
 impl RecordedRun {
@@ -801,6 +812,92 @@ fn decode_invocation(
 fn selected_campaign(connection: &Connection, plan: &PlanId) -> HistoryResult<Option<CampaignId>> {
     validate_recorded_history(connection, plan)?;
     stored_selection(connection, plan)
+}
+
+impl ReadOnlyEvidenceIndex<'_> {
+    /// Captures one snapshot of locally published acquisition receipts.
+    pub(crate) fn local_acquisitions(&mut self) -> HistoryResult<Vec<LocalAcquisition>> {
+        let _deadline = self.deadline.start(BusyBudget::ceiling().duration());
+        check_current_database(self.store, &self.database, &self.connection)
+            .map_err(CampaignHistoryError::Index)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        verify_schema(&transaction)?;
+        let plans = {
+            // Cap both the plan enumeration and the aggregate number of run
+            // rows before opening plan histories.
+            let limit = (crate::MAX_EVIDENCE_READ + 1) as i64;
+            let runs: i64 = transaction.query_row(
+                "SELECT count(*) FROM
+                 (SELECT 1 FROM main.campaign_runs WHERE plan GLOB 'local.*' LIMIT ?1)",
+                [limit],
+                |row| row.get(0),
+            )?;
+            if runs >= limit {
+                return Err(CampaignHistoryError::LimitExceeded);
+            }
+            let mut statement = transaction.prepare(
+                "SELECT plan FROM main.acquisition_plans
+                 WHERE plan GLOB 'local.*' ORDER BY plan LIMIT ?1",
+            )?;
+            let rows = statement.query_map([limit], |row| row.get::<_, String>(0))?;
+            let mut plans = Vec::new();
+            for row in rows {
+                if plans.len() >= crate::MAX_EVIDENCE_READ {
+                    return Err(CampaignHistoryError::LimitExceeded);
+                }
+                plans.push(row?.parse::<PlanId>()?);
+            }
+            plans
+        };
+        let mut publications = Vec::new();
+        let mut remaining = eqm_domain::MAX_RAW_EVIDENCE_BYTES;
+        for plan in plans {
+            let selected = selected_campaign(&transaction, &plan)?;
+            let campaigns = campaign_history(&transaction, &plan)?;
+            for campaign in campaigns {
+                if campaign.superseded
+                    || selected
+                        .as_ref()
+                        .is_some_and(|value| value != &campaign.campaign)
+                {
+                    continue;
+                }
+                let complete = campaign.is_complete();
+                for run in campaign.runs {
+                    let Some(invocation) = run.invocation else {
+                        continue;
+                    };
+                    let Some(AcquisitionTerminal::Published(digest)) = invocation.terminal else {
+                        continue;
+                    };
+                    let cost = size_of::<LocalAcquisition>()
+                        + invocation.selection.len()
+                        + invocation
+                            .expected_cases
+                            .iter()
+                            .map(|case| size_of::<String>() + case.len())
+                            .sum::<usize>();
+                    remaining = remaining
+                        .checked_sub(cost)
+                        .ok_or(CampaignHistoryError::LimitExceeded)?;
+                    publications.push(LocalAcquisition {
+                        plan: plan.clone(),
+                        campaign: campaign.campaign.clone(),
+                        selection: invocation.selection,
+                        expected_cases: invocation.expected_cases,
+                        digest,
+                        complete,
+                    });
+                }
+            }
+        }
+        check_current_database(self.store, &self.database, &transaction)
+            .map_err(CampaignHistoryError::Index)?;
+        transaction.commit()?;
+        Ok(publications)
+    }
 }
 
 impl StoreEvidenceIndex<'_> {

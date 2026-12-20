@@ -5,9 +5,10 @@ use super::evaluation;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use eqm_application::prepare_structural_observations;
-use eqm_domain::{Diagnostic, DiagnosticCode, Severity};
-use eqm_engine::{ScopeSubject, StructureFindingKind, diagnostic_registry};
+use eqm_application::evaluation::evaluate_stored_development;
+use eqm_application::{prepare_development_scope, prepare_structural_observations};
+use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
+use eqm_engine::{FacetStatus, ScopeSubject, StructureFindingKind, diagnostic_registry};
 use eqm_protocol::{
     CheckResultDto, CommandIdentity, DiagnosticDto, EvaluationModeDto, FacetStatusDto, FindingDto,
     InvocationContextDto, ReportEnvelope, ResultStatusDto, SarifLogDto,
@@ -27,25 +28,51 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
     let graph = session.finalized().graph();
+    validate_filters(graph, &units, &targets)?;
+    let selection =
+        evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
+    let (prepared, identities) = prepare_development_scope(session.finalized(), &selection)?;
+    let scope = prepared.derivation();
+    let visible = |unit: &str, subject: Option<&ScopeSubject>| {
+        (units.is_empty() || units.contains(unit))
+            && (targets.is_empty()
+                || subject.is_none_or(|subject| subject_matches(subject, &targets)))
+    };
+    if !scope
+        .obligations
+        .keys()
+        .any(|key| visible(key.unit.as_str(), Some(&key.subject)))
+        && !scope
+            .unresolved
+            .iter()
+            .any(|key| visible(key.unit.as_str(), key.subject.as_ref()))
+    {
+        return Err("check selected no policy coordinates".into());
+    }
     let mut findings = BTreeSet::new();
     let mut diagnostics = Vec::new();
     let mut counts = BTreeMap::new();
+    let mut blocking = 0;
 
     let structure = prepare_structural_observations(&session, None)?;
-    for binding in graph.bindings().values().filter(|binding| {
-        (units.is_empty() || units.contains(binding.unit().as_str()))
-            && (targets.is_empty() || targets.contains(binding.target().as_str()))
-    }) {
+    for binding in graph.bindings().values() {
         let report = structure
             .reports()
             .get(binding.id())
             .ok_or("binding structure")?;
+        let visible = (units.is_empty() || units.contains(binding.unit().as_str()))
+            && (targets.is_empty() || targets.contains(binding.target().as_str()));
         for finding in &report.findings {
             let structural_status = if finding.kind == StructureFindingKind::RoleUnknown {
                 FacetStatusDto::Unknown
             } else {
                 FacetStatusDto::Failed
             };
+            *counts.entry(structural_status).or_insert(0) += 1;
+            blocking += 1;
+            if !visible {
+                continue;
+            }
             let coordinate = format!("structure:{}:{}", binding.id(), finding.artifact);
             findings.insert(FindingDto {
                 diagnostic_code: "EQM-E0200".to_owned(),
@@ -64,41 +91,73 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
                     "Correct artifact structure and provide independent role observations.".into(),
                 ),
             )?);
-            *counts.entry(structural_status).or_insert(0) += 1;
         }
     }
 
-    let (_, obligations) =
-        evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)?;
-    for obligation in obligations.obligations.values().filter(|obligation| {
-        (units.is_empty() || units.contains(obligation.key.unit.as_str()))
-            && (targets.is_empty() || subject_matches(&obligation.key.subject, &targets))
-    }) {
-        let id = evaluation::obligation_id(&obligations, obligation)?;
+    let evaluation = evaluate_stored_development(&session, &prepared)?;
+    for (coordinate, decision) in evaluation.conformance().resolution().decisions() {
+        let status = facet_status(decision.status());
+        *counts.entry(status).or_insert(0) += 1;
+        if matches!(
+            status,
+            FacetStatusDto::Satisfied | FacetStatusDto::Waived | FacetStatusDto::NotApplicable
+        ) {
+            continue;
+        }
+        blocking += 1;
+        if !visible(coordinate.unit.as_str(), Some(&coordinate.subject)) {
+            continue;
+        }
+        let id = identities
+            .identities()
+            .get(coordinate)
+            .ok_or("prepared obligation identity")?
+            .reference();
+        let evidence = evaluation
+            .evidence(coordinate)
+            .and_then(|references| references.first())
+            .map(ToString::to_string);
+        let message = if status == FacetStatusDto::Missing && evidence.is_none() {
+            format!("required evidence is missing for `{id}`")
+        } else {
+            format!(
+                "required evidence for `{id}` is {status:?}: {:?}",
+                decision.reasons()
+            )
+        };
         findings.insert(FindingDto {
             diagnostic_code: "EQM-E0500".to_owned(),
-            obligation: Some(id.clone()),
-            status: FacetStatusDto::Missing,
-            evidence: None,
+            obligation: Some(id),
+            status,
+            evidence,
             waiver: None,
         });
         diagnostics.push(Diagnostic::new(
             DiagnosticCode::from_number(500).ok_or("diagnostic code")?,
             Severity::Error,
-            format!("required evidence is missing for `{id}`"),
+            message,
             None,
             Vec::new(),
             Some("Provide current trusted evidence for this exact obligation.".into()),
         )?);
-        *counts.entry(FacetStatusDto::Missing).or_insert(0) += 1;
     }
-    for coordinate in &obligations.unresolved {
-        if matches!(
-            coordinate.reason,
-            eqm_engine::UnresolvedReason::UnknownApplicability
-                | eqm_engine::UnresolvedReason::UnknownParticipation
-                | eqm_engine::UnresolvedReason::MissingScopeAuthority
-        ) {
+    for coordinate in &prepared.derivation().unresolved {
+        if coordinate.reason == eqm_engine::UnresolvedReason::NotApplicable {
+            *counts.entry(FacetStatusDto::NotApplicable).or_insert(0) += 1;
+            continue;
+        }
+        if coordinate.reason == eqm_engine::UnresolvedReason::UnmatchedPolicy {
+            continue;
+        }
+        blocking += 1;
+        *counts.entry(FacetStatusDto::Unknown).or_insert(0) += 1;
+        if (units.is_empty() || units.contains(coordinate.unit.as_str()))
+            && (targets.is_empty()
+                || coordinate.subject.as_ref().is_none_or(|subject| {
+                    subject_matches(subject, &targets)
+                        || coordinate.reason == eqm_engine::UnresolvedReason::UnknownParticipation
+                }))
+        {
             findings.insert(FindingDto {
                 diagnostic_code: "EQM-E0501".to_owned(),
                 obligation: Some(evaluation::unresolved_label(coordinate)),
@@ -106,11 +165,10 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
                 evidence: None,
                 waiver: None,
             });
-            *counts.entry(FacetStatusDto::Unknown).or_insert(0) += 1;
         }
     }
-    diagnostics.extend(evaluation::scope_diagnostics(&obligations)?);
-    let status = if findings.is_empty() {
+    diagnostics.extend(evaluation::scope_diagnostics(prepared.derivation())?);
+    let status = if blocking == 0 {
         ResultStatusDto::Ok
     } else {
         ResultStatusDto::Error
@@ -125,17 +183,17 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let envelope = ReportEnvelope::new(
         CommandIdentity::Check,
         Some(session.workspace_digest()),
-        context(offline)?,
+        context(offline, session.evaluation_time())?,
         Some(result),
         diagnostics.iter().map(DiagnosticDto::from_domain).collect(),
     )?;
     let json = serde_json::from_slice(&envelope.to_json()?)?;
     Ok(CommandExecution {
         payload: OutputPayload {
-            human: if domain_diagnostics.is_empty() {
+            human: if blocking == 0 {
                 "check passed".to_owned()
             } else {
-                format!("check found {} blocking findings", domain_diagnostics.len())
+                format!("check found {blocking} blocking findings")
             },
             json,
             sarif: Some(serde_json::to_value(SarifLogDto::from_diagnostics(
@@ -144,7 +202,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             ))?),
             markdown: None,
         },
-        exit_code: if domain_diagnostics.is_empty() { 0 } else { 1 },
+        exit_code: if blocking == 0 { 0 } else { 1 },
     })
 }
 
@@ -159,6 +217,35 @@ fn option_values(parsed: &ParsedCli, name: &str) -> BTreeSet<String> {
         .collect()
 }
 
+fn validate_filters(
+    graph: &eqm_domain::WorkspaceGraph,
+    units: &BTreeSet<String>,
+    targets: &BTreeSet<String>,
+) -> Result<(), Box<dyn Error>> {
+    let known_units: BTreeSet<_> = graph
+        .capabilities()
+        .keys()
+        .map(|id| id.as_str())
+        .chain(graph.journeys().keys().map(|id| id.as_str()))
+        .chain(graph.surfaces().keys().map(|id| id.as_str()))
+        .chain(graph.fragments().keys().map(|(id, _)| id.as_str()))
+        .collect();
+    for unit in units {
+        if !known_units.contains(unit.as_str()) {
+            return Err(format!("check selected an unknown unit `{unit}`").into());
+        }
+    }
+    for target in targets {
+        if !graph
+            .targets()
+            .contains_key(&target.parse::<eqm_domain::TargetId>()?)
+        {
+            return Err(format!("check selected an unknown target `{target}`").into());
+        }
+    }
+    Ok(())
+}
+
 fn subject_matches(subject: &ScopeSubject, targets: &BTreeSet<String>) -> bool {
     subject
         .targets()
@@ -166,15 +253,30 @@ fn subject_matches(subject: &ScopeSubject, targets: &BTreeSet<String>) -> bool {
         .any(|target| targets.contains(target.as_str()))
 }
 
-fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let instant = eqm_application::host_evaluation_second()?;
+fn facet_status(status: FacetStatus) -> FacetStatusDto {
+    match status {
+        FacetStatus::Satisfied => FacetStatusDto::Satisfied,
+        FacetStatus::Failed => FacetStatusDto::Failed,
+        FacetStatus::Missing => FacetStatusDto::Missing,
+        FacetStatus::Stale => FacetStatusDto::Stale,
+        FacetStatus::Unknown => FacetStatusDto::Unknown,
+        FacetStatus::Unstable => FacetStatusDto::Unstable,
+        FacetStatus::Waived => FacetStatusDto::Waived,
+        FacetStatus::NotApplicable => FacetStatusDto::NotApplicable,
+    }
+}
+
+fn context(
+    offline: bool,
+    evaluated_at: UtcInstant,
+) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),
         None,
         None,
         offline,
-        instant,
+        evaluated_at,
     )?)
 }
 
@@ -211,6 +313,359 @@ mod tests {
                 .ok()
                 .map(|entries| entries.count())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn check_rejects_unknown_scope_before_evidence_access() -> Result<(), Box<dyn Error>> {
+        let repository = crate::test_support::example_repository()?;
+        for (option, value, expected) in [
+            ("--target", "andriod", "unknown target"),
+            ("--unit", "account.create.missing", "unknown unit"),
+            ("--unit", "auth.otp_entry", "no policy coordinates"),
+        ] {
+            let ParseOutcome::Run(parsed) = parse(["check", option, value])? else {
+                return Err("unexpected help".into());
+            };
+            let error = execute(parsed, repository.path())
+                .err()
+                .ok_or("foreign scope accepted")?;
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!repository.path().join(".eqm").exists());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn prepare_local_check(root: &Path, minimum_trust: &str) -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let policy = root.join("eqm/policies/consumer.critical_flow.toml");
+        fs::write(
+            &policy,
+            fs::read_to_string(&policy)?.replace(
+                "minimum_trust = \"trusted_ci\"",
+                &format!("minimum_trust = \"{minimum_trust}\""),
+            ),
+        )?;
+        let script = b"#!/bin/sh\nprintf invoked > runner-invoked\nexit 97\n";
+        let executable = root.join("apps/android/gradlew");
+        fs::create_dir_all(executable.parent().ok_or("fixture runner directory")?)?;
+        fs::write(&executable, script)?;
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o755))?;
+        for arguments in [
+            &["init", "-q"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/eqm-fixture",
+            ],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            fixture_git(root, arguments)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn fixture_git(root: &Path, arguments: &[&str]) -> Result<(), Box<dyn Error>> {
+        let output = std::process::Command::new("/usr/bin/git")
+            .args(arguments)
+            .current_dir(root)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "fixture Git: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn seed_local_check(
+        root: &Path,
+        outcome: &str,
+        observed: UtcInstant,
+        expected_case: &str,
+        campaign: &str,
+        selected_count: u64,
+    ) -> Result<eqm_domain::Sha256Digest, Box<dyn Error>> {
+        use eqm_application::acquisition::{
+            AcquisitionEvent, AcquisitionRunKey, AcquisitionTerminal, record_acquisition_event,
+        };
+        use eqm_domain::Sha256Digest;
+        let session =
+            eqm_application::prepare(&eqm_application::SessionRequest::new(None, observed), root)?;
+        let runner = session
+            .finalized()
+            .graph()
+            .runners()
+            .values()
+            .find(|runner| runner.id().as_str() == "runner.android")
+            .ok_or("fixture runner")?;
+        let program = Sha256Digest::hash_content(&fs::read(root.join("apps/android/gradlew"))?);
+        let runner_digest = eqm_runner::observed_local_runner_identity(runner, program)
+            .ok_or("fixture runner identity")?;
+        let git = Path::new("/usr/bin/git").canonicalize()?;
+        let (repository, source) =
+            eqm_application::source::inspect_development_identity(root, &git)?;
+        let request = evaluation::selection_request(None, &[])?;
+        let (prepared, _) =
+            eqm_application::prepare_development_scope(session.finalized(), &request)?;
+        let profiles =
+            eqm_application::evaluation::local_acquisition_profiles(prepared.selection())?;
+        let selection = "binding.android.auth_signup:identifier_behavior";
+        let selection_digest = Sha256Digest::hash_content(selection.as_bytes());
+        let workspace = session.workspace_digest();
+        let mut bytes = serde_json::json!({
+            "schema": eqm_protocol::EVIDENCE_RESULT_SCHEMA.to_string(),
+            "subject": {
+                "repository": repository.as_str(),
+                "repository_id_digest": Sha256Digest::hash_content(repository.as_str().as_bytes()).to_string(),
+                "scope": {"kind": "target", "target": "android"},
+                "source_commit": source.as_str(), "build_id": null, "artifact_digest": null,
+                "target_configuration_digest": workspace.to_string(),
+            },
+            "target": "android", "unit": "account.create.signup.identifier",
+            "requirements": ["account.create.signup.identifier#email_default"], "facets": ["behavior"],
+            "kind": "test", "evidence_spec_digest": selection_digest.to_string(),
+            "binding_digest": selection_digest.to_string(), "contract_digest": workspace.to_string(),
+            "policy_digest": workspace.to_string(), "runner_digest": runner_digest.to_string(),
+            "adapter_digest": null, "runtime_facts_digest": null, "release_record_digest": null,
+            "profile_values": profiles, "producer": "producer://local/eqm/v1-development-unverified",
+            "claimed_trust": "untrusted_local", "observed_at": observed.to_string(), "attachments": [],
+            "payload": {
+                "kind": "test",
+                "execution": {
+                    "attempts": [{"number": 1, "outcome": outcome, "started_at": observed.to_string(), "finished_at": observed.to_string(), "message": null}],
+                    "counts": {"selected": selected_count, "passed": selected_count * u64::from(outcome == "passed"), "failed": selected_count * u64::from(outcome == "failed"), "skipped": 0, "filtered": 0, "quarantined": 0},
+                    "started_at": observed.to_string(), "finished_at": observed.to_string(),
+                },
+            },
+        });
+        let digest = Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&bytes)?);
+        bytes["id"] = serde_json::Value::String(digest.to_string());
+        bytes["result_digest"] = serde_json::Value::String(digest.to_string());
+        let plan_digest = Sha256Digest::hash_content(b"reviewed synthetic check plan");
+        let plan = "local.fixture".parse()?;
+        let campaign = campaign.parse()?;
+        let run = "run.fixture".parse()?;
+        let key = AcquisitionRunKey {
+            plan: &plan,
+            plan_digest,
+            campaign: &campaign,
+            run: &run,
+        };
+        record_acquisition_event(
+            root,
+            &key,
+            AcquisitionEvent::Started {
+                selection,
+                expected_cases: &[expected_case.to_owned()],
+            },
+        )?;
+        record_acquisition_event(root, &key, AcquisitionEvent::Publication(digest))?;
+        eqm_runner::persist_evidence_result(root, &serde_json::to_vec(&bytes)?)?;
+        record_acquisition_event(
+            root,
+            &key,
+            AcquisitionEvent::Terminal(AcquisitionTerminal::Published(digest)),
+        )?;
+        Ok(digest)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_reads_exact_stored_pass_stale_failure_and_insufficient_trust_without_execution()
+    -> Result<(), Box<dyn Error>> {
+        let now = eqm_application::host_evaluation_second()?;
+        for (minimum, outcome, observed, expected_case, status) in [
+            (
+                "untrusted_local",
+                "passed",
+                now,
+                "signupIdentifierDefaultsToEmail",
+                "satisfied",
+            ),
+            (
+                "untrusted_local",
+                "passed",
+                "1970-01-02T00:00:00Z".parse()?,
+                "signupIdentifierDefaultsToEmail",
+                "stale",
+            ),
+            (
+                "untrusted_local",
+                "failed",
+                now,
+                "signupIdentifierDefaultsToEmail",
+                "failed",
+            ),
+            (
+                "trusted_ci",
+                "passed",
+                now,
+                "signupIdentifierDefaultsToEmail",
+                "failed",
+            ),
+            ("untrusted_local", "passed", now, "another_case", "unknown"),
+        ] {
+            let repository = crate::test_support::example_repository()?;
+            let root = repository.path();
+            prepare_local_check(root, minimum)?;
+            let digest = seed_local_check(
+                root,
+                outcome,
+                observed,
+                expected_case,
+                "campaign.fixture",
+                1,
+            )?;
+            let index = root.join(".eqm/store/index/evidence.sqlite3");
+            let before = fs::read(&index)?;
+            let ParseOutcome::Run(full) = parse(["check", "--format", "json"])? else {
+                return Err("unexpected help".into());
+            };
+            let ParseOutcome::Run(filtered) = parse([
+                "check",
+                "--target",
+                "android",
+                "--unit",
+                "account.create.signup.identifier",
+                "--format",
+                "json",
+            ])?
+            else {
+                return Err("unexpected help".into());
+            };
+            let full = execute(full, root)?;
+            let output = execute(filtered, root)?;
+            assert_eq!(output.exit_code, full.exit_code);
+            let result = &output.payload.json["result"];
+            assert_eq!(
+                result["obligation_counts"],
+                full.payload.json["result"]["obligation_counts"]
+            );
+            if status == "satisfied" {
+                assert_eq!(result["obligation_counts"]["satisfied"], 1);
+                assert!(
+                    !result["findings"]
+                        .as_array()
+                        .ok_or("findings")?
+                        .iter()
+                        .any(|item| item["evidence"] == digest.to_string())
+                );
+            } else {
+                assert!(
+                    result["findings"]
+                        .as_array()
+                        .ok_or("findings")?
+                        .iter()
+                        .any(|item| {
+                            item["status"] == status && item["evidence"] == digest.to_string()
+                        }),
+                    "stored case {status} was not visible: {result}"
+                );
+            }
+            assert_eq!(fs::read(index)?, before);
+            assert!(!root.join("apps/android/runner-invoked").exists());
+            assert!(!root.join("runner-invoked").exists());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_uses_current_context_before_treating_campaigns_as_ambiguous()
+    -> Result<(), Box<dyn Error>> {
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        prepare_local_check(root, "untrusted_local")?;
+        let now = eqm_application::host_evaluation_second()?;
+        let case = "signupIdentifierDefaultsToEmail";
+        let old = seed_local_check(root, "failed", now, case, "campaign.old", 1)?;
+        let old_foreign = seed_local_check(
+            root,
+            "passed",
+            now,
+            "another_case",
+            "campaign.old_foreign",
+            1,
+        )?;
+        fixture_git(
+            root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "new source",
+            ],
+        )?;
+        let ParseOutcome::Run(parsed) = parse(["check", "--format", "json"])? else {
+            return Err("unexpected help".into());
+        };
+        let historical = execute(parsed.clone(), root)?.payload.json;
+        assert!(
+            historical["result"]["findings"]
+                .as_array()
+                .ok_or("findings")?
+                .iter()
+                .any(|finding| finding["status"] == "stale"
+                    && finding["evidence"] == old.to_string())
+        );
+        assert!(
+            !historical["result"]["findings"]
+                .as_array()
+                .ok_or("findings")?
+                .iter()
+                .any(|finding| finding["evidence"] == old_foreign.to_string())
+        );
+        seed_local_check(
+            root,
+            "failed",
+            now,
+            "another_case",
+            "campaign.foreign_case",
+            1,
+        )?;
+        seed_local_check(root, "passed", now, case, "campaign.foreign_count", 2)?;
+        seed_local_check(root, "passed", now, case, "campaign.current", 1)?;
+        let current = execute(parsed.clone(), root)?.payload.json;
+        assert_eq!(current["result"]["obligation_counts"]["satisfied"], 1);
+        let competing = seed_local_check(root, "failed", now, case, "campaign.competing", 1)?;
+        let ambiguous = execute(parsed, root)?.payload.json;
+        assert!(
+            ambiguous["result"]["obligation_counts"]
+                .get("satisfied")
+                .is_none()
+        );
+        let findings = ambiguous["result"]["findings"]
+            .as_array()
+            .ok_or("findings")?;
+        assert!(findings.iter().any(|finding| {
+            finding["status"] == "unknown"
+                && finding["obligation"]
+                    .as_str()
+                    .is_some_and(|reference| reference.starts_with("eqm:v2:obligation:"))
+                && finding["evidence"]
+                    .as_str()
+                    .is_some_and(|value| value != old.to_string())
+        }));
+        assert_ne!(old, competing);
         Ok(())
     }
 

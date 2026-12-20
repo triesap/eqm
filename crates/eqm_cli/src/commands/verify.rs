@@ -12,6 +12,7 @@ use eqm_application::acquisition::{
 use eqm_application::acquisition_preview::{
     AcquisitionPreviewInput, MAX_PREVIEW_INVOCATIONS, preview_invocation,
 };
+use eqm_application::evaluation::local_acquisition_profiles;
 use eqm_application::host_execution::{HostExecutionError, HostSecretProvider, LocalHostPolicy};
 use eqm_application::source::{DevelopmentSource, inspect_development_source};
 use eqm_domain::{
@@ -92,7 +93,7 @@ fn execute_authorized(
     let session = prepare(&request, start)?;
     let (selection, obligations) =
         evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)?;
-    let selected_profiles = profile_values(&selection)?;
+    let selected_profiles = local_acquisition_profiles(&selection)?;
     let graph = session.finalized().graph();
     if dry_run {
         if let Some(unit) = &unit
@@ -702,24 +703,6 @@ fn evidence_value(
     object.insert("id".to_owned(), Value::String(digest.clone()));
     object.insert("result_digest".to_owned(), Value::String(digest));
     Ok(value)
-}
-
-fn profile_values(
-    selection: &eqm_engine::SelectedPolicyProfiles<'_>,
-) -> Result<Vec<ProfileValueDto>, Box<dyn Error>> {
-    let mut values = Vec::new();
-    for selected in selection.profiles().values() {
-        for (dimension, value) in selected.values() {
-            values.push(ProfileValueDto::from_parts(
-                selected.id(),
-                selected.revision(),
-                dimension,
-                value.as_ref().ok_or("unknown selected profile value")?,
-            ));
-        }
-    }
-    values.sort_unstable();
-    Ok(values)
 }
 
 struct StagedResult<'a> {
@@ -1951,6 +1934,39 @@ JSON
             persisted.producer,
             "producer://local/eqm/v1-development-dirty"
         );
+        let order = fs::read(root.join("apps/execution-order"))?;
+        let ParseOutcome::Run(check) = parse([
+            "check",
+            "--unit",
+            "account.create.signup.identifier",
+            "--target",
+            "android",
+            "--format",
+            "json",
+            "--no-progress",
+        ])?
+        else {
+            return Err("check fixture request".into());
+        };
+        let checked = super::super::check::execute(check, root)?;
+        assert!(
+            checked.payload.json["result"]["findings"]
+                .as_array()
+                .ok_or("check findings")?
+                .iter()
+                .any(|finding| finding["evidence"] == persisted.result_digest
+                    && finding["status"] == "failed")
+        );
+        assert!(
+            checked.payload.json["diagnostics"]
+                .as_array()
+                .ok_or("check diagnostics")?
+                .iter()
+                .any(|diagnostic| diagnostic["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("Insufficient")))
+        );
+        assert_eq!(fs::read(root.join("apps/execution-order"))?, order);
         let budget = NonZeroUsize::new(4096).ok_or("fixture recovery budget")?;
         let recovery_limits = IndexRebuildLimits {
             rows: budget,

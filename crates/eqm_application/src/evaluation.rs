@@ -53,6 +53,10 @@ pub use replay::{
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use snapshot::{DecisionSnapshot, DecisionSnapshotError, evaluate_decision_snapshot};
+mod stored_development;
+pub use stored_development::{
+    StoredDevelopmentEvaluation, evaluate_stored_development, local_acquisition_profiles,
+};
 
 use eqm_domain::{EvidenceResult, EvidenceSpecId, SelectorText, UtcInstant};
 use eqm_engine::{

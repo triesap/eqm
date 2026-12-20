@@ -42,14 +42,14 @@ pub use normalized::{
 };
 pub use persistence::{
     EvidenceWriteError, EvidenceWriteOutcome, persist_evidence_result,
-    persist_evidence_result_cancellable, validate_published_result,
+    persist_evidence_result_cancellable, read_published_result_bounded, validate_published_result,
     validate_published_result_bounded,
 };
 pub use reconciliation::{InventoryExposureInput, reconcile_inventory_exposure};
 pub use redaction::{OutputRedaction, OutputRedactionError};
 pub use resolution::{
     ResolvedProgram, ResolvedRunner, RunnerResolutionAuthority, RunnerResolutionError,
-    resolve_runner,
+    observed_local_runner_identity, resolve_runner,
 };
 pub use scheduling::{AcquisitionScheduler, ScheduleError, ScheduledJob, ScheduledOutcome};
 pub use substitution::{InvocationBindings, SubstitutionError, substitute_argv};

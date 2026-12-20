@@ -136,6 +136,29 @@ impl ResolvedRunner {
     }
 }
 
+/// Measures the identity used by an ordinary local repository runner.
+/// The observed program bytes are supplied by the read-only caller, and the
+/// identity does not authorize running the program.
+#[must_use]
+pub fn observed_local_runner_identity(
+    definition: &RunnerDefinition,
+    program_digest: Sha256Digest,
+) -> Option<eqm_domain::RunnerDigest> {
+    let RunnerProgram::Repository(path) = definition.program() else {
+        return None;
+    };
+    if definition.backend() != RunnerBackend::Local || !definition.guarantees().is_empty() {
+        return None;
+    }
+    let program = ResolvedProgram::Repository {
+        path: path.clone(),
+        digest: program_digest,
+    };
+    canonical_runner_identity_v2(definition, &program, &BTreeSet::new())
+        .ok()
+        .map(|identity| identity.digest())
+}
+
 /// Resolves a typed definition against exact operator and host authority.
 pub fn resolve_runner(
     definition: &RunnerDefinition,

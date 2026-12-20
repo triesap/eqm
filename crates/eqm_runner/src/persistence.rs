@@ -57,6 +57,15 @@ pub fn validate_published_result_bounded(
     expected: Sha256Digest,
     remaining: &mut usize,
 ) -> Result<(), EvidenceWriteError> {
+    read_published_result_bounded(repository_root, expected, remaining).map(drop)
+}
+
+/// Reopens the exact checked local publication within a shared read budget.
+pub fn read_published_result_bounded(
+    repository_root: &Path,
+    expected: Sha256Digest,
+    remaining: &mut usize,
+) -> Result<EvidenceResultDto, EvidenceWriteError> {
     let rendered = expected.to_string();
     let hex = rendered
         .strip_prefix("sha256:")
@@ -68,11 +77,11 @@ pub fn validate_published_result_bounded(
             eqm_manifest::confined::ConfinedReadError::TooLarge => EvidenceWriteError::TooLarge,
             _ => EvidenceWriteError::UnsafeDestination,
         })?;
-    let (_, actual) = validate_evidence_result_bytes(&bytes)?;
+    let (result, actual) = validate_evidence_result_bytes(&bytes)?;
     if actual != expected {
         return Err(EvidenceWriteError::DigestMismatch);
     }
-    Ok(())
+    Ok(result)
 }
 
 fn persist_result(

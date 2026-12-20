@@ -438,7 +438,11 @@ replay lifecycle. EQM-P09 closes for the local application scope. See the
 S144 qualified CLI obligation queries through one application-owned
 development scope preparation. See the [S144 report](reports/S144.md).
 
-There are 144 numbered local acceptances. S145–S211 remain (67 steps). The owner approved the two real product
+S145 qualified read-only development checks over recorded local evidence,
+with explicit outcome, freshness, trust, and scope results. See the
+[S145 report](reports/S145.md).
+
+There are 145 numbered local acceptances. S146–S211 remain (66 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

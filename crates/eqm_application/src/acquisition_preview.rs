@@ -232,7 +232,7 @@ fn unused_output(root: &Path, relative: &str) -> bool {
     false
 }
 
-fn digest_executable(
+pub(crate) fn digest_executable(
     root: &Path,
     relative: &str,
     remaining_bytes: &mut usize,
