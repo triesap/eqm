@@ -57,6 +57,13 @@ values, publish placeholder schemas or claim S015 complete before its checks.
 
 **Remaining inputs:** Authorized identities, issuers, builders, roots, signer providers and operator configuration.
 
+**Activation evidence:** Identify the approved operator and verifier instance,
+exact evaluator and verifier artifacts, scoped signer grants, builder and
+subject expectations, trust roots, revocation source and freshness limits.
+Retain live positive and refusal results against the admitted environment.
+The [offline rotation rehearsal](../runbooks/TRUST_OPERATIONS.md#rotation-or-trust-change)
+qualifies the fixture configuration and leaves this gate open.
+
 **Resolution:** Implement real reviewed verification with synthetic test-only material; real authority remains independent and unconfigured until supplied. Record concrete evidence at the owning step; do not re-request settled direction.
 
 **Safe behavior:** Production trust/enforcement remains unconfigured and non-authorizing; never synthesize SignedCi.
@@ -192,6 +199,13 @@ libsqlite3-sys 0.41.0. It records the durability and checkpoint policy.
 **Approved direction:** Keep implementation/local/platform/operational status separate; require independent shadow review and explicit final activation disposition.
 
 **Remaining inputs:** Named semantics/trust/runner/storage/platform/release owners, actual access and sign-off evidence.
+
+**Activation evidence:** Retain the environment's named owners and access
+boundaries, independent shadow comparison and sign-off, the exact
+activation disposition, and the designated revocation and recovery
+authority. The [trust runbook](../runbooks/TRUST_OPERATIONS.md#initial-activation)
+defines the rehearsal and required records. Operational activation remains
+pending the actual owner and environment evidence.
 
 **Resolution:** Keep implementation/local/platform/operational status separate; require independent shadow review and explicit final activation disposition. Record concrete evidence at the owning step; do not re-request settled direction.
 

@@ -981,6 +981,109 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 ))
     );
 
+    // Rehearse activation of newly pinned material without changing the archived context.
+    let revoked = serde_json::to_vec(&serde_json::json!({
+        "trustRoot": root_digest.to_string(),
+        "signer": grant.credential_digest().to_string(),
+        "revoked": true,
+    }))?;
+    let revoked_digest = Sha256Digest::hash_content(&revoked);
+    let mut rotated_policy = policy.clone();
+    rotated_policy.required_material.remove(&revocation_digest);
+    rotated_policy
+        .required_material
+        .insert(revoked_digest, VerificationMaterialRole::Revocation);
+    let rotated_eligibility = rotated_policy
+        .eligibility
+        .as_mut()
+        .ok_or("fixture eligibility")?;
+    rotated_eligibility
+        .material_validity
+        .remove(&revocation_digest);
+    rotated_eligibility
+        .material_validity
+        .insert(revoked_digest, validity);
+    let rotated_pin = rotated_policy.digest()?;
+    assert_ne!(rotated_pin, policy.digest()?);
+    let rotated_provider = MeasuredProvider {
+        configuration: configured_baseline::configuration_with_pins(
+            authority_request,
+            &provider.material,
+            configured_baseline::evaluator_identity()?,
+            rotated_pin,
+        )?,
+        material: provider.material.clone(),
+        observation: provider.observation.clone(),
+        verifier: Some(&adapter),
+    };
+    let rotated_prepared = prepare_protected_obligations(
+        graph,
+        authority_request.mode,
+        &input,
+        Some(&rotated_provider),
+        Some(release_context),
+    )?;
+    let rotated_selection = prepare_expected_selections(graph, &rotated_prepared, None)?;
+    let rotated_identities = prepare_obligation_identities(graph, &rotated_selection)?;
+    let rotated_binding = VerificationBinding {
+        trust_configuration: rotated_pin,
+        evaluated_at: archived_at,
+        obligation: rotated_identities
+            .identities()
+            .get(coordinate)
+            .ok_or("rotated fixture obligation")?
+            .digest(),
+        ..binding.clone()
+    };
+    let rotated_coordinates = VerificationCoordinates {
+        preparation: &rotated_prepared,
+        identities: &rotated_identities,
+        binding: &rotated_binding,
+        ..coordinates
+    };
+    let stale_material =
+        VerificationRequest::new(originals(), rotated_coordinates, &rotated_policy)?
+            .with_signer_authorization(&grant)?;
+    let stale_material = verify_protected_input(&stale_material, &adapter, archived_at)?;
+    assert!(
+        stale_material
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::MissingDimension(
+                VerificationDimension::Revocation
+            ))
+    );
+    let revoked_request = VerificationRequest::new(
+        VerificationOriginals {
+            material: material_originals(bundle, root, root_digest, &revoked),
+            ..originals()
+        },
+        rotated_coordinates,
+        &rotated_policy,
+    )?
+    .with_signer_authorization(&grant)?;
+    let revoked_report = verify_protected_input(&revoked_request, &adapter, archived_at)?;
+    let revoked_reasons = revoked_report.assessment().reasons();
+    for dimension in [
+        VerificationDimension::Signature,
+        VerificationDimension::Identity,
+        VerificationDimension::Issuer,
+        VerificationDimension::SignerAuthority,
+        VerificationDimension::TemporalEligibility,
+    ] {
+        assert!(!revoked_reasons.contains(&VerificationReason::MissingDimension(dimension)));
+        assert!(!revoked_reasons.contains(&VerificationReason::RejectedDimension(dimension)));
+    }
+    assert!(
+        revoked_reasons.contains(&VerificationReason::RejectedDimension(
+            VerificationDimension::Revocation
+        ))
+    );
+    assert_eq!(revoked_report.effective_trust(), None);
+    let historical_after_rotation = verify_historical_input(archived_request()?, &adapter)?;
+    assert_eq!(historical_after_rotation.request(), archived.request());
+    assert_eq!(historical_after_rotation.reasons(), archived.reasons());
+
     let mut missing_revocation = originals();
     missing_revocation.material.remove(&revocation_digest);
     let pending_material = VerificationRequest::new(missing_revocation, coordinates, &policy)?

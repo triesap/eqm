@@ -38,6 +38,14 @@ repository, target, source commit, build, artifact, profile, schema, and digest,
 and its configured signature profile must verify. Replay, subject substitution,
 signature tampering, and immutable-result collision are rejected.
 
+Current verification uses the active operator configuration, its registered
+verifier, the exact original and supporting material, and the evaluation
+instant captured for the operation. Archived replay uses the recorded
+context and produces an audit result. It supplies no current eligibility.
+See the [trust operations runbook](eqm_product_v1/runbooks/TRUST_OPERATIONS.md)
+for the validated offline fixture and the activation, rotation and
+revocation procedures.
+
 Inventory completeness is equally important. Only complete, current, trusted
 inventory can prove that a product unit is absent. Partial or missing inventory
 produces unknown.

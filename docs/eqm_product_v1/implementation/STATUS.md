@@ -394,7 +394,11 @@ S130 qualified offline verification refusals, declared attempt admission,
 and native receipt isolation across originals and evaluator contexts. See the
 [S130 report](reports/S130.md).
 
-There are 130 numbered local acceptances. S131–S211 remain (81 steps). The owner approved the two real product
+S131 rehearsed trust-material rotation and closed EQM-P08 in its local
+scope. Q04 and Q15 still govern live activation. See the
+[S131 report](reports/S131.md).
+
+There are 131 numbered local acceptances. S132–S211 remain (80 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

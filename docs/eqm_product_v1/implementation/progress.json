@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S131",
+ "next_step": "S132",
  "implementation": "in_progress",
- "local_verification": "S130 accepted. Native macOS arm64 offline verification acceptance, declared attempt checks, isolated original and evaluator receipts, full standard gate and independent review passed. 130 numbered steps accepted.",
+ "local_verification": "S131 and EQM-P08 accepted. Native macOS arm64 typed fixture and pinned revocation rotation, historical replay, security matrix, full standard gate and independent review passed. 131 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2782,7 +2782,7 @@
   {
    "id": "S130",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "dd3e7359b0b06b6601f78af031932b6e89a1f5fd",
    "report": "implementation/reports/S130.md",
    "verification": ["genuine staging signature and pinned configuration exercised with signer, issuer, builder, subject, material and time controls", "admission refuses undeclared attempts; native checked receipts reject import across different originals and replay across evaluators", "native owning checks, standard workspace gate, package structure and independent source and evidence review passed"],
    "baseline_exceptions": [],
@@ -2790,11 +2790,12 @@
   },
   {
    "id": "S131",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S131.md",
+   "verification": ["validated offline typed configuration and documented activation, rotation, revocation, current and historical procedures", "rotated pins leave old material unresolved and reject the revoked fixture credential while preserving historical replay", "native workspace tests, full standard gate, 22 named security cases, package structure and independent EQM-P08 local exit review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S132",
@@ -3760,7 +3761,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S130 accepted. S131 pending.",
+ "planning_status": "DEV-037 product scope approved. S131 and EQM-P08 accepted. S132 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3777,7 +3778,7 @@
   "scope": "All 64 requirements and acceptance cases, F01-F20, RA01-RA21, the ordered 15-cycle sequence and DEV-001.",
   "limits": "Approval settles recommended direction; it does not supply undisclosed product repositories, business policies, operational identities or access. Optional embedding remains inactive; publication/deployment and live enforcement remain separately authorized."
  },
- "next_cycle": "EQM-P08",
+ "next_cycle": "EQM-P09",
  "active_step": null,
  "cycles": [
   {
@@ -3857,19 +3858,20 @@
    "id": "EQM-P08",
    "first_step": "S116",
    "last_step": "S131",
-   "status": "in_progress",
-   "completed_steps": 15,
+   "status": "complete",
+   "completed_steps": 16,
    "total_steps": 16,
-   "accepted_steps": 15,
-   "next_step": "S131"
+   "accepted_steps": 16
   },
   {
    "id": "EQM-P09",
    "first_step": "S132",
    "last_step": "S143",
-   "status": "pending",
+   "status": "in_progress",
    "completed_steps": 0,
-   "total_steps": 12
+   "total_steps": 12,
+   "accepted_steps": 0,
+   "next_step": "S132"
   },
   {
    "id": "EQM-P10",
@@ -4134,7 +4136,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S131",
+ "next_checkpoint": "S132",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5238,7 +5240,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S131",
+ "first_unfinished_original_step": "S132",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",
