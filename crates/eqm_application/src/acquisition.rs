@@ -10,6 +10,7 @@ use eqm_domain::{
     AdapterDefinition, CampaignId, PlanId, RunId, RunnerBackend, RunnerLimits, Sha256Digest,
 };
 use eqm_protocol::{AcquisitionPreviewDto, AdapterRequestDto, AdapterResponseDto};
+pub use eqm_runner::{AcquisitionScheduler, ScheduleError, ScheduledJob, ScheduledOutcome};
 use eqm_runner::{
     AdapterExecutionAuthority, AdapterInvocationError, CancellationToken, ContainerAuthority,
     ContainerError, ContainerPlan, EvidenceWriteError, EvidenceWriteOutcome, ExecutionReport,

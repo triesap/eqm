@@ -13,6 +13,7 @@ mod persistence;
 mod process;
 mod reconciliation;
 mod resolution;
+mod scheduling;
 mod substitution;
 mod worker_roots;
 
@@ -48,6 +49,7 @@ pub use resolution::{
     ResolvedProgram, ResolvedRunner, RunnerResolutionAuthority, RunnerResolutionError,
     resolve_runner,
 };
+pub use scheduling::{AcquisitionScheduler, ScheduleError, ScheduledJob, ScheduledOutcome};
 pub use substitution::{InvocationBindings, SubstitutionError, substitute_argv};
 pub use worker_roots::{
     VerifiedWorkerRoots, WorkerRootAuthority, WorkerRootError, capture_worker_source_digest,

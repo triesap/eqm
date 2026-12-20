@@ -112,6 +112,15 @@ reject literal secret values in the normalized evidence payload or attachments.
 
 Bound parser bytes/depth, graph/fragment expansion, profile combinations, candidate evidence, attachment sizes, queue lengths, worker concurrency and requests. Exact budgets are configured and benchmarked; this conversation did not approve arbitrary numeric values. Limits must fail explicitly and non-authorizing, never silently truncate the required universe. Preserve deterministic ordering under bounded concurrency.
 
+An acquisition supervisor shares one scheduler across its plans. The scheduler
+admits complete batches under the configured queue capacity and checks the
+requested concurrency and canonical resource identities before dispatch. A
+worker holds its exclusive leases through cleanup. Results retain input order,
+including work cancelled in the queue. Supervisor failure closes admission and
+signals every owned plan, and shutdown waits for the plans' workers to return.
+Device ownership shared across independently running supervisors requires a
+common host lease authority.
+
 ## MCP and consumer transport (R47)
 
 MCP is read-only by default and reads prepared snapshots. Text/descriptions/logs/attachments remain untrusted data and cannot become instructions, runner approval, signer selection or waiver authority. Use private stdio or restricted authenticated IPC; do not add an unauthenticated localhost HTTP daemon by default. Bound requests/responses and show pagination/truncation truthfully. Mutating/executing/signing capabilities need separate explicit authorization and must not be inferred from read permissions.

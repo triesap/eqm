@@ -3,8 +3,8 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use eqm_application::acquisition::{
-    AcquisitionBackend, AcquisitionError, BackendExecutionError, ContainerExecutor,
-    dispatch_acquisition,
+    AcquisitionBackend, AcquisitionError, AcquisitionScheduler, BackendExecutionError,
+    ContainerExecutor, ScheduledJob, ScheduledOutcome, dispatch_acquisition,
 };
 use eqm_domain::{
     DurationMillis, Extensions, PositiveCount, RepositoryIdentity, Revision, RunnerBackend,
@@ -20,6 +20,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 fn locked_runner(
@@ -62,6 +63,50 @@ fn locked_runner(
             maximum_concurrency: PositiveCount::ONE,
         },
     )?)
+}
+
+#[test]
+fn scheduled_native_work_uses_the_authorized_dispatcher() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let path = PathBuf::from("/usr/bin/true");
+    let digest = Sha256Digest::hash_content(&fs::read(&path)?);
+    let identity = "https://fixtures.example/test/program".parse()?;
+    let runner = locked_runner(RunnerBackend::Local, &identity, digest, &BTreeSet::new())?;
+    let approved = LockedLocalProgram {
+        identity,
+        digest,
+        path,
+    };
+    let bindings = InvocationBindings::new(root.clone(), "{}", root.join("result.json"))?;
+    let resource = Sha256Digest::hash_content(b"disposable native execution resource");
+    let one = NonZeroUsize::MIN;
+    let cancellation = CancellationToken::default();
+    let scheduler = AcquisitionScheduler::new(one, one, BTreeSet::from([resource]));
+    let job = ScheduledJob {
+        resources: BTreeSet::from([resource]),
+        input: (&runner, &bindings),
+    };
+    let results = scheduler.run(&[job], one, &cancellation, |(runner, bindings), token| {
+        let context = LocalExecutionContext {
+            workspace_root: root.clone(),
+            trusted_path: "".into(),
+            secrets: BTreeMap::new(),
+            cancellation: token.clone(),
+        };
+        dispatch_acquisition(
+            runner,
+            bindings,
+            AcquisitionBackend::Local {
+                context: &context,
+                locked_program: Some(&approved),
+            },
+        )
+    })?;
+    assert!(
+        matches!(results.as_slice(), [ScheduledOutcome::Finished(Ok(report))] if report.outcome == ExecutionOutcome::Succeeded)
+    );
+    Ok(())
 }
 
 #[test]
