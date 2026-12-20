@@ -91,9 +91,6 @@ fn execute_authorized(
     }
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
-    let (selection, obligations) =
-        evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)?;
-    let selected_profiles = local_acquisition_profiles(&selection)?;
     let graph = session.finalized().graph();
     if dry_run {
         if let Some(unit) = &unit
@@ -107,6 +104,9 @@ fn execute_authorized(
             return Err("verify selected an unknown target".into());
         }
     }
+    let (selection, obligations) =
+        evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)?;
+    let selected_profiles = local_acquisition_profiles(&selection)?;
     let mut plan = Vec::new();
     for binding in graph.bindings().values().filter(|binding| {
         unit.as_deref()
@@ -120,6 +120,9 @@ fn execute_authorized(
             .values()
             .filter(|specification| specification.runner().is_some())
         {
+            if dry_run && plan.len() == MAX_PREVIEW_INVOCATIONS {
+                return Err("acquisition preview exceeds the invocation limit".into());
+            }
             plan.push((binding, specification));
         }
     }
@@ -141,12 +144,15 @@ fn execute_authorized(
     if dry_run {
         let preview = prepare_preview(&session, &plan, context_digest, offline)?;
         let exit_code = u8::from(!preview.unresolved.is_empty());
-        let display = crate::renderer::bounded_human_json(
-            &preview,
-            "",
-            format,
-            eqm_protocol::MAX_REPORT_JSON_BYTES,
-        )?;
+        let heading = if preview.invocations.is_empty() && preview.unresolved.is_empty() {
+            "Verification dry run\nNo invocations selected\n".to_owned()
+        } else {
+            format!(
+                "Verification dry run\nResolved invocations {}\nUnresolved invocations {}\n",
+                preview.invocations.len(),
+                preview.unresolved.len()
+            )
+        };
         let result = VerifyResultDto {
             kind: CommandIdentity::Verify,
             selection: plan
@@ -164,7 +170,12 @@ fn execute_authorized(
             exit_code,
             evaluation::scope_diagnostics(&obligations)?,
         )?;
-        report.payload.human = display;
+        report.payload.human = crate::renderer::bounded_human_json(
+            &report.payload.json,
+            &heading,
+            format,
+            eqm_protocol::MAX_REPORT_JSON_BYTES,
+        )?;
         return Ok(report);
     }
     if plan.is_empty() || cancellation.is_cancelled() {
@@ -597,15 +608,17 @@ fn prepare_preview(
         })();
         match resolved {
             Ok(invocation) => {
-                remaining_payload = remaining_payload
-                    .checked_sub(serde_json::to_vec(&invocation)?.len())
-                    .ok_or("acquisition preview exceeds the plan byte limit")?;
+                charge_preview_bytes(&mut remaining_payload, &invocation)?;
                 invocations.push(invocation);
             }
-            Err(error) => unresolved.push(PlanResolutionErrorDto {
-                selection: format!("{}:{}", binding.id(), specification.id()),
-                reason: error.to_string(),
-            }),
+            Err(error) => {
+                let failure = PlanResolutionErrorDto {
+                    selection: format!("{}:{}", binding.id(), specification.id()),
+                    reason: error.to_string(),
+                };
+                charge_preview_bytes(&mut remaining_payload, &failure)?;
+                unresolved.push(failure);
+            }
         }
     }
     Ok(AcquisitionPreviewDto::new(
@@ -614,6 +627,18 @@ fn prepare_preview(
         invocations,
         unresolved,
     )?)
+}
+
+fn charge_preview_bytes(
+    remaining: &mut usize,
+    record: &impl serde::Serialize,
+) -> Result<(), eqm_protocol::BoundedJsonError> {
+    let available = remaining
+        .checked_sub(1)
+        .ok_or(eqm_protocol::BoundedJsonError::LimitExceeded)?;
+    let size = eqm_protocol::to_bounded_json(record, available)?.len();
+    *remaining = available - size;
+    Ok(())
 }
 
 fn evidence_value(
@@ -920,6 +945,18 @@ mod tests {
                 .is_some_and(|path| path.ends_with("/result.json"))
         );
         assert!(plan["plan_digest"].as_str().is_some());
+        let ParseOutcome::Run(human) = parse(["verify", "--dry-run", "--no-progress"])? else {
+            return Err("human dry-run fixture request".into());
+        };
+        let human = execute(human, root)?.payload.human;
+        let human_json = human
+            .strip_prefix(
+                "Verification dry run\nResolved invocations 2\nUnresolved invocations 0\n",
+            )
+            .ok_or("human preview heading")?;
+        let human: serde_json::Value = serde_json::from_str(human_json)?;
+        assert_eq!(human["result"], execution.payload.json["result"]);
+        assert_eq!(human["diagnostics"], execution.payload.json["diagnostics"]);
         assert!(!root.join(".eqm").exists());
         assert!(!root.join("apps/android/launched").exists());
 
@@ -1002,7 +1039,14 @@ mod tests {
             ("--target", "verify selected an unknown target"),
             ("--unit", "verify selected an unknown unit"),
         ] {
-            let ParseOutcome::Run(unknown) = parse(["verify", "--dry-run", option, "unknown"])?
+            let ParseOutcome::Run(unknown) = parse([
+                "--policy",
+                "policy.unknown",
+                "verify",
+                "--dry-run",
+                option,
+                "unknown",
+            ])?
             else {
                 return Err("unexpected help".into());
             };
@@ -1025,6 +1069,12 @@ mod tests {
             serde_json::json!([])
         );
         assert!(empty.payload.json["result"]["plan"]["plan_digest"].is_string());
+        assert!(
+            empty
+                .payload
+                .human
+                .starts_with("Verification dry run\nNo invocations selected\n")
+        );
 
         let ParseOutcome::Run(affected) = parse([
             "--baseline",
@@ -1045,6 +1095,29 @@ mod tests {
             )
         );
         assert!(!repository.path().join(".eqm").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_budget_counts_unresolved_rows_and_their_framing() -> Result<(), Box<dyn Error>> {
+        let failure = PlanResolutionErrorDto {
+            selection: "binding.fixture:case".to_owned(),
+            reason: "fixture program is unavailable".to_owned(),
+        };
+        let needed = serde_json::to_vec(&failure)?.len() + 1;
+        let mut remaining = needed;
+        charge_preview_bytes(&mut remaining, &failure)?;
+        assert_eq!(remaining, 0);
+        assert!(matches!(
+            charge_preview_bytes(&mut remaining, &failure),
+            Err(eqm_protocol::BoundedJsonError::LimitExceeded)
+        ));
+        let mut insufficient = needed - 1;
+        assert!(matches!(
+            charge_preview_bytes(&mut insufficient, &failure),
+            Err(eqm_protocol::BoundedJsonError::LimitExceeded)
+        ));
+        assert_eq!(insufficient, needed - 1);
         Ok(())
     }
 
@@ -1077,12 +1150,33 @@ mod tests {
             repository_cwd.payload.json["result"]["plan"]["unresolved"][0]["reason"],
             "working directory is unavailable or outside its workspace path"
         );
+        let metadata_cwd = run(runner.replace("{target_root}", ".git"))?;
+        assert_eq!(metadata_cwd.exit_code, 1);
+        assert!(metadata_cwd.payload.json["result"]["plan"]["plan_digest"].is_null());
+        assert_eq!(
+            metadata_cwd.payload.json["result"]["plan"]["unresolved"][0]["reason"],
+            "working directory is unavailable or outside its workspace path"
+        );
         let result_cwd = run(runner.replace("{target_root}", "{result_path}"))?;
         assert_eq!(result_cwd.exit_code, 0);
         assert_eq!(
             result_cwd.payload.json["result"]["plan"]["invocations"][0]["cwd"],
             destination
         );
+
+        let duplicate_selector = run(runner.replace(
+            "\"{selector_json}\"",
+            "\"{selector_json}\", \"{selector_json}\"",
+        ))?;
+        assert_eq!(duplicate_selector.exit_code, 1);
+        let unresolved = &duplicate_selector.payload.json["result"]["plan"];
+        assert_eq!(unresolved["invocations"], serde_json::json!([]));
+        assert!(unresolved["plan_digest"].is_null());
+        assert_eq!(
+            unresolved["unresolved"][0]["reason"],
+            "selector or typed arguments cannot be resolved"
+        );
+        assert!(!root.join(".eqm").exists());
 
         let container = run(runner.replace("backend = \"local\"", "backend = \"container\""))?;
         assert_eq!(container.exit_code, 1);
@@ -1288,6 +1382,13 @@ JSON
         let preview_json = std::str::from_utf8(rendered.bytes())?;
         assert!(preview_json.contains(reference.as_str()));
         assert!(!preview_json.contains(CREDENTIAL));
+        let mut human_request = parsed(true)?;
+        human_request.global.format = crate::cli::OutputFormat::Human;
+        let human = execute_with_host(human_request, root, Some(&host), None, Some(&provider))?;
+        assert_eq!(human.exit_code, 0);
+        assert!(human.payload.human.contains(reference.as_str()));
+        assert!(!human.payload.human.contains(CREDENTIAL));
+        assert_eq!(provider.calls.get(), 0);
         let denied = |host: &LocalHostPolicy,
                       approval: Option<&LocalPlanApproval>,
                       provider: Option<&dyn HostSecretProvider>,

@@ -204,7 +204,7 @@ impl LocalHostPolicy {
     }
 }
 
-fn reserved_worker_input(path: &RepoPath) -> bool {
+pub(crate) fn reserved_worker_input(path: &RepoPath) -> bool {
     path.as_str()
         .split('/')
         .any(|part| part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case(".eqm"))

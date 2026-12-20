@@ -91,10 +91,14 @@ pub fn preview_invocation(
         .canonicalize()
         .map_err(|_| AcquisitionPreviewError::UnresolvedPath)?;
     let target_root = input.target_root.as_str();
-    let executable = match input.runner.program() {
-        RunnerProgram::Repository(path) => path.as_str(),
+    let program = match input.runner.program() {
+        RunnerProgram::Repository(path) => path,
         RunnerProgram::Locked { .. } => return Err(AcquisitionPreviewError::UnresolvedExecutable),
     };
+    if crate::host_execution::reserved_worker_input(program) {
+        return Err(AcquisitionPreviewError::UnresolvedExecutable);
+    }
+    let executable = program.as_str();
     if input.offline || !crate::host_execution::supports_native_local(input.runner) {
         return Err(AcquisitionPreviewError::UnavailableBackend);
     }
@@ -113,13 +117,17 @@ pub fn preview_invocation(
     if !unused_output(&root, &result_path) {
         return Err(AcquisitionPreviewError::UnavailableOutput);
     }
-    if !exact_path(&root, target_root).is_some_and(|path| path.is_dir()) {
+    if crate::host_execution::reserved_worker_input(input.target_root)
+        || !exact_path(&root, target_root).is_some_and(|path| path.is_dir())
+    {
         return Err(AcquisitionPreviewError::UnresolvedPath);
     }
     let cwd = match input.runner.cwd() {
         WorkingDirectoryTemplate::TargetRoot => target_root,
         WorkingDirectoryTemplate::Repository(path) => {
-            if !exact_path(&root, path.as_str()).is_some_and(|path| path.is_dir()) {
+            if crate::host_execution::reserved_worker_input(path)
+                || !exact_path(&root, path.as_str()).is_some_and(|path| path.is_dir())
+            {
                 return Err(AcquisitionPreviewError::UnresolvedPath);
             }
             path.as_str()
