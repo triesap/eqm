@@ -347,7 +347,6 @@ fn comparison_requires_the_same_cohort_and_observed_relational_rule() -> Result<
         finalized,
         &obligations,
         Some(BTreeMap::from([(key.clone(), vec![frozen.clone()])])),
-        None,
     )
     .map(|prepared| (prepared, frozen))?;
     let prepared = prepare_obligation_identities(finalized, &frozen.0)?;

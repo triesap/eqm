@@ -1,5 +1,8 @@
 //! S052 real shared preparation: exact claims versus provider-owned scope.
 
+#[path = "support/configured_baseline.rs"]
+mod configured_baseline;
+
 use eqm_application::{
     AuthorityError, AuthorityProvider, AuthorityRequest, ObligationPreparationError,
     PolicyReference, PolicySelectionRequest, PreparedSession, ProfileSelection, ProtectedAuthority,
@@ -118,7 +121,14 @@ impl AuthorityProvider for ScopeAuthority {
     ) -> Result<ProtectedAuthority<'_>, AuthorityError> {
         assert_eq!(request.mode, EvaluationMode::Release);
         self.calls.set(self.calls.get() + 1);
-        Ok(ProtectedAuthority::new(&self.graph, &self.bindings))
+        let material = eqm_application::authority::BaselineMaterial {
+            graph: &self.graph,
+            scope_bindings: &self.bindings,
+            selection: input().map_err(|_| AuthorityError::Invalid)?,
+            expected_selections: Default::default(),
+        };
+        let configuration = configured_baseline::configuration(*request, &material)?;
+        Ok(ProtectedAuthority::new(configuration, material))
     }
 }
 
@@ -338,12 +348,7 @@ fn invalid_or_empty_protected_map_cannot_create_implicit_scene_authority()
     .ok_or("bad authority map admitted")?;
     assert!(matches!(
         rejected,
-        ProtectedPreparationError::Preparation(ObligationPreparationError::Obligations(
-            ObligationError::InvalidScopeBinding {
-                reason: ScopeBindingFailure::UnknownScenario,
-                ..
-            }
-        ))
+        ProtectedPreparationError::Authority(AuthorityError::Invalid)
     ));
     assert_eq!(invalid.calls.get(), 1);
     let empty = ScopeAuthority {

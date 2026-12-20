@@ -1,9 +1,12 @@
 //! S053 actual preparation and evaluated-carrier guards over authored workspace.
+#[path = "support/configured_baseline.rs"]
+mod configured_baseline;
+
 use eqm_application::{
     AuthorityError, AuthorityProvider, AuthorityRequest, ExpectedSelectionPreparationError,
-    ExpectedSelectionProvider, PolicyReference, PolicySelectionRequest, PreparedSession,
-    ProfileSelection, ProtectedAuthority, SessionRequest, prepare, prepare_expected_selections,
-    prepare_obligations_from_request, prepare_protected_obligations,
+    PolicyReference, PolicySelectionRequest, PreparedSession, ProfileSelection, ProtectedAuthority,
+    SessionRequest, prepare, prepare_expected_selections, prepare_obligations_from_request,
+    prepare_protected_obligations,
 };
 use eqm_domain::*;
 use eqm_engine::{
@@ -153,7 +156,7 @@ fn missing_expected_case_cannot_be_hidden_by_passing_copies_or_ordinary_evaluati
     )?;
     let claims = map(&prepared, &session)?;
     let checked =
-        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()), None)?;
+        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()))?;
     let (key, manifests) = claims.first_key_value().ok_or("empty claims")?;
     let inputs = BTreeMap::from([(key.clone(), facts())]);
     let full = BTreeMap::from([(
@@ -200,7 +203,7 @@ fn exact_lineage_case_and_component_claims_are_not_interchangeable() -> Result<(
     )?;
     let claims = map(&prepared, &session)?;
     let checked =
-        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()), None)?;
+        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()))?;
     let (key, manifests) = claims.first_key_value().ok_or("empty")?;
     let positive = observations(&manifests[0], &["case.a", "case.b"])?;
     for axis in 0..8 {
@@ -247,7 +250,7 @@ fn exact_lineage_case_and_component_claims_are_not_interchangeable() -> Result<(
             false,
         )?;
         assert!(matches!(
-            prepare_expected_selections(session.finalized(), &prepared, Some(changed), None),
+            prepare_expected_selections(session.finalized(), &prepared, Some(changed)),
             Err(ExpectedSelectionPreparationError::Component)
         ));
     }
@@ -266,7 +269,7 @@ fn changed_expected_set_invalidates_private_carrier_and_missing_map_is_unknown()
     let claims = map(&prepared, &session)?;
     let (key, manifests) = claims.first_key_value().ok_or("empty")?;
     let checked =
-        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()), None)?;
+        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()))?;
     let evaluated = evaluate_required_facets_with_expected_selections(
         checked.universe(),
         BTreeMap::from([(key.clone(), facts())]),
@@ -284,13 +287,13 @@ fn changed_expected_set_invalidates_private_carrier_and_missing_map_is_unknown()
         vec![],
         false,
     )?;
-    let foreign = prepare_expected_selections(session.finalized(), &prepared, Some(changed), None)?;
+    let foreign = prepare_expected_selections(session.finalized(), &prepared, Some(changed))?;
     assert_ne!(checked.digests(), foreign.digests());
     assert_eq!(
         CompletePolicyResolution::new(foreign.universe().clone(), evaluated),
         Err(ConformanceError::ForeignEvaluationContext)
     );
-    let missing = prepare_expected_selections(session.finalized(), &prepared, None, None)?;
+    let missing = prepare_expected_selections(session.finalized(), &prepared, None)?;
     let evaluated =
         evaluate_required_facets(missing.universe(), BTreeMap::from([(key.clone(), facts())]))?;
     assert_eq!(
@@ -305,22 +308,158 @@ struct Provider<'a> {
     claims: ExpectedSelectionMap,
     calls: Cell<usize>,
 }
-impl AuthorityProvider for Provider<'_> {
+
+struct PinnedProvider<'a> {
+    configuration: eqm_application::authority::ProtectedAuthorityConfiguration,
+    material: eqm_application::authority::BaselineMaterial<'a>,
+}
+
+impl AuthorityProvider for PinnedProvider<'_> {
     fn load_authority(
         &self,
         _: &AuthorityRequest,
     ) -> Result<ProtectedAuthority<'_>, AuthorityError> {
-        Ok(ProtectedAuthority::new(self.graph, &self.scopes))
+        Ok(ProtectedAuthority::new(
+            self.configuration.clone(),
+            self.material.clone(),
+        ))
     }
 }
-impl ExpectedSelectionProvider for Provider<'_> {
-    fn load_expected_selections(
+
+#[test]
+fn operator_pin_binds_the_manifest_to_its_exact_obligation() -> Result<(), Box<dyn Error>> {
+    use eqm_application::authority::{BaselineMaterial, project_baseline_expectations};
+    use eqm_engine::AuthorityOrigin;
+
+    let (_root, session) = fixture_with(|root| {
+        let surface = root.join("eqm/contracts/auth.signup.identifier.toml");
+        let mut content = fs::read_to_string(&surface)?;
+        content.push_str(
+            r#"
+[[requirements]]
+id = "second_behavior"
+level = "required"
+scope = "each_target"
+statement = "The identifier choice remains available."
+facets = ["behavior"]
+"#,
+        );
+        fs::write(surface, content)?;
+        let participation = root.join("eqm/contracts/participation.signup.identifier.toml");
+        let content = fs::read_to_string(&participation)?
+            .replace(
+                "participation.signup.identifier",
+                "participation.signup.second_behavior",
+            )
+            .replace("#email_default", "#second_behavior");
+        fs::write(
+            participation.with_file_name("participation.signup.second_behavior.toml"),
+            content,
+        )?;
+        let binding = root.join("eqm/bindings/android.auth_signup.toml");
+        let content = fs::read_to_string(&binding)?.replace(
+            "requirements = [\"account.create.signup.identifier#email_default\"]",
+            "requirements = [\"account.create.signup.identifier#email_default\", \"account.create.signup.identifier#second_behavior\"]",
+        );
+        fs::write(binding, content)?;
+        Ok(())
+    })?;
+    let graph = session.finalized();
+    let selection = request()?;
+    let prepared =
+        prepare_obligations_from_request(graph, EvaluationMode::Development, &selection, None)?;
+    let android = ScopeSubject::Target(TargetId::new("android")?);
+    let find = |requirement| {
+        prepared
+            .universe()
+            .coordinates()
+            .iter()
+            .find(|key| key.requirement.local() == requirement && key.subject == android)
+            .cloned()
+            .ok_or("expected fixture coordinate")
+    };
+    let original = find("email_default")?;
+    let relocated = find("second_behavior")?;
+    let mut selections = map(&prepared, &session)?;
+    let manifests = selections.remove(&original).ok_or("fixture manifest")?;
+    let empty_scope = RequirementScenarioBindings::new(vec![])?;
+    let material = BaselineMaterial {
+        graph,
+        scope_bindings: &empty_scope,
+        selection,
+        expected_selections: BTreeMap::from([(original, manifests.clone())]),
+    };
+    let authority_request = AuthorityRequest::new(EvaluationMode::Release);
+    let origin = AuthorityOrigin::ProtectedBaseline;
+    let pin = project_baseline_expectations(authority_request, origin, &material)?;
+    let moved = BaselineMaterial {
+        expected_selections: BTreeMap::from([(relocated, manifests)]),
+        ..material.clone()
+    };
+    let changed = project_baseline_expectations(authority_request, origin, &moved)?;
+    assert_eq!(pin.evidence_selections, changed.evidence_selections);
+    assert_eq!(pin.scope, changed.scope);
+    assert_ne!(pin.authority, changed.authority);
+    let mut provider = PinnedProvider {
+        configuration: configured_baseline::configuration(authority_request, &material)?,
+        material,
+    };
+    for context in [b"first release".as_slice(), b"second release".as_slice()] {
+        let context = Sha256Digest::hash_content(context);
+        let scoped_request = authority_request.with_release_context(Some(context));
+        assert_eq!(
+            project_baseline_expectations(scoped_request, origin, &provider.material)?,
+            pin
+        );
+        let checked = prepare_protected_obligations(
+            graph,
+            EvaluationMode::Release,
+            &request()?,
+            Some(&provider),
+            Some(context),
+        )?;
+        let expected = prepare_expected_selections(graph, &checked, None)?;
+        assert_eq!(expected.digests().len(), 1);
+        assert_eq!(
+            expected
+                .digests()
+                .first_key_value()
+                .ok_or("bound coordinate")?
+                .0
+                .release_context,
+            Some(context)
+        );
+    }
+    provider.material = moved;
+    assert!(matches!(
+        prepare_protected_obligations(
+            graph,
+            EvaluationMode::Release,
+            &request()?,
+            Some(&provider),
+            None,
+        ),
+        Err(eqm_application::ProtectedPreparationError::Authority(
+            AuthorityError::Invalid
+        ))
+    ));
+    Ok(())
+}
+
+impl AuthorityProvider for Provider<'_> {
+    fn load_authority(
         &self,
-        request: &AuthorityRequest,
-    ) -> Result<ExpectedSelectionMap, AuthorityError> {
-        assert_eq!(request.mode, EvaluationMode::Release);
+        authority_request: &AuthorityRequest,
+    ) -> Result<ProtectedAuthority<'_>, AuthorityError> {
         self.calls.set(self.calls.get() + 1);
-        Ok(self.claims.clone())
+        let material = eqm_application::authority::BaselineMaterial {
+            graph: self.graph,
+            scope_bindings: &self.scopes,
+            selection: request().map_err(|_| AuthorityError::Invalid)?,
+            expected_selections: self.claims.clone(),
+        };
+        let configuration = configured_baseline::configuration(*authority_request, &material)?;
+        Ok(ProtectedAuthority::new(configuration, material))
     }
 }
 #[test]
@@ -348,26 +487,18 @@ fn protected_selection_loaded_once_omission_uses_authority_and_candidate_cannot_
         Some(&provider),
         None,
     )?;
-    let checked =
-        prepare_expected_selections(session.finalized(), &release, None, Some(&provider))?;
+    let checked = prepare_expected_selections(session.finalized(), &release, None)?;
     assert_eq!(provider.calls.get(), 1);
     assert_eq!(checked.digests().len(), 2);
     assert!(matches!(
-        prepare_expected_selections(
-            session.finalized(),
-            &release,
-            Some(BTreeMap::new()),
-            Some(&provider)
-        ),
+        prepare_expected_selections(session.finalized(), &release, Some(BTreeMap::new())),
         Err(ExpectedSelectionPreparationError::CandidateMismatch)
     ));
-    assert_eq!(provider.calls.get(), 2);
-    assert!(matches!(
-        prepare_expected_selections(session.finalized(), &release, None, None),
-        Err(ExpectedSelectionPreparationError::Authority(
-            AuthorityError::MissingProvider
-        ))
-    ));
+    assert_eq!(provider.calls.get(), 1);
+    assert_eq!(
+        prepare_expected_selections(session.finalized(), &release, None)?,
+        checked
+    );
     Ok(())
 }
 
@@ -406,7 +537,7 @@ fn caller_tag_cannot_substitute_for_verified_protected_graph() -> Result<(), Box
         None,
     )?;
     assert!(matches!(
-        prepare_expected_selections(session.finalized(), &raw, None, Some(&provider)),
+        prepare_expected_selections(session.finalized(), &raw, None),
         Err(ExpectedSelectionPreparationError::ProtectedGraph)
     ));
     assert_eq!(provider.calls.get(), 0);
@@ -417,9 +548,7 @@ fn caller_tag_cannot_substitute_for_verified_protected_graph() -> Result<(), Box
         Some(&provider),
         None,
     )?;
-    assert!(
-        prepare_expected_selections(session.finalized(), &protected, None, Some(&provider)).is_ok()
-    );
+    assert!(prepare_expected_selections(session.finalized(), &protected, None).is_ok());
     assert_eq!(provider.calls.get(), 1);
     Ok(())
 }
@@ -434,7 +563,7 @@ fn prior_unknown_coverage_cannot_become_waivable_missing() -> Result<(), Box<dyn
     )?;
     let claims = map(&prepared, &session)?;
     let checked =
-        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()), None)?;
+        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()))?;
     let (key, manifests) = claims.first_key_value().ok_or("empty")?;
     let mut input = facts();
     input.coverage = CoverageStatus::Unknown;
@@ -498,12 +627,7 @@ fn explicit_alternative_cannot_be_chosen_from_observed_passes() -> Result<(), Bo
         false,
     )?;
     assert!(matches!(
-        prepare_expected_selections(
-            session.finalized(),
-            &development,
-            Some(claims.clone()),
-            None
-        ),
+        prepare_expected_selections(session.finalized(), &development, Some(claims.clone())),
         Err(ExpectedSelectionPreparationError::UnprotectedAlternative)
     ));
     let provider = Provider {
@@ -519,8 +643,7 @@ fn explicit_alternative_cannot_be_chosen_from_observed_passes() -> Result<(), Bo
         Some(&provider),
         None,
     )?;
-    let checked =
-        prepare_expected_selections(session.finalized(), &prepared, None, Some(&provider))?;
+    let checked = prepare_expected_selections(session.finalized(), &prepared, None)?;
     let manifest = &provider.claims[&key][0];
     for (case, status) in [
         ("case.a", FacetStatus::Satisfied),
@@ -704,7 +827,7 @@ key = "identifier"
     )?;
     claims.insert(key.clone(), vec![first.clone(), second.clone()]);
     let checked =
-        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()), None)?;
+        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()))?;
     let mut full = observations(&first, &["case.a"])?;
     full.extend(observations(&second, &["case.b"])?);
     let evaluated = evaluate_required_facets_with_expected_selections(
@@ -734,7 +857,7 @@ key = "identifier"
     let mut duplicate_claims = claims.clone();
     duplicate_claims.insert(key.clone(), vec![first.clone(), repeated.clone()]);
     let duplicates =
-        prepare_expected_selections(session.finalized(), &prepared, Some(duplicate_claims), None)?;
+        prepare_expected_selections(session.finalized(), &prepared, Some(duplicate_claims))?;
     let mut copies = observations(&first, &["case.a", "case.a"])?;
     copies.extend(observations(&repeated, &["case.a"])?);
     let evaluated = evaluate_required_facets_with_expected_selections(
@@ -754,7 +877,7 @@ key = "identifier"
     )?;
     claims.insert(key, vec![first, inventory]);
     assert!(matches!(
-        prepare_expected_selections(session.finalized(), &prepared, Some(claims), None),
+        prepare_expected_selections(session.finalized(), &prepared, Some(claims)),
         Err(ExpectedSelectionPreparationError::Binding(
             eqm_engine::ExpectedSelectionBindingError::AmbiguousCountUnit
         ))
@@ -774,8 +897,7 @@ fn graph_scope_profile_and_exact_binding_revision_cannot_be_substituted()
     )?;
     let claims = map(&prepared, &session)?;
     assert!(
-        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone()), None)
-            .is_ok()
+        prepare_expected_selections(session.finalized(), &prepared, Some(claims.clone())).is_ok()
     );
     let android = TargetId::new("android")?;
     let key = claims
@@ -800,7 +922,7 @@ fn graph_scope_profile_and_exact_binding_revision_cannot_be_substituted()
     let mut swapped = claims.clone();
     swapped.insert(key.clone(), vec![foreign]);
     assert!(matches!(
-        prepare_expected_selections(session.finalized(), &prepared, Some(swapped), None),
+        prepare_expected_selections(session.finalized(), &prepared, Some(swapped)),
         Err(ExpectedSelectionPreparationError::Binding(
             eqm_engine::ExpectedSelectionBindingError::Specification
         ))
@@ -811,7 +933,7 @@ fn graph_scope_profile_and_exact_binding_revision_cannot_be_substituted()
     let members = changed.remove(&key).ok_or("missing")?;
     changed.insert(foreign_key, members);
     assert!(matches!(
-        prepare_expected_selections(session.finalized(), &prepared, Some(changed), None),
+        prepare_expected_selections(session.finalized(), &prepared, Some(changed)),
         Err(ExpectedSelectionPreparationError::Binding(
             eqm_engine::ExpectedSelectionBindingError::Coordinate
         ))
@@ -831,7 +953,7 @@ fn graph_scope_profile_and_exact_binding_revision_cannot_be_substituted()
         )?],
     );
     assert!(matches!(
-        prepare_expected_selections(session.finalized(), &prepared, Some(changed), None),
+        prepare_expected_selections(session.finalized(), &prepared, Some(changed)),
         Err(ExpectedSelectionPreparationError::Binding(
             eqm_engine::ExpectedSelectionBindingError::Specification
         ))
@@ -845,7 +967,7 @@ fn graph_scope_profile_and_exact_binding_revision_cannot_be_substituted()
         Ok(())
     })?;
     assert!(matches!(
-        prepare_expected_selections(foreign.finalized(), &prepared, Some(claims), None),
+        prepare_expected_selections(foreign.finalized(), &prepared, Some(claims)),
         Err(ExpectedSelectionPreparationError::Graph)
     ));
     Ok(())

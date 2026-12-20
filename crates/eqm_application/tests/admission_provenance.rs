@@ -1136,28 +1136,31 @@ fn complete_coordinates(
 }
 
 // Explicit test capability freezes alternatives before any evidence is read.
+#[path = "support/configured_baseline.rs"]
+mod configured_baseline;
+
 struct ObservationSelectionAuthority<'a> {
     graph: &'a eqm_engine::FinalizedWorkspaceGraph,
     scopes: eqm_domain::RequirementScenarioBindings,
+    selection: eqm_application::PolicySelectionRequest,
     selections: eqm_engine::ExpectedSelectionMap,
 }
 impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
     fn load_authority(
         &self,
-        _: &eqm_application::AuthorityRequest,
+        request: &eqm_application::AuthorityRequest,
     ) -> Result<eqm_application::ProtectedAuthority<'_>, eqm_application::AuthorityError> {
+        let material = eqm_application::authority::BaselineMaterial {
+            graph: self.graph,
+            scope_bindings: &self.scopes,
+            selection: self.selection.clone(),
+            expected_selections: self.selections.clone(),
+        };
+        let configuration = configured_baseline::configuration(*request, &material)?;
         Ok(eqm_application::ProtectedAuthority::new(
-            self.graph,
-            &self.scopes,
+            configuration,
+            material,
         ))
-    }
-}
-impl eqm_application::ExpectedSelectionProvider for ObservationSelectionAuthority<'_> {
-    fn load_expected_selections(
-        &self,
-        _: &eqm_application::AuthorityRequest,
-    ) -> Result<eqm_engine::ExpectedSelectionMap, eqm_application::AuthorityError> {
-        Ok(self.selections.clone())
     }
 }
 
@@ -1222,27 +1225,12 @@ fn prepared_coordinates_with_selection(
         )],
     );
     let protected = !alternatives.is_empty();
-    let authority = ObservationSelectionAuthority {
-        graph: session.finalized(),
-        scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
-        selections: BTreeMap::new(),
-    };
-    let prepared = if protected {
-        eqm_application::prepare_protected_obligations(
-            session.finalized(),
-            EvaluationMode::Release,
-            &request,
-            Some(&authority),
-            release_context,
-        )?
-    } else {
-        eqm_application::prepare_obligations_from_request(
-            session.finalized(),
-            EvaluationMode::Development,
-            &request,
-            release_context,
-        )?
-    };
+    let prepared = eqm_application::prepare_obligations_from_request(
+        session.finalized(),
+        EvaluationMode::Development,
+        &request,
+        release_context,
+    )?;
     let target = eqm_engine::ScopeSubject::Target(TargetId::new("android")?);
     let key = prepared
         .universe()
@@ -1290,18 +1278,27 @@ fn prepared_coordinates_with_selection(
         independent_principals,
     )?;
     let claims = BTreeMap::from([(key.clone(), vec![selected.clone()])]);
+    let mut baseline_key = key.clone();
+    baseline_key.release_context = None;
     let selection_authority = ObservationSelectionAuthority {
         graph: session.finalized(),
         scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
-        selections: claims.clone(),
+        selection: request.clone(),
+        selections: BTreeMap::from([(baseline_key, vec![selected.clone()])]),
     };
-    let expected = eqm_application::prepare_expected_selections(
-        session.finalized(),
-        &prepared,
-        Some(claims),
-        protected
-            .then_some(&selection_authority as &dyn eqm_application::ExpectedSelectionProvider),
-    )?;
+    let prepared = if protected {
+        eqm_application::prepare_protected_obligations(
+            session.finalized(),
+            EvaluationMode::Release,
+            &request,
+            Some(&selection_authority),
+            release_context,
+        )?
+    } else {
+        prepared
+    };
+    let expected =
+        eqm_application::prepare_expected_selections(session.finalized(), &prepared, Some(claims))?;
     let identities =
         eqm_application::prepare_obligation_identities(session.finalized(), &expected)?;
     Ok((identities, key, selected))
@@ -1660,7 +1657,6 @@ fn prepared_multi_source_identities(
         session.finalized(),
         &prepared,
         Some(BTreeMap::from([(key.clone(), manifests)])),
-        None,
     )?;
     Ok(eqm_application::prepare_obligation_identities(
         session.finalized(),
@@ -4055,11 +4051,6 @@ fn actual_protected_policy_strengthening_rejects_prior_revision_evidence()
         vec![],
         false,
     )?;
-    let scope_authority = ObservationSelectionAuthority {
-        graph,
-        scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
-        selections: BTreeMap::new(),
-    };
     let spec = EvidenceSpecId::new("identifier_behavior")?;
     let target = ScopeSubject::Target(TargetId::new("android")?);
     let prepare_fixture = |revision| {
@@ -4079,17 +4070,12 @@ fn actual_protected_policy_strengthening_rejects_prior_revision_evidence()
                 dimensions.clone(),
             )],
         );
-        let obligations = prepare_protected_obligations(
+        let obligations = eqm_application::prepare_obligations_from_request(
             graph,
-            EvaluationMode::Release,
+            EvaluationMode::Development,
             &request,
-            Some(&scope_authority),
             None,
         )?;
-        assert_eq!(
-            obligations.universe().authority_origin(),
-            AuthorityOrigin::ProtectedBaseline
-        );
         let coordinate = obligations
             .universe()
             .coordinates()
@@ -4104,11 +4090,22 @@ fn actual_protected_policy_strengthening_rejects_prior_revision_evidence()
         assert_eq!(coordinate.policy_revision, revision);
         let independent_selections = ObservationSelectionAuthority {
             graph,
-            scopes: scope_authority.scopes.clone(),
+            scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
+            selection: request.clone(),
             selections: BTreeMap::from([(coordinate.clone(), vec![selection_manifest.clone()])]),
         };
-        let frozen =
-            prepare_expected_selections(graph, &obligations, None, Some(&independent_selections))?;
+        let obligations = prepare_protected_obligations(
+            graph,
+            EvaluationMode::Release,
+            &request,
+            Some(&independent_selections),
+            None,
+        )?;
+        assert_eq!(
+            obligations.universe().authority_origin(),
+            AuthorityOrigin::ProtectedBaseline
+        );
+        let frozen = prepare_expected_selections(graph, &obligations, None)?;
         let identities = prepare_obligation_identities(graph, &frozen)?;
         let provenance = projections_for_selection(
             &session,

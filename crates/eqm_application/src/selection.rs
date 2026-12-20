@@ -9,7 +9,7 @@
 //! command, reselects a latest revision, reloads files, reads the clock, or
 //! executes a runner. Host verification stays a separate capability port.
 
-use crate::{AuthorityError, AuthorityProvider, AuthorityRequest};
+use crate::{AuthorityError, AuthorityProvider, AuthorityRequest, PreparedExpectedSelections};
 use eqm_domain::{
     DimensionId, PolicyId, ProfileId, RequirementScenarioBindings, Revision, Sha256Digest,
     SymbolicValueId, WorkspaceGraph,
@@ -35,6 +35,8 @@ pub enum ProtectedPreparationError {
     CandidateMismatch,
     /// Supplied candidate selection differs from the protected exact scope map.
     CandidateScopeMismatch,
+    /// Candidate policy or profile claims do not match the protected selection.
+    CandidateSelectionMismatch,
     /// Exact selection or obligation preparation failed.
     Preparation(ObligationPreparationError),
 }
@@ -54,6 +56,9 @@ impl Display for ProtectedPreparationError {
             Self::CandidateMismatch => {
                 formatter.write_str("candidate graph differs from protected authority")
             }
+            Self::CandidateSelectionMismatch => formatter.write_str(
+                "candidate policy or profile selection differs from protected authority",
+            ),
             Self::Preparation(error) => write!(formatter, "protected preparation failed: {error}"),
         }
     }
@@ -64,7 +69,10 @@ impl Error for ProtectedPreparationError {
         match self {
             Self::Authority(error) => Some(error),
             Self::Preparation(error) => Some(error),
-            Self::DevelopmentMode | Self::CandidateMismatch | Self::CandidateScopeMismatch => None,
+            Self::DevelopmentMode
+            | Self::CandidateMismatch
+            | Self::CandidateScopeMismatch
+            | Self::CandidateSelectionMismatch => None,
         }
     }
 }
@@ -96,7 +104,7 @@ pub fn prepare_protected_obligations<'a>(
     let resolved = resolve_selection_request(candidate, mode, &exact)
         .map_err(ObligationPreparationError::SelectionPreparation)
         .map_err(ProtectedPreparationError::Preparation)?;
-    select_policy_profiles(candidate.graph(), mode, Some(&resolved), None)
+    let claimed_selection = select_policy_profiles(candidate.graph(), mode, Some(&resolved), None)
         .map_err(ObligationPreparationError::Selection)
         .map_err(ProtectedPreparationError::Preparation)?;
     if let Some(bindings) = input.scope_bindings() {
@@ -104,25 +112,32 @@ pub fn prepare_protected_obligations<'a>(
             .map_err(ObligationPreparationError::Obligations)
             .map_err(ProtectedPreparationError::Preparation)?;
     }
+    let request = AuthorityRequest::new(mode).with_release_context(release_context);
     let authority = provider
         .ok_or(ProtectedPreparationError::Authority(
             AuthorityError::MissingProvider,
         ))?
-        .load_authority(&AuthorityRequest::new(mode))
+        .load_authority(&request)
         .map_err(ProtectedPreparationError::Authority)?;
-    let protected = authority.graph();
-    if candidate.graph() != protected.graph() {
+    let (mut prepared, expected, material) = authority
+        .verify(request)
+        .map_err(ProtectedPreparationError::Authority)?;
+    if candidate.graph() != material.graph.graph() {
         return Err(ProtectedPreparationError::CandidateMismatch);
     }
     if input
         .scope_bindings()
-        .is_some_and(|claims| claims != authority.scope_bindings())
+        .is_some_and(|claims| claims != material.scope_bindings)
     {
         return Err(ProtectedPreparationError::CandidateScopeMismatch);
     }
-    let exact = exact.with_scope_bindings(authority.scope_bindings().clone());
-    let mut prepared = prepare_obligations_from_request(protected, mode, &exact, release_context)
-        .map_err(ProtectedPreparationError::Preparation)?;
+    let protected = prepared.selection();
+    if claimed_selection.policy() != protected.policy()
+        || claimed_selection.profiles() != protected.profiles()
+    {
+        return Err(ProtectedPreparationError::CandidateSelectionMismatch);
+    }
+    prepared.protected_expected_selections = Some(expected);
     prepared.protected_authority_verified = true;
     Ok(prepared)
 }
@@ -143,6 +158,7 @@ pub struct PreparedObligations<'a> {
     derivation: ObligationDerivation,
     universe: RequiredUniverse,
     pub(crate) protected_authority_verified: bool,
+    pub(crate) protected_expected_selections: Option<PreparedExpectedSelections>,
 }
 
 impl<'a> PreparedObligations<'a> {
@@ -299,6 +315,11 @@ impl PolicySelectionRequest {
         profiles: Vec<ProfileSelection>,
     ) -> Self {
         Self::new(AuthorityOrigin::CandidateLocal, policy, profiles)
+    }
+
+    pub(crate) const fn with_origin(mut self, origin: AuthorityOrigin) -> Self {
+        self.origin = origin;
+        self
     }
 
     /// Adds explicit non-authorizing scenario selection claims. Protected
@@ -794,6 +815,7 @@ pub fn prepare_obligations_with_scope_bindings<'a>(
     .map_err(ObligationPreparationError::Obligations)?;
     Ok(PreparedObligations {
         protected_authority_verified: false,
+        protected_expected_selections: None,
         selection,
         applicability,
         derivation,

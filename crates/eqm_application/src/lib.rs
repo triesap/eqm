@@ -76,8 +76,7 @@ pub use evaluation::{
 };
 pub use evidence_conversion::{EvidenceConversionError, admit_evidence_bytes};
 pub use expected_selection::{
-    ExpectedSelectionPreparationError, ExpectedSelectionProvider, PreparedExpectedSelections,
-    prepare_expected_selections,
+    ExpectedSelectionPreparationError, PreparedExpectedSelections, prepare_expected_selections,
 };
 pub use inventory::{
     InventoryExpectation, InventoryFactReason, InventoryPolicy, InventoryVerificationError,

@@ -58,7 +58,7 @@ fn ids(
         &request,
         None,
     )?;
-    let expected = prepare_expected_selections(session.finalized(), &prepared, None, None)?;
+    let expected = prepare_expected_selections(session.finalized(), &prepared, None)?;
     Ok(prepare_obligation_identities(
         session.finalized(),
         &expected,

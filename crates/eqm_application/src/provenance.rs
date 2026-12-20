@@ -16,9 +16,12 @@
 use crate::session::PreparedSession;
 use eqm_domain::{
     PolicySelectionInputError, PolicySelectionInputV2, ProfileId, SelectedDimensionStateV2,
-    SelectedProfileInputV2, TargetId,
+    SelectedProfileInputV2, TargetId, WorkspaceGraph,
 };
-use eqm_engine::{EvaluationMode, PolicyProfileRequest, SelectionError, select_policy_profiles};
+use eqm_engine::{
+    EvaluationMode, PolicyProfileRequest, SelectedPolicyProfiles, SelectionError,
+    select_policy_profiles,
+};
 use eqm_manifest::{
     CanonicalContractV2, CanonicalPolicySelectionV2, CanonicalTargetConfigurationV2,
     CanonicalizationError, canonicalize_contract_v2, canonicalize_policy_selection_v2,
@@ -112,7 +115,18 @@ pub fn prepare_policy_provenance(
     let graph = session.finalized().graph();
     let selected = select_policy_profiles(graph, mode, explicit, development_default)
         .map_err(PolicyProvenanceError::Selection)?;
+    let contract = canonicalize_contract_v2(graph).map_err(PolicyProvenanceError::Contract)?;
+    let policy_selection = canonical_selected_policy(graph, &selected)?;
+    Ok(PolicyProvenanceV2 {
+        contract,
+        policy_selection,
+    })
+}
 
+pub(crate) fn canonical_selected_policy(
+    graph: &WorkspaceGraph,
+    selected: &SelectedPolicyProfiles<'_>,
+) -> Result<CanonicalPolicySelectionV2, PolicyProvenanceError> {
     let mut profiles = Vec::with_capacity(selected.profiles().len());
     for selected_profile in selected.profiles().values() {
         let definition = graph
@@ -142,14 +156,7 @@ pub fn prepare_policy_provenance(
 
     let carrier = PolicySelectionInputV2::new(selected.policy(), profiles)
         .map_err(PolicyProvenanceError::Carrier)?;
-    let contract = canonicalize_contract_v2(session.finalized().graph())
-        .map_err(PolicyProvenanceError::Contract)?;
-    let policy_selection = canonicalize_policy_selection_v2(&carrier)
-        .map_err(PolicyProvenanceError::PolicySelection)?;
-    Ok(PolicyProvenanceV2 {
-        contract,
-        policy_selection,
-    })
+    canonicalize_policy_selection_v2(&carrier).map_err(PolicyProvenanceError::PolicySelection)
 }
 
 /// Typed target-configuration assembly failure retaining its causal error.

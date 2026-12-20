@@ -1,5 +1,5 @@
 //! Same-session preparation of independently declared expected selections.
-use crate::{AuthorityError, AuthorityRequest, PreparedObligations};
+use crate::PreparedObligations;
 use eqm_domain::ExpectedSelectionManifestDigest;
 use eqm_engine::{
     EvaluationMode, ExpectedSelectionBindingError, ExpectedSelectionMap, FinalizedWorkspaceGraph,
@@ -13,15 +13,6 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
-/// Explicit protected expected-selection capability; no ambient/default provider.
-/// The implementing host must authorize this frozen response before results are read.
-pub trait ExpectedSelectionProvider {
-    /// Loads one immutable protected selection bound to the requested mode.
-    fn load_expected_selections(
-        &self,
-        request: &AuthorityRequest,
-    ) -> Result<ExpectedSelectionMap, AuthorityError>;
-}
 /// Checked pre-result universe and exact per-manifest semantic identities.
 /// This is not evidence verification, outcome evaluation or release authorization.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,8 +41,6 @@ pub enum ExpectedSelectionPreparationError {
     UnprotectedAlternative,
     /// Obligations did not pass the configured protected graph provider.
     ProtectedGraph,
-    /// Protected response unavailable or absent.
-    Authority(AuthorityError),
     /// Candidate expectations differ from protected frozen authority.
     CandidateMismatch,
     /// Local binding/specification semantic identity differs from actual graph.
@@ -69,7 +58,6 @@ impl Display for ExpectedSelectionPreparationError {
 impl Error for ExpectedSelectionPreparationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Authority(e) => Some(e),
             Self::Binding(e) => Some(e),
             Self::Canonicalization(e) => Some(e),
             Self::Graph
@@ -81,14 +69,13 @@ impl Error for ExpectedSelectionPreparationError {
     }
 }
 /// Freezes expected cases independently of results using the same prepared graph.
-/// Protected modes load a configured provider once; candidate claims are checked
-/// but cannot replace it. Missing coordinate expectations remain visibly unresolved
+/// Protected modes reuse the expectations frozen with baseline authority.
+/// Candidate claims are checked against that immutable map. Missing coordinates remain visibly unresolved
 /// in expected-aware evaluation. No file reload, clock capture or execution occurs.
 pub fn prepare_expected_selections(
     graph: &FinalizedWorkspaceGraph,
     prepared: &PreparedObligations<'_>,
     claims: Option<ExpectedSelectionMap>,
-    provider: Option<&dyn ExpectedSelectionProvider>,
 ) -> Result<PreparedExpectedSelections, ExpectedSelectionPreparationError> {
     if !prepared.universe().matches_graph(graph) {
         return Err(ExpectedSelectionPreparationError::Graph);
@@ -109,37 +96,30 @@ pub fn prepare_expected_selections(
     }
     // Validate supplied claims before capability lookup; validation grants no authority.
     let claims = claims
-        .map(|claims| checked(graph, prepared.universe(), claims))
+        .map(|claims| freeze_expected_selections(graph, prepared.universe(), claims))
         .transpose()?;
-    let (universe, digests) = if prepared.selection().mode() == EvaluationMode::Development {
+    if prepared.selection().mode() == EvaluationMode::Development {
         match claims {
-            Some(value) => value,
-            None => checked(graph, prepared.universe(), BTreeMap::new())?,
+            Some(value) => Ok(value),
+            None => freeze_expected_selections(graph, prepared.universe(), BTreeMap::new()),
         }
     } else {
-        let authority = provider
-            .ok_or(ExpectedSelectionPreparationError::Authority(
-                AuthorityError::MissingProvider,
-            ))?
-            .load_expected_selections(&AuthorityRequest::new(prepared.selection().mode()))
-            .map_err(ExpectedSelectionPreparationError::Authority)?;
-        let protected = checked(graph, prepared.universe(), authority)?;
-        if claims.is_some_and(|claims| claims != protected) {
+        let protected = prepared
+            .protected_expected_selections
+            .as_ref()
+            .ok_or(ExpectedSelectionPreparationError::ProtectedGraph)?;
+        if claims.as_ref().is_some_and(|claims| claims != protected) {
             return Err(ExpectedSelectionPreparationError::CandidateMismatch);
         }
-        protected
-    };
-    Ok(PreparedExpectedSelections { universe, digests })
+        Ok(protected.clone())
+    }
 }
-type CheckedExpectedSelection = (
-    RequiredUniverse,
-    BTreeMap<ObligationKey, Vec<ExpectedSelectionManifestDigest>>,
-);
-fn checked(
+
+pub(crate) fn freeze_expected_selections(
     graph: &FinalizedWorkspaceGraph,
     universe: &RequiredUniverse,
     mut selections: ExpectedSelectionMap,
-) -> Result<CheckedExpectedSelection, ExpectedSelectionPreparationError> {
+) -> Result<PreparedExpectedSelections, ExpectedSelectionPreparationError> {
     // Association validation precedes component identity; pure binding returns no trust.
     bind_expected_selections(universe.clone(), selections.clone())
         .map_err(ExpectedSelectionPreparationError::Binding)?;
@@ -181,5 +161,5 @@ fn checked(
     }
     let universe = bind_expected_selections(universe.clone(), selections)
         .map_err(ExpectedSelectionPreparationError::Binding)?;
-    Ok((universe, digests))
+    Ok(PreparedExpectedSelections { universe, digests })
 }

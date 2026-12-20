@@ -714,6 +714,10 @@ fn context(offline: bool, at: UtcInstant) -> Result<InvocationContextDto<(), ()>
 }
 
 #[cfg(test)]
+#[path = "../../../eqm_application/tests/support/configured_baseline.rs"]
+mod configured_baseline;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
@@ -812,6 +816,8 @@ pub(crate) mod tests {
     struct SyntheticReleaseAuthority {
         graph: eqm_engine::FinalizedWorkspaceGraph,
         scope_bindings: eqm_domain::RequirementScenarioBindings,
+        selection: eqm_application::PolicySelectionRequest,
+        configuration: eqm_application::authority::ProtectedAuthorityConfiguration,
         record_verified: bool,
         runtime_verified: bool,
     }
@@ -848,9 +854,25 @@ pub(crate) mod tests {
         } else {
             Vec::new()
         };
+        let scope_bindings = eqm_domain::RequirementScenarioBindings::new(entries)?;
+        let selection = evaluation::selection_request(
+            Some("consumer.critical_flow@1"),
+            &["audience.default@1=region:us".to_owned()],
+        )?;
+        let configuration = configured_baseline::configuration(
+            eqm_application::AuthorityRequest::new(eqm_engine::EvaluationMode::Release),
+            &eqm_application::authority::BaselineMaterial {
+                graph: session.finalized(),
+                scope_bindings: &scope_bindings,
+                selection: selection.clone(),
+                expected_selections: Default::default(),
+            },
+        )?;
         Ok(SyntheticReleaseAuthority {
             graph: session.finalized().clone(),
-            scope_bindings: eqm_domain::RequirementScenarioBindings::new(entries)?,
+            scope_bindings,
+            selection,
+            configuration,
             record_verified: true,
             runtime_verified: true,
         })
@@ -866,8 +888,13 @@ pub(crate) mod tests {
                 return Err(eqm_application::AuthorityError::Invalid);
             }
             Ok(eqm_application::ProtectedAuthority::new(
-                &self.graph,
-                &self.scope_bindings,
+                self.configuration.clone(),
+                eqm_application::authority::BaselineMaterial {
+                    graph: &self.graph,
+                    scope_bindings: &self.scope_bindings,
+                    selection: self.selection.clone(),
+                    expected_selections: Default::default(),
+                },
             ))
         }
     }
@@ -1153,6 +1180,36 @@ pub(crate) mod tests {
                 Some(eqm_application::ProtectedPreparationError::CandidateMismatch)
             ),
             "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn operator_baseline_pin_rejects_candidate_matched_provider_before_evidence()
+    -> Result<(), Box<dyn Error>> {
+        let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
+        let pinned = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
+        let policy = pinned.path().join("eqm/policies/release.toml");
+        let stronger =
+            fs::read_to_string(&policy)?.replace("minimum_count = 1", "minimum_count = 2");
+        fs::write(policy, stronger)?;
+        let mut provider = synthetic_release_authority(repository.path())?;
+        provider.configuration = synthetic_release_authority(pinned.path())?.configuration;
+        let runtime_directory = repository.path().join(".eqm/runtime-facts");
+        fs::create_dir_all(&runtime_directory)?;
+        fs::write(runtime_directory.join("bad.json"), b"invalid test input")?;
+
+        let execution = execute_with_authority(
+            release_invocation("pass")?,
+            repository.path(),
+            "2026-08-08T12:00:00Z".parse()?,
+            &provider,
+        )?;
+        assert_eq!(execution.exit_code, 7);
+        assert_eq!(execution.payload.json["result"]["status"], "unknown");
+        assert_eq!(
+            execution.payload.json["result"]["exposure"][0],
+            "protected_authority:unknown"
         );
         Ok(())
     }

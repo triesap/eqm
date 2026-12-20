@@ -70,7 +70,7 @@ fn identities(
         input,
         release,
     )?;
-    let expected = prepare_expected_selections(session.finalized(), &prepared, None, None)?;
+    let expected = prepare_expected_selections(session.finalized(), &prepared, None)?;
     Ok(prepare_obligation_identities(
         session.finalized(),
         &expected,
@@ -221,7 +221,7 @@ fn authored_formatting_preserves_identity_but_semantic_policy_changes_do_not()
         &request()?,
         None,
     )?;
-    let expected = prepare_expected_selections(session.finalized(), &prepared, None, None)?;
+    let expected = prepare_expected_selections(session.finalized(), &prepared, None)?;
     assert!(matches!(
         prepare_obligation_identities(stronger.finalized(), &expected),
         Err(ObligationIdentityError::Graph)
@@ -296,18 +296,13 @@ fn actual_component_checked_expectations_change_identity_without_observed_result
         &request()?,
         None,
     )?;
-    let missing = prepare_expected_selections(session.finalized(), &prepared, None, None)?;
+    let missing = prepare_expected_selections(session.finalized(), &prepared, None)?;
     let missing = prepare_obligation_identities(session.finalized(), &missing)?;
     let first_map = manifest_map(&prepared, &session, &["case.a"])?;
     let second_map = manifest_map(&prepared, &session, &["case.a", "case.b"])?;
-    let first = prepare_expected_selections(
-        session.finalized(),
-        &prepared,
-        Some(first_map.clone()),
-        None,
-    )?;
-    let second =
-        prepare_expected_selections(session.finalized(), &prepared, Some(second_map), None)?;
+    let first =
+        prepare_expected_selections(session.finalized(), &prepared, Some(first_map.clone()))?;
+    let second = prepare_expected_selections(session.finalized(), &prepared, Some(second_map))?;
     let first = prepare_obligation_identities(session.finalized(), &first)?;
     let second = prepare_obligation_identities(session.finalized(), &second)?;
     for key in first_map.keys() {

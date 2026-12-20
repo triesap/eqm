@@ -5,12 +5,17 @@
 //! permissive fallback: a use case that requires authority and does not have
 //! the capability receives an explicit error.
 
+mod baseline;
+
+pub use baseline::{BaselineMaterial, project_baseline_expectations};
+
+use crate::{PreparedExpectedSelections, PreparedObligations};
 use eqm_domain::{
     AuthorityDigest, ContractDigest, ExpectedSelectionManifestDigest, ParticipationDigest,
-    PolicySelectionDigest, ProducerRef, RequirementScenarioBindings,
-    RequirementScenarioBindingsDigest, Sha256Digest, TrustConfigurationDigest,
+    PolicySelectionDigest, ProducerRef, RequirementScenarioBindingsDigest, Sha256Digest,
+    TrustConfigurationDigest,
 };
-use eqm_engine::{AuthorityOrigin, EvaluationMode, FinalizedWorkspaceGraph, VerificationDimension};
+use eqm_engine::{AuthorityOrigin, EvaluationMode, VerificationDimension};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -20,13 +25,30 @@ use std::fmt::{self, Display, Formatter};
 pub struct AuthorityRequest {
     /// Evaluation mode whose protected authority is required.
     pub mode: EvaluationMode,
+    release_context: Option<Sha256Digest>,
 }
 
 impl AuthorityRequest {
     /// Creates an explicit authority request.
     #[must_use]
     pub const fn new(mode: EvaluationMode) -> Self {
-        Self { mode }
+        Self {
+            mode,
+            release_context: None,
+        }
+    }
+
+    /// Carries the consuming release's exact context into baseline validation.
+    #[must_use]
+    pub const fn with_release_context(mut self, release_context: Option<Sha256Digest>) -> Self {
+        self.release_context = release_context;
+        self
+    }
+
+    /// Returns the exact consuming context, when one was supplied.
+    #[must_use]
+    pub const fn release_context(self) -> Option<Sha256Digest> {
+        self.release_context
     }
 }
 
@@ -224,33 +246,48 @@ impl ProtectedAuthorityConfiguration {
 /// exact map against this graph, and only the explicitly configured protected
 /// capability supplies this bundle for protected evaluation.
 pub struct ProtectedAuthority<'a> {
-    graph: &'a FinalizedWorkspaceGraph,
-    scope_bindings: &'a RequirementScenarioBindings,
+    configuration: ProtectedAuthorityConfiguration,
+    material: BaselineMaterial<'a>,
 }
 
 impl<'a> ProtectedAuthority<'a> {
-    /// Supplies both authority inputs in the one provider response.
+    /// Supplies exact operator configuration and all baseline material together.
     #[must_use]
     pub const fn new(
-        graph: &'a FinalizedWorkspaceGraph,
-        scope_bindings: &'a RequirementScenarioBindings,
+        configuration: ProtectedAuthorityConfiguration,
+        material: BaselineMaterial<'a>,
     ) -> Self {
         Self {
-            graph,
-            scope_bindings,
+            configuration,
+            material,
         }
     }
 
-    /// Returns the immutable finalized graph.
-    #[must_use]
-    pub const fn graph(&self) -> &'a FinalizedWorkspaceGraph {
-        self.graph
-    }
-
-    /// Returns the provider's explicit scenario selection.
-    #[must_use]
-    pub const fn scope_bindings(&self) -> &'a RequirementScenarioBindings {
-        self.scope_bindings
+    pub(crate) fn verify(
+        self,
+        request: AuthorityRequest,
+    ) -> Result<
+        (
+            PreparedObligations<'a>,
+            PreparedExpectedSelections,
+            BaselineMaterial<'a>,
+        ),
+        AuthorityError,
+    > {
+        if !self.configuration.matches_request(request) {
+            return Err(AuthorityError::Invalid);
+        }
+        let (prepared, expected, projection) =
+            baseline::prepare_baseline(request, self.configuration.origin(), &self.material)?;
+        if &projection != self.configuration.baseline() {
+            return Err(AuthorityError::Invalid);
+        }
+        if request.release_context().is_some() {
+            let (prepared, expected) =
+                baseline::prepare_material(request, self.configuration.origin(), &self.material)?;
+            return Ok((prepared, expected, self.material));
+        }
+        Ok((prepared, expected, self.material))
     }
 }
 

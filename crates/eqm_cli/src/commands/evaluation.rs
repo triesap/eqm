@@ -116,7 +116,7 @@ pub fn derive_with_policy<'a>(
         &input,
         None,
     )?;
-    let expected = prepare_expected_selections(session.finalized(), &prepared, None, None)?;
+    let expected = prepare_expected_selections(session.finalized(), &prepared, None)?;
     let identities = prepare_obligation_identities(session.finalized(), &expected)?;
     let (selection, _applicability, derivation, _universe) = prepared.into_parts();
     Ok((

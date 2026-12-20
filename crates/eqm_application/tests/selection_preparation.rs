@@ -5,6 +5,9 @@
 //! that protected modes can never take an implicit development branch or a
 //! candidate-local authority.
 
+#[path = "support/configured_baseline.rs"]
+mod configured_baseline;
+
 use eqm_application::{
     AuthorityError, AuthorityProvider, AuthorityRequest, ObligationPreparationError,
     PolicyReference, PolicySelectionRequest, ProfileSelection, ProtectedPreparationError,
@@ -25,6 +28,7 @@ struct ProtectedGraph {
     graph: eqm_engine::FinalizedWorkspaceGraph,
     calls: Cell<usize>,
     scope_bindings: eqm_domain::RequirementScenarioBindings,
+    selection: PolicySelectionRequest,
 }
 
 impl AuthorityProvider for ProtectedGraph {
@@ -34,9 +38,16 @@ impl AuthorityProvider for ProtectedGraph {
     ) -> Result<eqm_application::ProtectedAuthority<'_>, AuthorityError> {
         assert_eq!(request.mode, EvaluationMode::Release);
         self.calls.set(self.calls.get() + 1);
+        let material = eqm_application::authority::BaselineMaterial {
+            graph: &self.graph,
+            scope_bindings: &self.scope_bindings,
+            selection: self.selection.clone(),
+            expected_selections: Default::default(),
+        };
+        let configuration = configured_baseline::configuration(*request, &material)?;
         Ok(eqm_application::ProtectedAuthority::new(
-            &self.graph,
-            &self.scope_bindings,
+            configuration,
+            material,
         ))
     }
 }
@@ -81,6 +92,7 @@ fn protected_preparation_requires_a_real_capability_and_exact_context() -> Resul
     ));
     let provider = ProtectedGraph {
         graph: session.finalized().clone(),
+        selection: input.clone(),
         calls: Cell::new(0),
         scope_bindings: eqm_domain::RequirementScenarioBindings::new(Vec::new())?,
     };
@@ -140,6 +152,7 @@ fn protected_preparation_requires_a_real_capability_and_exact_context() -> Resul
     );
     let foreign_provider = ProtectedGraph {
         graph: foreign_session.finalized().clone(),
+        selection: input.clone(),
         calls: Cell::new(0),
         scope_bindings: eqm_domain::RequirementScenarioBindings::new(Vec::new())?,
     };
@@ -164,8 +177,9 @@ fn protected_omissions_reject_before_loading_authority() -> Result<(), Box<dyn E
         &SessionRequest::new(None, evaluation_time()?),
         repository.path(),
     )?;
-    let provider = ProtectedGraph {
+    let mut provider = ProtectedGraph {
         graph: session.finalized().clone(),
+        selection: exact_selection()?,
         calls: Cell::new(0),
         scope_bindings: eqm_domain::RequirementScenarioBindings::new(Vec::new())?,
     };
@@ -290,6 +304,17 @@ fn protected_omissions_reject_before_loading_authority() -> Result<(), Box<dyn E
             vec![(DimensionId::new("region")?, None)],
         )],
     );
+    assert!(matches!(
+        prepare_protected_obligations(
+            session.finalized(),
+            EvaluationMode::Release,
+            &unknown,
+            Some(&provider),
+            None,
+        ),
+        Err(ProtectedPreparationError::CandidateSelectionMismatch)
+    ));
+    provider.selection = unknown.clone();
     let prepared = prepare_protected_obligations(
         session.finalized(),
         EvaluationMode::Release,
