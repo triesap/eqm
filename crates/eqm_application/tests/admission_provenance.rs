@@ -1192,6 +1192,11 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
 }
 
 #[test]
+fn archived_release_acceptance_rechecks_current_eligibility() -> Result<(), Box<dyn Error>> {
+    exercise_protected_admission(ProtectedAdmissionCase::CurrentAcceptance)
+}
+
+#[test]
 fn admitted_failed_facet_uses_only_the_protected_waiver() -> Result<(), Box<dyn Error>> {
     exercise_protected_admission(ProtectedAdmissionCase::ApprovedWaiver)
 }
@@ -1209,6 +1214,7 @@ fn admitted_waiver_without_operator_approval_does_not_contribute() -> Result<(),
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProtectedAdmissionCase {
     RequiredInputs,
+    CurrentAcceptance,
     ApprovedWaiver,
     UnobservedControls,
     UnapprovedWaiver,
@@ -1273,7 +1279,57 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
     }
 
     let repository = example()?;
-    let waiver_case = case != ProtectedAdmissionCase::RequiredInputs;
+    let current_acceptance = case == ProtectedAdmissionCase::CurrentAcceptance;
+    let passing_case = current_acceptance || case == ProtectedAdmissionCase::RequiredInputs;
+    let waiver_case = !passing_case;
+    if current_acceptance {
+        let fragment_digest = || -> Result<_, Box<dyn Error>> {
+            let loaded = eqm_manifest::load_workspace(repository.path(), None)?;
+            let fragment = loaded
+                .graph_input()
+                .fragments
+                .iter()
+                .find(|fragment| fragment.id().as_str() == "auth.otp_entry")
+                .ok_or("fixture OTP fragment")?;
+            Ok(eqm_manifest::canonicalize_fragment(fragment)?
+                .digest()
+                .to_string())
+        };
+        let previous_fragment = fragment_digest()?;
+        let contracts = repository.path().join("eqm/contracts");
+        let fragment = contracts.join("auth.otp_entry.toml");
+        fs::write(
+            &fragment,
+            fs::read_to_string(&fragment)?
+                .replace("level = \"required\"", "level = \"recommended\""),
+        )?;
+        let scoped_fragment = fragment_digest()?;
+        let otp = contracts.join("auth.signup.otp.toml");
+        fs::write(
+            &otp,
+            fs::read_to_string(&otp)?
+                .replace("level = \"required\"", "level = \"recommended\"")
+                .replace(&previous_fragment, &scoped_fragment),
+        )?;
+        let policies = repository.path().join("eqm/policies");
+        let policy = policies.join("consumer.critical_flow.toml");
+        let narrowed = fs::read_to_string(&policy)?
+            .replace(
+                "required_targets = [\"android\", \"ios\"]",
+                "required_targets = [\"android\"]",
+            )
+            .replace(
+                "risk_classes = [\"high\", \"critical\"]",
+                "requirements = [\"account.create.signup.identifier#email_default\"]",
+            );
+        fs::write(&policy, &narrowed)?;
+        fs::write(
+            policies.join("consumer.critical_flow.stronger.toml"),
+            narrowed
+                .replace("revision = 1\n", "revision = 2\n")
+                .replace("minimum_count = 1", "minimum_count = 2"),
+        )?;
+    }
     if waiver_case {
         let root = repository.path();
         let waiver = root.join("eqm/waivers/android.signup_email.toml");
@@ -2103,6 +2159,87 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             )));
             Ok(())
         };
+        set_observation(&release_request, &release_grant, policy.producer.clone())?;
+        verifier
+            .1
+            .borrow_mut()
+            .as_mut()
+            .ok_or("release verifier observation")?
+            .checks
+            .insert(
+                VerificationDimension::Revocation,
+                VerificationCheck::Rejected,
+            );
+        let revoked_release =
+            verify_protected_input(&release_request, &verifier, binding.evaluated_at)?;
+        let other_release = identities
+            .identities()
+            .iter()
+            .find(|(coordinate, _)| {
+                case == ProtectedAdmissionCase::RequiredInputs
+                    && coordinate.subject == key.subject
+                    && **coordinate != key
+            })
+            .map(|(coordinate, identity)| -> Result<_, VerificationError> {
+                let foreign_binding = VerificationBinding {
+                    obligation: identity.digest(),
+                    ..release_binding.clone()
+                };
+                let other = VerificationRequest::for_release_record(
+                    originals(&release_bytes),
+                    VerificationCoordinates {
+                        coordinate,
+                        binding: &foreign_binding,
+                        ..coordinates
+                    },
+                    &policy,
+                    &ReleaseSubject::from(&record),
+                )?
+                .with_signer_authorization(&release_grant)?;
+                current(&other, &release_grant, policy.producer.clone())
+            })
+            .transpose()?;
+        let stronger_authority = if current_acceptance {
+            let mut stronger_key = key.clone();
+            stronger_key.release_context = None;
+            stronger_key.policy_revision = Revision::new(2)?;
+            Some(ObservationSelectionAuthority {
+                graph,
+                scopes: authority.scopes.clone(),
+                selection: PolicySelectionRequest::development(
+                    Some(PolicyReference::new(
+                        PolicyId::new("consumer.critical_flow")?,
+                        Some(Revision::new(2)?),
+                    )),
+                    selection.profiles().to_vec(),
+                ),
+                selections: BTreeMap::from([(stronger_key, vec![frozen_selection.clone()])]),
+                trust_configuration: authority.trust_configuration,
+                waiver_approvals: Vec::new(),
+                verifier: authority.verifier,
+            })
+        } else {
+            None
+        };
+        let stronger_preparation = stronger_authority
+            .as_ref()
+            .map(|stronger| {
+                prepare_protected_obligations(
+                    graph,
+                    EvaluationMode::Release,
+                    &stronger.selection,
+                    Some(stronger),
+                    Some(release_digest),
+                )
+            })
+            .transpose()?;
+        let stronger_identities = stronger_preparation
+            .as_ref()
+            .map(|stronger| {
+                let selections = prepare_expected_selections(graph, stronger, None)?;
+                Ok::<_, Box<dyn Error>>(prepare_obligation_identities(graph, &selections)?)
+            })
+            .transpose()?;
         frozen_inputs::check_capture(frozen_inputs::Fixture {
             graph,
             preparation: &prepared,
@@ -2113,6 +2250,12 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             context: &context,
             reencoded: &reencoded,
             runtime: (runtime_digest, &runtime_bytes),
+            release: &record,
+            revoked_release: &revoked_release,
+            other_release: other_release.as_ref(),
+            stronger: stronger_preparation
+                .as_ref()
+                .zip(stronger_identities.as_ref()),
             target_configuration: context.target_configuration_digest,
             request: &first,
             alternate_request: &second,
@@ -2123,11 +2266,12 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
                 (&runtime_request, &runtime_report),
             ],
             expected_status: match case {
-                ProtectedAdmissionCase::RequiredInputs => eqm_engine::FacetStatus::Satisfied,
+                ProtectedAdmissionCase::RequiredInputs
+                | ProtectedAdmissionCase::CurrentAcceptance => eqm_engine::FacetStatus::Satisfied,
                 ProtectedAdmissionCase::ApprovedWaiver => eqm_engine::FacetStatus::Waived,
                 _ => eqm_engine::FacetStatus::Failed,
             },
-            extended_checks: case == ProtectedAdmissionCase::RequiredInputs,
+            extended_checks: passing_case,
             verifier_calls: &verifier.2,
             historical_verifier: &verifier,
             configure_historical: &configure_historical,

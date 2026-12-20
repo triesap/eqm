@@ -52,6 +52,12 @@ material at the recorded instant and reproduce the canonical decision. A
 missing original, changed receipt, unsupported evaluator, or different
 decision is an explicit replay failure.
 
+Current acceptance uses a separate protected evaluation at the present
+explicit instant. Derive the decision age limit from the current required
+obligations and bind the verified release record to an exact checked
+obligation in the current participant cohort. A different policy, trust
+configuration, subject, or selected original requires a new decision.
+
 ## Incremental evaluation (R39–R43)
 
 Stage caches separately: parsing/canonical projections, prepared graph/obligations, verified inputs and time-sensitive decisions. Keys cover relevant subject/authority/profile/specification/binding/runner/adapter/trust/evaluator identities. Record validity boundaries for time-based inputs and invalidate on trust/configuration/authority changes. Do not use wall-clock buckets that permit stale success across a boundary.

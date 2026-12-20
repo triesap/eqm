@@ -4,12 +4,25 @@
 //! fetches network content. Evaluation is pure over already-read evidence and
 //! an explicitly supplied evaluation instant.
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod acceptance;
 mod participants;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 mod replay;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use acceptance::{
+    CurrentAcceptanceReason, CurrentAcceptanceStatus, CurrentDecisionAcceptance,
+    CurrentReleaseCriteria, evaluate_current_decision_acceptance,
+};
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")

@@ -419,7 +419,10 @@ publication, and recovery of the exact manifests. See the [S137 report](reports/
 S138 qualified historical replay with exact archived evidence and receipt
 rechecks under the recorded evaluator and time. See the [S138 report](reports/S138.md).
 
-There are 138 numbered local acceptances. S139–S211 remain (73 steps). The owner approved the two real product
+S139 qualified separate current acceptance with protected freshness,
+trust, policy, and exact release checks. See the [S139 report](reports/S139.md).
+
+There are 139 numbered local acceptances. S140–S211 remain (72 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

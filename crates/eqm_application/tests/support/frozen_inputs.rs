@@ -1,7 +1,9 @@
 use eqm_application::evaluation::{
+    CurrentAcceptanceReason, CurrentAcceptanceStatus, CurrentReleaseCriteria,
     FrozenVerificationReports, HistoricalReplayError, HistoricalReplayRequest,
-    evaluate_decision_snapshot, prepare_frozen_participant_inputs,
-    recheck_historical_decision_receipt, replay_historical_decision,
+    evaluate_current_decision_acceptance, evaluate_decision_snapshot,
+    prepare_frozen_participant_inputs, recheck_historical_decision_receipt,
+    replay_historical_decision,
 };
 use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
@@ -49,6 +51,13 @@ pub(super) struct Fixture<'a> {
     pub(super) context: &'a EvidenceAdmissionContext,
     pub(super) reencoded: &'a AdmittedEvidenceV2,
     pub(super) runtime: (Sha256Digest, &'a [u8]),
+    pub(super) release: &'a eqm_domain::ReleaseRecord,
+    pub(super) revoked_release: &'a VerificationReport,
+    pub(super) other_release: Option<&'a VerificationReport>,
+    pub(super) stronger: Option<(
+        &'a PreparedObligations<'a>,
+        &'a PreparedObligationIdentities,
+    )>,
     pub(super) target_configuration: TargetConfigurationDigest,
     pub(super) request: &'a VerificationRequest<'a>,
     pub(super) alternate_request: &'a VerificationRequest<'a>,
@@ -380,6 +389,34 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert_ne!(changed_skew.digest(), original_snapshot.digest());
     let record: serde_json::Value = serde_json::from_slice(original_snapshot.bytes())?;
     assert_eq!(record["kind"], "eqm:v2:decision");
+    let revoked_reports = [
+        reports[0],
+        (release.0, fixture.revoked_release),
+        runtime_report,
+    ];
+    let revoked_verification = revoked_reports
+        .iter()
+        .map(|&(request, report)| {
+            let raw = writer.commit_checked_verification(request, report)?;
+            Ok::<_, Box<dyn Error>>(FrozenVerificationInput::for_checked_request(raw, request)?)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut revoked_request = request()?;
+    revoked_request.verification = &revoked_verification;
+    let revoked_capture = writer.freeze_evaluation_inputs(revoked_request)?;
+    let revoked_snapshot = evaluate_decision_snapshot(
+        fixture.graph,
+        prepare_frozen_participant_inputs(
+            &revoked_capture,
+            facets(),
+            trust,
+            FrozenVerificationReports {
+                reports: &revoked_reports,
+                future_skew: Some(DurationMillis::new(1)?),
+            },
+        )?,
+        None,
+    )?;
     assert_eq!(
         record["authority"]["evaluator_receipt"],
         fixture
@@ -886,6 +923,45 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         frozen.verification()[0].receipt(),
         later.verification()[0].receipt()
     );
+    let stronger = fixture
+        .stronger
+        .map(|(prepared, identities)| {
+            let no_required = BTreeMap::new();
+            let mut stronger = request()?;
+            stronger.identities = identities;
+            stronger.evaluator = prepared.evaluator_receipt();
+            stronger.campaigns = &[];
+            stronger.required_verification = &no_required;
+            stronger.verification = &[];
+            let captured = writer.freeze_evaluation_inputs(stronger)?;
+            let unavailable = identities
+                .universe()
+                .coordinates()
+                .iter()
+                .cloned()
+                .map(|coordinate| (coordinate, None))
+                .collect();
+            let snapshot = evaluate_decision_snapshot(
+                fixture.graph,
+                prepare_frozen_participant_inputs(
+                    &captured,
+                    unavailable,
+                    trust,
+                    FrozenVerificationReports {
+                        reports: &[],
+                        future_skew: Some(DurationMillis::new(1)?),
+                    },
+                )?,
+                None,
+            )?;
+            Ok::<_, Box<dyn Error>>((
+                snapshot,
+                prepared
+                    .evaluator_receipt()
+                    .ok_or("stronger policy authority")?,
+            ))
+        })
+        .transpose()?;
     assert!(matches!(
         writer.archive_decision(retry_snapshot.digest(), &original_snapshot),
         Err(DecisionArchiveError::Approval)
@@ -1010,6 +1086,110 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert_eq!(replay.evaluated_at(), archived_at);
     assert_eq!(replay.decision(), original_snapshot.digest());
     assert_eq!(replay.bytes(), original_snapshot.bytes());
+    let original_authority = fixture
+        .preparation
+        .evaluator_receipt()
+        .ok_or("historic authority")?;
+    let criteria = CurrentReleaseCriteria {
+        evaluated_at: archived_at,
+        authority: original_authority,
+        release: fixture.release,
+        release_verification: Some(release.1),
+    };
+    let baseline = evaluate_current_decision_acceptance(&opened, &original_snapshot, &criteria)?;
+    assert!(
+        !baseline
+            .reasons()
+            .contains(&CurrentAcceptanceReason::DeploymentVerificationUnavailable)
+    );
+    assert_eq!(baseline.decision(), replay.decision());
+    if let Some((stronger_decision, stronger_authority)) = &stronger {
+        assert_eq!(
+            baseline.status(),
+            CurrentAcceptanceStatus::Acceptable,
+            "{:?}",
+            baseline.reasons()
+        );
+        let updated = CurrentReleaseCriteria {
+            authority: stronger_authority,
+            release_verification: None,
+            ..criteria
+        };
+        let updated = evaluate_current_decision_acceptance(&opened, stronger_decision, &updated)?;
+        assert_eq!(updated.status(), CurrentAcceptanceStatus::Unacceptable);
+        assert!(
+            updated
+                .reasons()
+                .contains(&CurrentAcceptanceReason::PolicyChanged)
+        );
+    } else {
+        let other = fixture
+            .other_release
+            .ok_or("release proof from another obligation")?;
+        assert_eq!(
+            other.assessment().binding().object,
+            release.1.assessment().binding().object
+        );
+        assert_ne!(
+            other.assessment().binding().obligation,
+            release.1.assessment().binding().obligation
+        );
+        let substituted = CurrentReleaseCriteria {
+            release_verification: Some(other),
+            ..criteria
+        };
+        let substituted =
+            evaluate_current_decision_acceptance(&opened, &original_snapshot, &substituted)?;
+        assert!(
+            substituted
+                .reasons()
+                .contains(&CurrentAcceptanceReason::DeploymentVerificationUnavailable)
+        );
+    }
+    let expired = CurrentReleaseCriteria {
+        evaluated_at: current_at,
+        release_verification: None,
+        ..criteria
+    };
+    let expired = evaluate_current_decision_acceptance(&opened, &stale_snapshot, &expired)?;
+    assert_eq!(expired.status(), CurrentAcceptanceStatus::Unacceptable);
+    assert!(
+        expired
+            .reasons()
+            .contains(&CurrentAcceptanceReason::ExpiredDecision)
+    );
+    let revoked = CurrentReleaseCriteria {
+        release_verification: Some(fixture.revoked_release),
+        ..criteria
+    };
+    let revoked = evaluate_current_decision_acceptance(&opened, &revoked_snapshot, &revoked)?;
+    assert_eq!(revoked.status(), CurrentAcceptanceStatus::Unacceptable);
+    assert!(
+        revoked
+            .reasons()
+            .contains(&CurrentAcceptanceReason::Verification(
+                VerificationObject::Release(fixture.release.record_digest()),
+                eqm_engine::VerificationReason::RejectedDimension(
+                    eqm_engine::VerificationDimension::Revocation
+                ),
+            ))
+    );
+    let changed_authority = CurrentReleaseCriteria {
+        authority: fixture
+            .replacement
+            .evaluator_receipt()
+            .ok_or("changed authority")?,
+        ..criteria
+    };
+    let changed =
+        evaluate_current_decision_acceptance(&opened, &original_snapshot, &changed_authority)?;
+    assert_eq!(changed.status(), CurrentAcceptanceStatus::Unacceptable);
+    assert!(
+        changed
+            .reasons()
+            .contains(&CurrentAcceptanceReason::TrustChanged)
+    );
+    assert_eq!(opened.decision().bytes(), replay.bytes());
     let mut unsupported = evaluator.clone();
     unsupported.version = eqm_domain::SelectorText::new("unavailable-archived-build")?;
     assert!(matches!(

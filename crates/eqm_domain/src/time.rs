@@ -261,6 +261,9 @@ impl FromStr for CalendarDate {
 pub struct DurationMillis(u64);
 
 impl DurationMillis {
+    /// A duration of zero milliseconds.
+    pub const ZERO: Self = Self(0);
+
     /// Largest value that converts losslessly to the signed runtime duration APIs.
     pub const MAX: u64 = i64::MAX as u64;
 
