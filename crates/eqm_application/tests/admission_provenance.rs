@@ -47,6 +47,12 @@ const REPOSITORY: &str = "https://example.com/team/project";
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
+#[path = "support/frozen_inputs.rs"]
+mod frozen_inputs;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 #[path = "support/index_publication.rs"]
 mod index_publication;
 #[path = "support/storage_contract.rs"]
@@ -2042,6 +2048,42 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         eligible: BTreeSet::from([frozen_selection.source().campaign.clone()]),
         supersessions: BTreeSet::new(),
     };
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    if case == ProtectedAdmissionCase::RequiredInputs {
+        let replacement_authority = ObservationSelectionAuthority {
+            graph: authority.graph,
+            scopes: authority.scopes.clone(),
+            selection: authority.selection.clone(),
+            selections: authority.selections.clone(),
+            trust_configuration: Some(eqm_domain::TrustConfigurationDigest::hash_content(
+                b"replacement fixture trust settings",
+            )),
+            waiver_approvals: authority.waiver_approvals.clone(),
+            verifier: authority.verifier,
+        };
+        let replacement_preparation = prepare_protected_obligations(
+            graph,
+            EvaluationMode::Release,
+            &selection,
+            Some(&replacement_authority),
+            Some(release_digest),
+        )?;
+        frozen_inputs::check_capture(frozen_inputs::Fixture {
+            preparation: &prepared,
+            replacement: &replacement_preparation,
+            identities: &identities,
+            campaign: campaign.clone(),
+            admitted: &original,
+            reencoded: &reencoded,
+            runtime: (runtime_digest, &runtime_bytes),
+            target_configuration: context.target_configuration_digest,
+            request: &first,
+            report: &evidence_report,
+        })?;
+    }
     let required = BTreeMap::from([(
         key.clone(),
         BTreeSet::from([release_binding, runtime_binding]),

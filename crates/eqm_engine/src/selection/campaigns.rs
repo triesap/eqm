@@ -28,6 +28,17 @@ pub struct CampaignPolicy {
     pub supersessions: BTreeSet<(CampaignId, CampaignId)>,
 }
 
+impl CampaignPolicy {
+    /// Checks that the explicit policy resolves uniquely to the frozen campaign.
+    pub fn matches_frozen_campaign(
+        &self,
+        campaign: &CampaignId,
+    ) -> Result<bool, CampaignSelectionError> {
+        let heads = unsuperseded(self)?;
+        Ok(heads.len() == 1 && heads.first() == Some(campaign))
+    }
+}
+
 /// Result of resolving the supplied campaign authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CampaignSelectionState {

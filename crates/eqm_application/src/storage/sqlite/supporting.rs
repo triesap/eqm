@@ -63,6 +63,26 @@ struct RecordKey {
 }
 
 impl SupportingRecordExpectation<'_> {
+    pub(super) fn matched_subjects(
+        &self,
+        bytes: &[u8],
+    ) -> Result<eqm_domain::SubjectManifest, SupportingRecordError> {
+        let Self::SubjectManifest {
+            digest,
+            context,
+            mode,
+        } = self
+        else {
+            return Err(SupportingRecordError::WrongContext);
+        };
+        let decoded = CheckedSubjectManifestV2::from_bytes(bytes)
+            .map_err(|_| SupportingRecordError::InvalidRecord)?;
+        if decoded.digest() != *digest {
+            return Err(SupportingRecordError::WrongContext);
+        }
+        match_subjects(&decoded, context, *mode).map_err(|_| SupportingRecordError::WrongContext)
+    }
+
     fn key(&self) -> Result<RecordKey, SupportingRecordError> {
         let (kind, context, digest) = match self {
             Self::RuntimeV1 { subject, digest } | Self::RuntimeV2 { subject, digest } => {
@@ -118,15 +138,7 @@ impl SupportingRecordExpectation<'_> {
                         == EvidenceSubjectV2Dto::try_from(*subject)
                             .map_err(|_| SupportingRecordError::WrongContext)?
             }
-            Self::SubjectManifest {
-                digest,
-                context,
-                mode,
-            } => {
-                let decoded = CheckedSubjectManifestV2::from_bytes(bytes)
-                    .map_err(|_| SupportingRecordError::InvalidRecord)?;
-                decoded.digest() == *digest && match_subjects(&decoded, context, *mode).is_ok()
-            }
+            Self::SubjectManifest { .. } => return self.matched_subjects(bytes).map(|_| ()),
             Self::Release { subject, digest } => {
                 let (_, decoded) = ReleaseRecordDto::decode(bytes)
                     .map_err(|_| SupportingRecordError::InvalidRecord)?;
@@ -232,6 +244,48 @@ fn indexed_length(
     }
 }
 
+pub(super) fn read_supporting_at(
+    connection: &Connection,
+    store: &crate::storage::StoreRoots,
+    raw: RawObjectDigest,
+    expected: &SupportingRecordExpectation<'_>,
+    limit: NonZeroUsize,
+) -> Result<RawEvidenceObject, SupportingRecordError> {
+    let length = supporting_length_at(connection, raw, expected, limit)?;
+    load_supporting_original(store, raw, expected, length)
+}
+
+pub(super) fn supporting_length_at(
+    connection: &Connection,
+    raw: RawObjectDigest,
+    expected: &SupportingRecordExpectation<'_>,
+    limit: NonZeroUsize,
+) -> Result<NonZeroUsize, SupportingRecordError> {
+    let length = indexed_length(connection, expected.key()?, raw.as_digest())?
+        .ok_or(SupportingRecordError::MissingReference)?;
+    let length = usize::try_from(length)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .filter(|length| length.get() <= MAX_RAW_EVIDENCE_BYTES)
+        .ok_or(IndexPublicationError::MetadataConflict)?;
+    if length > limit {
+        return Err(SupportingRecordError::LimitExceeded);
+    }
+    Ok(length)
+}
+
+pub(super) fn load_supporting_original(
+    store: &crate::storage::StoreRoots,
+    raw: RawObjectDigest,
+    expected: &SupportingRecordExpectation<'_>,
+    length: NonZeroUsize,
+) -> Result<RawEvidenceObject, SupportingRecordError> {
+    let original =
+        read_installed_original(store, raw, length).map_err(SupportingRecordError::Object)?;
+    expected.validate(original.bytes())?;
+    Ok(original)
+}
+
 impl StoreEvidenceIndex<'_> {
     /// Commits an exact checked supporting original. Returns whether a new
     /// reference was created. An equal delivery is an idempotent success.
@@ -296,7 +350,6 @@ impl StoreEvidenceIndex<'_> {
         limit: NonZeroUsize,
     ) -> Result<RawEvidenceObject, SupportingRecordError> {
         let _deadline = self.deadline.start(self.busy_budget().duration());
-        let key = expected.key()?;
         let store = self.store;
         let _pin = PublicationPin::acquire(store).map_err(IndexPublicationError::PublicationPin)?;
         check_current_database(store, &self.database, &self.index.connection)?;
@@ -305,19 +358,7 @@ impl StoreEvidenceIndex<'_> {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         verify_schema(&transaction).map_err(SupportingRecordError::from)?;
-        let length = indexed_length(&transaction, key, raw.as_digest())?
-            .ok_or(SupportingRecordError::MissingReference)?;
-        let length = usize::try_from(length)
-            .ok()
-            .and_then(NonZeroUsize::new)
-            .filter(|length| length.get() <= MAX_RAW_EVIDENCE_BYTES)
-            .ok_or(IndexPublicationError::MetadataConflict)?;
-        if length > limit {
-            return Err(SupportingRecordError::LimitExceeded);
-        }
-        let original =
-            read_installed_original(store, raw, length).map_err(SupportingRecordError::Object)?;
-        expected.validate(original.bytes())?;
+        let original = read_supporting_at(&transaction, store, raw, expected, limit)?;
         check_current_database(store, &self.database, &transaction)?;
         transaction.commit()?;
         Ok(original)
@@ -419,6 +460,30 @@ mod tests {
                 bytes
             );
         }
+        // Commit a write between the two metadata reads used by the freeze.
+        // A supporting lookup in the existing read transaction must see the
+        // same generation as its earlier evidence lookup.
+        let capture = writer.index.connection.transaction()?;
+        super::super::snapshots::read_snapshot_rows(&capture, 16)?;
+        let competing =
+            rusqlite::Connection::open(directory.join(".eqm/store/index/evidence.sqlite3"))?;
+        assert_eq!(
+            competing.execute(
+                "DELETE FROM main.supporting_originals WHERE raw_digest = ?1",
+                [first.digest().as_digest().as_bytes().as_slice()],
+            )?,
+            1
+        );
+        assert_eq!(
+            supporting_length_at(&capture, first.digest(), &expected, limit)?.get(),
+            RELEASE.len()
+        );
+        capture.commit()?;
+        assert!(matches!(
+            writer.read_supporting_original(first.digest(), &expected, limit),
+            Err(SupportingRecordError::MissingReference)
+        ));
+        assert!(writer.commit_supporting_original(&first, &expected)?);
         let corrupt = install(&store, b"{}")?;
         assert!(matches!(
             writer.commit_supporting_original(&corrupt, &expected),

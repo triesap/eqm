@@ -129,6 +129,86 @@ impl PreparedObligationIdentities {
         self.contract == contract && self.policy == policy
     }
 
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(crate) fn frozen_target_configuration(
+        &self,
+        target: &TargetId,
+    ) -> Option<TargetConfigurationDigest> {
+        self.target_configurations.get(target).copied()
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(crate) fn matches_frozen_subjects(&self, manifest: &eqm_domain::SubjectManifest) -> bool {
+        let scopes: BTreeSet<_> = self
+            .universe
+            .coordinates()
+            .iter()
+            .map(|coordinate| &coordinate.subject)
+            .collect();
+        let mut targets = BTreeSet::new();
+        let mut providers = BTreeSet::new();
+        let mut occurrences = BTreeMap::<_, BTreeSet<ScenarioSubject>>::new();
+        for scope in scopes {
+            targets.extend(scope.targets());
+            match scope {
+                ScopeSubject::CheckedProvider(provider) => {
+                    providers.insert(provider.provider().clone());
+                }
+                ScopeSubject::Scenario(scenario) => {
+                    for participant in scenario.participants() {
+                        occurrences
+                            .entry(participant.occurrence())
+                            .or_default()
+                            .insert(participant.subject().clone());
+                        match participant.subject() {
+                            ScenarioSubject::Target(target) => {
+                                targets.insert(target.clone());
+                            }
+                            ScenarioSubject::Provider(provider) => {
+                                providers.insert(provider.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let target_pins: BTreeSet<_> = targets
+            .iter()
+            .filter_map(|target| self.target_configurations.get(target).copied())
+            .collect();
+        let provider_pins: BTreeSet<_> = providers
+            .iter()
+            .filter_map(|provider| self.provider_configurations.get(provider).copied())
+            .collect();
+        manifest.assignments().iter().all(|assignment| {
+            if let Some(subjects) = occurrences.get(assignment.occurrence()) {
+                return subjects.iter().any(|subject| match subject {
+                    ScenarioSubject::Target(target) => {
+                        self.target_configurations.get(target).copied()
+                            == assignment.target_configuration()
+                    }
+                    ScenarioSubject::Provider(provider) => {
+                        self.provider_configurations.get(provider).copied()
+                            == assignment.provider_configuration()
+                    }
+                });
+            }
+            assignment
+                .target_configuration()
+                .is_some_and(|pin| target_pins.contains(&pin))
+                || assignment
+                    .provider_configuration()
+                    .is_some_and(|pin| provider_pins.contains(&pin))
+        })
+    }
+
     /// Exact universe used for every reference, before presentation filtering.
     #[must_use]
     pub const fn universe(&self) -> &RequiredUniverse {

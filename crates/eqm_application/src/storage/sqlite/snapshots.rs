@@ -8,7 +8,7 @@ use crate::storage::{
     retention::PublicationPin,
 };
 use eqm_domain::{MAX_RAW_EVIDENCE_BYTES, RawEvidenceObject, RawObjectDigest, Sha256Digest};
-use rusqlite::TransactionBehavior;
+use rusqlite::{Connection, TransactionBehavior};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroUsize;
@@ -199,7 +199,50 @@ pub fn read_evidence_snapshot(
         .connection
         .transaction_with_behavior(TransactionBehavior::Deferred)?;
     verify_schema(&transaction).map_err(SnapshotError::from)?;
-    let mut statement = transaction.prepare(
+    let (generation, recorded) = read_snapshot_rows(&transaction, max_references)?;
+    check_current_database(store, &index.database, &transaction)?;
+    transaction.commit()?;
+    let identity = store_identity(store)?;
+
+    // The retained originals are immutable and can be loaded after the read
+    // transaction while the pin prevents reclamation.
+    let mut references = Vec::with_capacity(recorded.len());
+    for row in recorded {
+        let original = read_installed_original_named(store, row.raw, row.byte_length)
+            .map_err(SnapshotError::Object)?;
+        references.push(row.reference(&original));
+    }
+    Ok(EvidenceSnapshot {
+        generation,
+        identity,
+        references,
+        _pin: pin,
+    })
+}
+
+pub(super) struct SnapshotRow {
+    pub(super) raw: Sha256Digest,
+    pub(super) byte_length: NonZeroUsize,
+    pub(super) attempt: i64,
+    semantic: Sha256Digest,
+}
+
+impl SnapshotRow {
+    pub(super) fn reference(&self, original: &RawEvidenceObject) -> SnapshotReference {
+        SnapshotReference {
+            attempt: self.attempt,
+            raw: original.digest(),
+            semantic: self.semantic,
+            byte_length: self.byte_length,
+        }
+    }
+}
+
+pub(super) fn read_snapshot_rows(
+    connection: &Connection,
+    max_references: usize,
+) -> Result<(Sha256Digest, Vec<SnapshotRow>), SnapshotError> {
+    let mut statement = connection.prepare(
         "SELECT committed.attempt_id, committed.raw_digest, original.semantic_digest,
                 object.byte_length
          FROM main.committed_evidence AS committed
@@ -207,7 +250,7 @@ pub fn read_evidence_snapshot(
          LEFT JOIN main.raw_objects AS object ON object.digest = committed.raw_digest
          ORDER BY committed.attempt_id, committed.raw_digest",
     )?;
-    let mut rows = statement.query_map([], |row| {
+    let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, Vec<u8>>(1)?,
@@ -217,7 +260,7 @@ pub fn read_evidence_snapshot(
     })?;
     let mut generation = Vec::new();
     let mut recorded = Vec::new();
-    for row in rows.by_ref() {
+    for row in rows {
         let (attempt, raw, semantic, length) = row?;
         // A committed row whose original mapping is absent is incomplete.
         let semantic = semantic.ok_or(IndexPublicationError::IncompleteReference)?;
@@ -241,37 +284,14 @@ pub fn read_evidence_snapshot(
         generation.extend_from_slice(&raw);
         generation.extend_from_slice(&semantic);
         generation.extend_from_slice(&(length.get() as u64).to_be_bytes());
-        recorded.push((attempt, raw, Sha256Digest::from_bytes(semantic), length));
-    }
-    drop(rows);
-    drop(statement);
-    let generation = Sha256Digest::hash_content(&generation);
-    check_current_database(store, &index.database, &transaction)?;
-    transaction.commit()?;
-    let identity = store_identity(store)?;
-
-    // The originals are immutable and installed without clobbering, so each
-    // one is validated after the read transaction against its recorded length.
-    // Its own digest must equal the recorded identity.
-    let mut references = Vec::with_capacity(recorded.len());
-    for (attempt, raw, semantic, byte_length) in recorded {
-        let name = Sha256Digest::from_bytes(raw);
-        // The read itself requires the original's digest to equal its name.
-        let original = read_installed_original_named(store, name, byte_length)
-            .map_err(SnapshotError::Object)?;
-        references.push(SnapshotReference {
+        recorded.push(SnapshotRow {
             attempt,
-            raw: original.digest(),
-            semantic,
-            byte_length,
+            raw: Sha256Digest::from_bytes(raw),
+            semantic: Sha256Digest::from_bytes(semantic),
+            byte_length: length,
         });
     }
-    Ok(EvidenceSnapshot {
-        generation,
-        identity,
-        references,
-        _pin: pin,
-    })
+    Ok((Sha256Digest::hash_content(&generation), recorded))
 }
 
 /// Device and inode identity of the three retained store directories.

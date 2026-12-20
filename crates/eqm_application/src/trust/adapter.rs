@@ -400,6 +400,14 @@ impl<'a> VerificationRequest<'a> {
         self.coordinates.binding
     }
 
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(crate) const fn target(&self) -> &TargetId {
+        self.coordinates.target
+    }
+
     /// Returns the independently pinned selection of trust checks and values.
     #[must_use]
     pub const fn policy(&self) -> &VerificationPolicy {
@@ -410,7 +418,7 @@ impl<'a> VerificationRequest<'a> {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     ))]
-    pub(super) fn retained_context(
+    pub(crate) fn retained_context(
         &self,
     ) -> Result<(&AuthorityProgram, Sha256Digest), VerificationError> {
         if !self.bound_original {

@@ -151,14 +151,14 @@ impl From<rusqlite::Error> for VerificationReceiptError {
     }
 }
 
-struct ReceiptKey {
-    binding: Sha256Digest,
+pub(super) struct ReceiptKey {
+    pub(super) binding: Sha256Digest,
     verifier: Sha256Digest,
     receipt: Sha256Digest,
 }
 
 impl ReceiptKey {
-    fn new(
+    pub(super) fn new(
         expected: &VerificationReceiptExpectation<'_>,
         receipt: RawObjectDigest,
     ) -> Result<Self, VerificationReceiptError> {
@@ -282,7 +282,7 @@ fn recheck_receipt(
     Ok(fresh)
 }
 
-fn material_references(
+pub(super) fn material_references(
     connection: &Connection,
     key: &ReceiptKey,
     limit: Option<usize>,
@@ -316,13 +316,23 @@ fn material_references(
     Ok(material)
 }
 
-fn read_material_original(
+pub(super) fn read_material_original(
     transaction: &Connection,
     store: &StoreRoots,
     key: &ReceiptKey,
     material: Sha256Digest,
     limit: NonZeroUsize,
 ) -> Result<RawEvidenceObject, VerificationReceiptError> {
+    let length = material_length_at(transaction, key, material, limit)?;
+    read_installed_original_named(store, material, length).map_err(VerificationReceiptError::Object)
+}
+
+pub(super) fn material_length_at(
+    transaction: &Connection,
+    key: &ReceiptKey,
+    material: Sha256Digest,
+    limit: NonZeroUsize,
+) -> Result<NonZeroUsize, VerificationReceiptError> {
     let length: Option<Option<i64>> = transaction
         .query_row(
             "SELECT object.byte_length FROM main.verification_material AS reference
@@ -348,12 +358,37 @@ fn read_material_original(
         None => return Err(VerificationReceiptError::MissingReference),
     };
     let length = bounded_length(length, limit)?;
-    read_installed_original_named(
-        store,
-        material,
-        NonZeroUsize::new(length).ok_or(IndexPublicationError::MetadataConflict)?,
-    )
-    .map_err(VerificationReceiptError::Object)
+    NonZeroUsize::new(length).ok_or(IndexPublicationError::MetadataConflict.into())
+}
+
+fn read_receipt_at(
+    connection: &Connection,
+    store: &StoreRoots,
+    key: &ReceiptKey,
+    raw: RawObjectDigest,
+    limit: NonZeroUsize,
+    material_limit: Option<usize>,
+) -> Result<VerificationReceiptOriginal, VerificationReceiptError> {
+    let length = checked_receipt_length_at(connection, key, limit)?;
+    let material = material_references(connection, key, material_limit)?;
+    let receipt =
+        read_installed_original(store, raw, length).map_err(VerificationReceiptError::Object)?;
+    Ok(VerificationReceiptOriginal { receipt, material })
+}
+
+pub(super) fn checked_receipt_length_at(
+    connection: &Connection,
+    key: &ReceiptKey,
+    limit: NonZeroUsize,
+) -> Result<NonZeroUsize, VerificationReceiptError> {
+    let Some(length) = receipt_length(connection, key)? else {
+        return Err(match recorded_elsewhere(connection, key)? {
+            true => VerificationReceiptError::WrongContext,
+            false => VerificationReceiptError::MissingReference,
+        });
+    };
+    let length = bounded_length(length, limit)?;
+    NonZeroUsize::new(length).ok_or(IndexPublicationError::MetadataConflict.into())
 }
 
 impl StoreEvidenceIndex<'_> {
@@ -599,23 +634,16 @@ impl StoreEvidenceIndex<'_> {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         verify_schema(&transaction).map_err(VerificationReceiptError::from)?;
-        let Some(length) = receipt_length(&transaction, &key)? else {
-            return Err(match recorded_elsewhere(&transaction, &key)? {
-                true => VerificationReceiptError::WrongContext,
-                false => VerificationReceiptError::MissingReference,
-            });
-        };
-        let length = bounded_length(length, limit)?;
-        let material =
-            material_references(&transaction, &key, expected_originals.map(BTreeMap::len))?;
-        let receipt = read_installed_original(
+        let original = read_receipt_at(
+            &transaction,
             store,
+            &key,
             raw,
-            NonZeroUsize::new(length).ok_or(IndexPublicationError::MetadataConflict)?,
-        )
-        .map_err(VerificationReceiptError::Object)?;
+            limit,
+            expected_originals.map(BTreeMap::len),
+        )?;
         if let Some(originals) = expected_originals {
-            if !material.iter().eq(originals.keys()) {
+            if !original.material().iter().eq(originals.keys()) {
                 return Err(VerificationReceiptError::WrongContext);
             }
             // The protected request already bounded this entire set. Each read
@@ -631,7 +659,7 @@ impl StoreEvidenceIndex<'_> {
         }
         check_current_database(store, &self.database, &transaction)?;
         transaction.commit()?;
-        Ok(VerificationReceiptOriginal { receipt, material })
+        Ok(original)
     }
 
     /// Loads one supporting material original of a stored receipt by its exact

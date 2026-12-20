@@ -1,0 +1,323 @@
+use eqm_application::storage::{
+    StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
+    sqlite::{
+        FreezeEvaluationError, FreezeEvaluationRequest, FrozenSupportingInput,
+        FrozenVerificationInput, StoreEvidenceIndex, SupportingRecordError,
+        SupportingRecordExpectation,
+    },
+    stage_evidence_object,
+};
+use eqm_application::{
+    PreparedObligationIdentities, PreparedObligations, VerificationReport, VerificationRequest,
+};
+use eqm_domain::{OccurrenceId, Sha256Digest, TargetConfigurationDigest};
+use eqm_engine::CampaignPolicy;
+use eqm_protocol::{
+    AdmittedEvidenceV2, CheckedSubjectManifestV2, ExpectedSubjectAxis,
+    ExpectedSubjectConfiguration, ExpectedSubjectContext, SUBJECT_MANIFEST_SCHEMA_V2,
+    SubjectMatchMode, WireUint,
+};
+use std::error::Error;
+use std::io::Write;
+use std::num::NonZeroUsize;
+
+pub(super) struct Fixture<'a> {
+    pub(super) preparation: &'a PreparedObligations<'a>,
+    pub(super) replacement: &'a PreparedObligations<'a>,
+    pub(super) identities: &'a PreparedObligationIdentities,
+    pub(super) campaign: CampaignPolicy,
+    pub(super) admitted: &'a AdmittedEvidenceV2,
+    pub(super) reencoded: &'a AdmittedEvidenceV2,
+    pub(super) runtime: (Sha256Digest, &'a [u8]),
+    pub(super) target_configuration: TargetConfigurationDigest,
+    pub(super) request: &'a VerificationRequest<'a>,
+    pub(super) report: &'a VerificationReport,
+}
+
+fn install<'a>(
+    store: &'a StoreRoots,
+    bytes: &[u8],
+) -> Result<eqm_application::storage::InstalledEvidenceObject<'a>, Box<dyn Error>> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(bytes)?;
+    let limit = NonZeroUsize::new(bytes.len()).ok_or("empty fixture original")?;
+    let staged = stage_evidence_object(store, &file, limit)?;
+    Ok(install_staged_evidence_object(&staged)?)
+}
+
+pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let repository = directory.path().canonicalize()?;
+    let store = initialize_store_roots(StoreLocation::Development {
+        repository: &repository,
+    })?;
+    let subject = fixture.admitted.result().subject();
+    assert_eq!(
+        fixture.target_configuration.as_digest(),
+        subject.target_configuration_digest()
+    );
+    let source = Sha256Digest::hash_content(b"fixture source content");
+    let occurrence = OccurrenceId::new(fixture.admitted.result().target().as_str())?;
+    let subject_bytes = serde_json::to_vec(&serde_json::json!({
+        "schema": SUBJECT_MANIFEST_SCHEMA_V2.to_string(),
+        "id": "fixture.capture",
+        "revision": WireUint::new(1),
+        "entries": [{
+            "occurrence": occurrence.as_str(),
+            "repository": subject.repository().as_str(),
+            "source_commit": subject.source_commit().as_str(),
+            "source_content_digest": source.to_string(),
+            "target_configuration_digest": fixture.target_configuration.to_string(),
+            "build_id": subject.build_id().map(|value| value.as_str()).ok_or("fixture build")?,
+            "artifact_digest": subject.artifact_digest().ok_or("fixture artifact")?.to_string(),
+        }],
+    }))?;
+    let manifest = CheckedSubjectManifestV2::from_bytes(&subject_bytes)?;
+    let context = ExpectedSubjectContext::new([(
+        occurrence,
+        ExpectedSubjectAxis {
+            repository: subject.repository().clone(),
+            source_commit: subject.source_commit().clone(),
+            source_content_digest: Some(source),
+            configuration: ExpectedSubjectConfiguration::Target(fixture.target_configuration),
+            build_id: subject.build_id().cloned(),
+            artifact_digest: subject.artifact_digest(),
+        },
+    )])?;
+    let subject_expectation = || SupportingRecordExpectation::SubjectManifest {
+        digest: manifest.digest(),
+        context: &context,
+        mode: SubjectMatchMode::Completeness,
+    };
+    let installed_subjects = install(&store, &subject_bytes)?;
+    let installed_evidence = install(&store, fixture.admitted.raw_bytes())?;
+    let installed_runtime = install(&store, fixture.runtime.1)?;
+    let runtime_expectation = || SupportingRecordExpectation::RuntimeV1 {
+        subject,
+        digest: fixture.runtime.0,
+    };
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    writer.commit_original(&installed_evidence, fixture.admitted)?;
+    assert!(writer.commit_supporting_original(&installed_subjects, &subject_expectation())?);
+    let receipt = writer.commit_checked_verification(fixture.request, fixture.report)?;
+    let runtime = [FrozenSupportingInput {
+        raw: installed_runtime.digest(),
+        expected: runtime_expectation(),
+    }];
+    let verification = [FrozenVerificationInput::for_checked_request(
+        receipt,
+        fixture.request,
+    )?];
+    let campaigns = [fixture.campaign];
+    let request = || -> Result<_, Box<dyn Error>> {
+        Ok(FreezeEvaluationRequest {
+            identities: fixture.identities,
+            evaluator: fixture.preparation.evaluator_receipt(),
+            campaigns: &campaigns,
+            subjects: FrozenSupportingInput {
+                raw: installed_subjects.digest(),
+                expected: subject_expectation(),
+            },
+            supporting: &runtime,
+            verification: &verification,
+            evaluated_at: fixture.request.binding().evaluated_at,
+            references: NonZeroUsize::new(16).ok_or("fixture reference budget")?,
+            bytes: NonZeroUsize::new(128 * 1024).ok_or("fixture byte budget")?,
+        })
+    };
+    assert!(matches!(
+        writer.freeze_evaluation_inputs(request()?),
+        Err(FreezeEvaluationError::Supporting(
+            SupportingRecordError::MissingReference
+        ))
+    ));
+    assert!(writer.commit_supporting_original(&installed_runtime, &runtime_expectation())?);
+    let frozen = writer.freeze_evaluation_inputs(request()?)?;
+    assert_eq!(frozen.evidence().len(), 1);
+    assert_eq!(frozen.evidence()[0].lineage(), fixture.admitted.lineage());
+    assert_eq!(
+        frozen.evidence()[0].original().bytes(),
+        fixture.admitted.raw_bytes()
+    );
+    assert_eq!(frozen.subjects().bytes(), subject_bytes);
+    assert_eq!(frozen.supporting()[0].bytes(), fixture.runtime.1);
+    assert_eq!(frozen.verification()[0].receipt().digest(), receipt);
+    assert!(!frozen.verification()[0].material().is_empty());
+    assert_eq!(frozen.identities(), fixture.identities);
+    assert_eq!(
+        frozen.evaluator().map(|value| value.digest()),
+        fixture.identities.evaluator_receipt()
+    );
+    assert_eq!(frozen.campaigns(), &campaigns);
+    assert_eq!(
+        frozen.evaluated_at(),
+        fixture.request.binding().evaluated_at
+    );
+    let mut wrong_time = request()?;
+    wrong_time.evaluated_at = "2026-01-02T03:04:06Z".parse()?;
+    assert!(matches!(
+        writer.freeze_evaluation_inputs(wrong_time),
+        Err(FreezeEvaluationError::ForeignContext)
+    ));
+    let mut without_evaluator = request()?;
+    without_evaluator.evaluator = None;
+    assert!(matches!(
+        writer.freeze_evaluation_inputs(without_evaluator),
+        Err(FreezeEvaluationError::ForeignContext)
+    ));
+    let mut mixed = request()?;
+    mixed.evaluator = fixture.replacement.evaluator_receipt();
+    assert!(matches!(
+        writer.freeze_evaluation_inputs(mixed),
+        Err(FreezeEvaluationError::ForeignContext)
+    ));
+    let mut unrelated_campaign = campaigns[0].clone();
+    unrelated_campaign.plan = "plan.unrelated".parse()?;
+    let unrelated_campaigns = [unrelated_campaign];
+    let mut wrong_plan = request()?;
+    wrong_plan.campaigns = &unrelated_campaigns;
+    assert!(matches!(
+        writer.freeze_evaluation_inputs(wrong_plan),
+        Err(FreezeEvaluationError::ForeignContext)
+    ));
+    let mut ambiguous = campaigns[0].clone();
+    ambiguous.eligible.insert("campaign.other".parse()?);
+    let ambiguous = [ambiguous];
+    let mut wrong_campaign = request()?;
+    wrong_campaign.campaigns = &ambiguous;
+    assert!(matches!(
+        writer.freeze_evaluation_inputs(wrong_campaign),
+        Err(FreezeEvaluationError::ForeignContext)
+    ));
+    let foreign_pin = TargetConfigurationDigest::hash_content(b"other target configuration");
+    let mut foreign_subjects: serde_json::Value = serde_json::from_slice(&subject_bytes)?;
+    foreign_subjects["entries"][0]["target_configuration_digest"] =
+        serde_json::Value::String(foreign_pin.to_string());
+    let foreign_subjects = serde_json::to_vec(&foreign_subjects)?;
+    let foreign_manifest = CheckedSubjectManifestV2::from_bytes(&foreign_subjects)?;
+    let foreign_context = ExpectedSubjectContext::new([(
+        OccurrenceId::new(fixture.admitted.result().target().as_str())?,
+        ExpectedSubjectAxis {
+            repository: subject.repository().clone(),
+            source_commit: subject.source_commit().clone(),
+            source_content_digest: Some(source),
+            configuration: ExpectedSubjectConfiguration::Target(foreign_pin),
+            build_id: subject.build_id().cloned(),
+            artifact_digest: subject.artifact_digest(),
+        },
+    )])?;
+    let foreign_subjects = install(&store, &foreign_subjects)?;
+    let foreign_expectation = || SupportingRecordExpectation::SubjectManifest {
+        digest: foreign_manifest.digest(),
+        context: &foreign_context,
+        mode: SubjectMatchMode::Completeness,
+    };
+    assert!(writer.commit_supporting_original(&foreign_subjects, &foreign_expectation())?);
+    let mut wrong_subjects = request()?;
+    wrong_subjects.subjects = FrozenSupportingInput {
+        raw: foreign_subjects.digest(),
+        expected: foreign_expectation(),
+    };
+    assert!(matches!(
+        writer.freeze_evaluation_inputs(wrong_subjects),
+        Err(FreezeEvaluationError::ForeignContext)
+    ));
+    let mut wrong_runtime: serde_json::Value = serde_json::from_slice(fixture.runtime.1)?;
+    wrong_runtime["target"] = serde_json::Value::String("ios".to_owned());
+    wrong_runtime["subject"]["scope"]["target"] = serde_json::Value::String("ios".to_owned());
+    wrong_runtime
+        .as_object_mut()
+        .ok_or("runtime fixture object")?
+        .remove("facts_digest");
+    let digest = Sha256Digest::hash_content(&eqm_protocol::canonical_member_bytes(&wrong_runtime)?);
+    wrong_runtime["facts_digest"] = serde_json::Value::String(digest.to_string());
+    let wrong_runtime = install(&store, &serde_json::to_vec(&wrong_runtime)?)?;
+    let wrong_subject = eqm_domain::EvidenceSubject::new(
+        subject.repository().clone(),
+        subject.repository_id_digest(),
+        eqm_domain::EvidenceScopeSubject::Target(eqm_domain::TargetId::new("ios")?),
+        subject.source_commit().clone(),
+        subject.build_id().cloned(),
+        subject.artifact_digest(),
+        subject.target_configuration_digest(),
+    );
+    let wrong_runtime_expectation = || SupportingRecordExpectation::RuntimeV1 {
+        subject: &wrong_subject,
+        digest,
+    };
+    assert!(writer.commit_supporting_original(&wrong_runtime, &wrong_runtime_expectation())?);
+    let wrong_runtime = [FrozenSupportingInput {
+        raw: wrong_runtime.digest(),
+        expected: wrong_runtime_expectation(),
+    }];
+    let mut foreign_runtime = request()?;
+    foreign_runtime.supporting = &wrong_runtime;
+    assert!(matches!(
+        writer.freeze_evaluation_inputs(foreign_runtime),
+        Err(FreezeEvaluationError::ForeignContext)
+    ));
+    let mut no_space = request()?;
+    no_space.bytes = NonZeroUsize::MIN;
+    assert!(matches!(
+        writer.freeze_evaluation_inputs(no_space),
+        Err(FreezeEvaluationError::Supporting(
+            SupportingRecordError::LimitExceeded
+        ))
+    ));
+
+    // The native index deliberately owns one writer handle. A separate
+    // SQLite connection supplies an uncommitted transaction for this fixture
+    // so the read boundary is exercised while a change is pending.
+    let pending = rusqlite::Connection::open(repository.join(".eqm/store/index/evidence.sqlite3"))?;
+    pending
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM main.supporting_originals WHERE kind = 1;")?;
+    let during = writer.freeze_evaluation_inputs(request()?)?;
+    assert_eq!(during.generation(), frozen.generation());
+    assert_eq!(during.supporting(), frozen.supporting());
+    pending.execute_batch("ROLLBACK;")?;
+    drop(pending);
+
+    // A later committed delivery changes the next generation. The
+    // already captured originals remain available to the evaluator.
+    let encoded_again = install(&store, fixture.reencoded.raw_bytes())?;
+    writer.commit_original(&encoded_again, fixture.reencoded)?;
+    let later = writer.freeze_evaluation_inputs(request()?)?;
+    assert_ne!(later.generation(), frozen.generation());
+    assert_eq!(later.evidence().len(), 2);
+    assert_eq!(frozen.evidence().len(), 1);
+    assert_eq!(
+        frozen.verification()[0].receipt(),
+        later.verification()[0].receipt()
+    );
+    let runtime_path = repository
+        .join(".eqm/store/objects")
+        .join(installed_runtime.digest().to_string());
+    let held_runtime = repository.join("held-runtime-original");
+    std::fs::rename(&runtime_path, &held_runtime)?;
+    let missing = writer.freeze_evaluation_inputs(request()?);
+    std::fs::rename(held_runtime, runtime_path)?;
+    assert!(matches!(
+        missing,
+        Err(FreezeEvaluationError::Supporting(
+            SupportingRecordError::Object(_)
+        ))
+    ));
+    assert_eq!(frozen.supporting()[0].bytes(), fixture.runtime.1);
+    let fixture_connection =
+        rusqlite::Connection::open(repository.join(".eqm/store/index/evidence.sqlite3"))?;
+    assert_eq!(
+        fixture_connection.execute(
+            "DELETE FROM main.verification_material WHERE material_digest =
+             (SELECT material_digest FROM main.verification_material ORDER BY material_digest LIMIT 1)",
+            [],
+        )?,
+        1
+    );
+    assert!(matches!(
+        writer.freeze_evaluation_inputs(request()?),
+        Err(FreezeEvaluationError::Verification(
+            eqm_application::storage::sqlite::VerificationReceiptError::WrongContext
+        ))
+    ));
+    Ok(())
+}
