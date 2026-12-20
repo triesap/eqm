@@ -103,6 +103,14 @@ Display state and diagnostic reason are not interchangeable. A summary status ca
 
 A query view identifies the snapshot it belongs to. Cursors are bound to snapshot, filter and ordering; they cannot continue across different generations silently. Truncated views state truncation/omitted content without changing scope or authorization. Incremental notifications point to a new snapshot or bounded delta with clear generation identity. Do not claim an empty findings resource is complete when evaluation never ran.
 
+Decision pages select saved obligation rows from the obligations, findings,
+inventory and exposure, or waivers view. An exclusive continuation binds the
+selected view and filters, order, snapshot, and last displayed obligation.
+The page retains the full decision denominator and reports matching rows and
+omissions on both sides. Its byte limit covers the complete encoded page or
+error, including metadata and any continuation. An admitted budget starts at
+512 bytes. If the next whole record cannot fit, the response carries a
+bounded error with the original decision context.
 
 S063 count constraints use the actual prepared coordinate's composed policy minimum
 and exact source specification minima. Engine validates complete frozen manifests,

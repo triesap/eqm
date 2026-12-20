@@ -425,7 +425,10 @@ trust, policy, and exact release checks. See the [S139 report](reports/S139.md).
 S140 qualified coherent scope, explanation, evidence, inventory, waiver,
 and summary views over immutable decisions. See the [S140 report](reports/S140.md).
 
-There are 140 numbered local acceptances. S141–S211 remain (71 steps). The owner approved the two real product
+S141 qualified bounded snapshot pagination for saved decision rows with exact
+continuation context and unchanged scope. See the [S141 report](reports/S141.md).
+
+There are 141 numbered local acceptances. S142–S211 remain (70 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

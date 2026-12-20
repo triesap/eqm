@@ -253,6 +253,27 @@ fn scenario(value: &ScenarioV2Dto) -> Result<()> {
     Ok(())
 }
 impl ObligationQuerySubjectV2 {
+    /// Returns target membership for a presentation filter, keeping unknown participation visible.
+    #[must_use]
+    pub fn displays_target(&self, target: &str) -> bool {
+        match self {
+            Self::Target { target: id, .. } => id == target,
+            Self::Provider { participation, .. } => participation
+                .iter()
+                .any(|p| p.target == target && p.state != QueryParticipationStateV2::False),
+            Self::Scenario {
+                selected_targets,
+                participation,
+                ..
+            } => {
+                selected_targets.iter().any(|p| p.target == target)
+                    || participation.iter().any(|p| {
+                        p.target == target && p.state == QueryParticipationStateV2::Unknown
+                    })
+            }
+        }
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_OBLIGATION_QUERY_BYTES {
             return Err(ObligationQueryError::Limits);
@@ -450,27 +471,7 @@ impl ObligationQueryFiltersV2 {
         self.unit.as_deref().is_none_or(|u| u == unit)
             && (self.statuses.is_empty() || self.statuses.iter().any(|s| s == state))
             && self.target.as_deref().is_none_or(|target| {
-                missing_scope
-                    || match subject {
-                        None => true,
-                        Some(ObligationQuerySubjectV2::Target { target: id, .. }) => id == target,
-                        Some(ObligationQuerySubjectV2::Provider { participation, .. }) => {
-                            participation.iter().any(|p| {
-                                p.target == target && p.state != QueryParticipationStateV2::False
-                            })
-                        }
-                        Some(ObligationQuerySubjectV2::Scenario {
-                            selected_targets,
-                            participation,
-                            ..
-                        }) => {
-                            selected_targets.iter().any(|p| p.target == target)
-                                || participation.iter().any(|p| {
-                                    p.target == target
-                                        && p.state == QueryParticipationStateV2::Unknown
-                                })
-                        }
-                    }
+                missing_scope || subject.is_none_or(|subject| subject.displays_target(target))
             })
     }
 }

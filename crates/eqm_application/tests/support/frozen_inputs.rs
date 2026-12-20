@@ -32,10 +32,12 @@ use eqm_engine::{
     FinalizedWorkspaceGraph, ObligationKey, VerificationBinding, VerificationObject,
 };
 use eqm_protocol::{
-    AdmittedEvidenceV2, CheckedEvidenceResultV2, CheckedSubjectManifestV2,
-    EvidenceAdmissionContext, EvidencePayloadV2Dto, ExpectedSubjectAxis,
-    ExpectedSubjectConfiguration, ExpectedSubjectContext, SUBJECT_MANIFEST_SCHEMA_V2,
-    SubjectMatchMode, WireUint,
+    AdmittedEvidenceV2, CanonicalSet, CheckedEvidenceResultV2, CheckedSubjectManifestV2,
+    DecisionPageCursorV2, DecisionPageFilterV2, DecisionPageLimits, DecisionPageOrderV2,
+    DecisionPageViewV2, EvidenceAdmissionContext, EvidencePayloadV2Dto, ExpectedSubjectAxis,
+    ExpectedSubjectConfiguration, ExpectedSubjectContext, MAX_DECISION_CURSOR_BYTES,
+    MAX_REPORT_JSON_BYTES, MIN_DECISION_PAGE_BYTES, SUBJECT_MANIFEST_SCHEMA_V2, SubjectMatchMode,
+    WireUint,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -135,6 +137,161 @@ fn compare_evaluators<'a, 'v>(
     );
     assert_eq!(actual.frozen_generation(), Some(frozen.generation()));
     Ok(actual)
+}
+
+fn check_decision_pages(
+    views: &PreparedDecisionQuery,
+    different_snapshot: &PreparedDecisionQuery,
+) -> Result<(), Box<dyn Error>> {
+    let whole = views.obligations();
+    assert!(
+        whole.result.len() >= 2,
+        "pagination requires the broad fixture"
+    );
+    let filter = DecisionPageFilterV2 {
+        view: DecisionPageViewV2::Obligations,
+        unit: None,
+        target: None,
+        states: CanonicalSet::empty(),
+    };
+    let order = DecisionPageOrderV2::ObligationAscending;
+    let one = DecisionPageLimits::new(1, MAX_REPORT_JSON_BYTES)?;
+    let first_bytes = views.obligation_page(&filter, order, None, one)?;
+    let first: serde_json::Value = serde_json::from_slice(&first_bytes)?;
+    assert_eq!(first["outcome"], "page");
+    assert_eq!(first["context"], serde_json::to_value(whole.context)?);
+    assert_eq!(first["result"]["matching"], whole.result.len());
+    assert_eq!(first["result"]["omitted_before"], 0);
+    assert_eq!(first["result"]["omitted_after"], whole.result.len() - 1);
+    assert_eq!(first["result"]["truncated"], true);
+    assert_eq!(first["result"]["presentation_filtered"], false);
+
+    let exact_limit = DecisionPageLimits::new(whole.result.len(), first_bytes.len())?;
+    let limited = views.obligation_page(&filter, order, None, exact_limit)?;
+    assert_eq!(limited, first_bytes);
+    let below = DecisionPageLimits::new(whole.result.len(), first_bytes.len() - 1)?;
+    let refused = views.obligation_page(&filter, order, None, below)?;
+    assert!(refused.len() <= below.bytes());
+    let refused: serde_json::Value = serde_json::from_slice(&refused)?;
+    assert_eq!(refused["code"], "page_does_not_fit");
+    assert!(refused.get("result").is_none());
+
+    let cursor = serde_json::to_vec(&first["result"]["next_cursor"])?;
+    let empty_filter = DecisionPageFilterV2 {
+        unit: Some("fixture.not_in_the_saved_decision".into()),
+        ..filter.clone()
+    };
+    let empty = views.obligation_page(&empty_filter, order, None, one)?;
+    let empty: serde_json::Value = serde_json::from_slice(&empty)?;
+    assert_eq!(empty["outcome"], "page");
+    assert_eq!(empty["context"], first["context"]);
+    assert_eq!(empty["result"]["matching"], 0);
+    assert_eq!(empty["result"]["presentation_filtered"], true);
+    assert_eq!(empty["result"]["records"], serde_json::json!([]));
+    let snapshot = whole.context.snapshot.parse()?;
+    let after = first["result"]["next_cursor"]["after"]
+        .as_str()
+        .ok_or("cursor anchor")?
+        .parse()?;
+    let outside = serde_json::to_vec(&DecisionPageCursorV2::new(
+        snapshot,
+        empty_filter.identity().ok_or("valid empty filter")?,
+        order,
+        after,
+    ))?;
+    let refusal = views.obligation_page(&empty_filter, order, Some(&outside), one)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&refusal)?["code"],
+        "cursor_position_unavailable"
+    );
+    let changed_filter = DecisionPageFilterV2 {
+        states: CanonicalSet::from_members(vec![eqm_protocol::DecisionFacetStateV2::Unknown])?,
+        ..filter.clone()
+    };
+    let findings_filter = DecisionPageFilterV2 {
+        view: DecisionPageViewV2::Findings,
+        ..filter.clone()
+    };
+    for (views, filter, order) in [
+        (different_snapshot, &filter, order),
+        (views, &changed_filter, order),
+        (views, &findings_filter, order),
+        (views, &filter, DecisionPageOrderV2::ObligationDescending),
+    ] {
+        let result = views.obligation_page(filter, order, Some(&cursor), one)?;
+        let result: serde_json::Value = serde_json::from_slice(&result)?;
+        assert_eq!(result["code"], "cursor_context_mismatch");
+        assert!(result.get("result").is_none());
+    }
+    for (view, matching) in [
+        (
+            DecisionPageViewV2::Findings,
+            views.findings().result.obligations.len(),
+        ),
+        (
+            DecisionPageViewV2::InventoryAndExposure,
+            views.inventory_and_exposure().result.len(),
+        ),
+        (DecisionPageViewV2::Waivers, views.waivers().result.len()),
+    ] {
+        let filter = DecisionPageFilterV2 {
+            view,
+            ..filter.clone()
+        };
+        let bytes = views.obligation_page(&filter, order, None, one)?;
+        let page: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(page["context"], first["context"]);
+        assert_eq!(page["result"]["matching"], matching);
+        assert_eq!(
+            page["result"]["presentation_filtered"],
+            matching != whole.result.len()
+        );
+    }
+    let small = DecisionPageLimits::new(1, MIN_DECISION_PAGE_BYTES)?;
+    let malformed = vec![b' '; MAX_DECISION_CURSOR_BYTES + 1];
+    let refused = views.obligation_page(&filter, order, Some(&malformed), small)?;
+    assert!(refused.len() <= MIN_DECISION_PAGE_BYTES);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&refused)?["code"],
+        "invalid_cursor"
+    );
+
+    for direction in [order, DecisionPageOrderV2::ObligationDescending] {
+        let mut next = None;
+        let mut observed = Vec::new();
+        for expected_before in 0..whole.result.len() {
+            let reply = views.obligation_page(&filter, direction, next.as_deref(), one)?;
+            let page: serde_json::Value = serde_json::from_slice(&reply)?;
+            assert_eq!(page["context"], first["context"]);
+            let result = &page["result"];
+            assert_eq!(result["omitted_before"], expected_before);
+            assert_eq!(
+                result["omitted_after"],
+                whole.result.len() - expected_before - 1
+            );
+            observed.push(
+                result["records"][0]["reference"]
+                    .as_str()
+                    .ok_or("paged obligation")?
+                    .to_owned(),
+            );
+            next = result
+                .get("next_cursor")
+                .map(serde_json::to_vec)
+                .transpose()?;
+        }
+        assert!(next.is_none());
+        let mut expected: Vec<_> = whole
+            .result
+            .iter()
+            .map(|record| record.reference.clone())
+            .collect();
+        if direction == DecisionPageOrderV2::ObligationDescending {
+            expected.reverse();
+        }
+        assert_eq!(observed, expected);
+    }
+    Ok(())
 }
 
 fn install<'a>(
@@ -907,6 +1064,12 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert_eq!(permuted.bytes(), retry_snapshot.bytes());
     let view_verifier_calls = fixture.verifier_calls.get();
     let views = PreparedDecisionQuery::from_snapshot(&retry_snapshot)?;
+    if fixture.stronger.is_none() {
+        check_decision_pages(
+            &views,
+            &PreparedDecisionQuery::from_snapshot(&original_snapshot)?,
+        )?;
+    }
     let scope = views.scope();
     let obligations = views.obligations();
     let findings = views.findings();

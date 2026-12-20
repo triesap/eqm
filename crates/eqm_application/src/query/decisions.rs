@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
+mod pagination;
+
 /// A decision could not be projected coherently.
 #[derive(Debug)]
 pub enum DecisionQueryError {
@@ -55,6 +57,7 @@ impl Error for DecisionQueryError {
 /// Construction consumes saved decision bytes and accepts no acquisition or
 /// evaluator capability.
 pub struct PreparedDecisionQuery {
+    snapshot: Sha256Digest,
     context: DecisionQueryContextV2,
     invocation: DecisionInvocationV2,
     scope: Value,
@@ -160,6 +163,7 @@ impl PreparedDecisionQuery {
             return Err(InvalidSnapshot);
         }
         Ok(Self {
+            snapshot,
             context,
             invocation,
             scope,
@@ -245,12 +249,7 @@ impl PreparedDecisionQuery {
         self.view(
             self.obligations
                 .values()
-                .filter(|value| {
-                    let waiver = &value.assessment["waiver"];
-                    waiver["applied"].is_string()
-                        || has_members(&waiver["rejected"])
-                        || has_members(&waiver["ambiguous"])
-                })
+                .filter(|value| has_waiver(value))
                 .collect(),
         )
     }
@@ -264,6 +263,13 @@ impl PreparedDecisionQuery {
             optional_verification: &self.optional_verification,
         })
     }
+}
+
+fn has_waiver(value: &DecisionExplanation) -> bool {
+    let waiver = &value.assessment["waiver"];
+    waiver["applied"].is_string()
+        || has_members(&waiver["rejected"])
+        || has_members(&waiver["ambiguous"])
 }
 
 fn has_members(value: &Value) -> bool {
