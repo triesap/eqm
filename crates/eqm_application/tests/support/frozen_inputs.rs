@@ -5,7 +5,7 @@ use eqm_application::evaluation::{
     prepare_frozen_participant_inputs, recheck_historical_decision_receipt,
     replay_historical_decision,
 };
-use eqm_application::query::PreparedDecisionQuery;
+use eqm_application::query::{DecisionChangeFeed, PreparedDecisionQuery};
 use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
     open_read_only_store,
@@ -33,11 +33,11 @@ use eqm_engine::{
 };
 use eqm_protocol::{
     AdmittedEvidenceV2, CanonicalSet, CheckedEvidenceResultV2, CheckedSubjectManifestV2,
-    DecisionPageCursorV2, DecisionPageFilterV2, DecisionPageLimits, DecisionPageOrderV2,
-    DecisionPageViewV2, EvidenceAdmissionContext, EvidencePayloadV2Dto, ExpectedSubjectAxis,
-    ExpectedSubjectConfiguration, ExpectedSubjectContext, MAX_DECISION_CURSOR_BYTES,
-    MAX_REPORT_JSON_BYTES, MIN_DECISION_PAGE_BYTES, SUBJECT_MANIFEST_SCHEMA_V2, SubjectMatchMode,
-    WireUint,
+    DecisionChangeSignalV2, DecisionPageCursorV2, DecisionPageFilterV2, DecisionPageLimits,
+    DecisionPageOrderV2, DecisionPageViewV2, EvidenceAdmissionContext, EvidencePayloadV2Dto,
+    ExpectedSubjectAxis, ExpectedSubjectConfiguration, ExpectedSubjectContext,
+    MAX_DECISION_CURSOR_BYTES, MAX_REPORT_JSON_BYTES, MIN_DECISION_PAGE_BYTES,
+    SUBJECT_MANIFEST_SCHEMA_V2, SubjectMatchMode, WireUint,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -137,6 +137,67 @@ fn compare_evaluators<'a, 'v>(
     );
     assert_eq!(actual.frozen_generation(), Some(frozen.generation()));
     Ok(actual)
+}
+
+fn check_decision_changes(
+    initial: &PreparedDecisionQuery,
+    next: &PreparedDecisionQuery,
+) -> Result<(), Box<dyn Error>> {
+    use DecisionChangeSignalV2::{Changed, ResyncRequired, Unchanged};
+
+    let mut feed = DecisionChangeFeed::new(initial)?;
+    let ResyncRequired { current: start } = feed.poll(None) else {
+        return Err("initial load requires an explicit resync".into());
+    };
+    assert_eq!(
+        start.snapshot().to_string(),
+        initial.scope().context.snapshot
+    );
+    feed.publish(initial)?;
+    assert_eq!(feed.poll(Some(start)), Unchanged { current: start });
+
+    feed.publish(next)?;
+    let Changed {
+        previous,
+        current: observed,
+    } = feed.poll(Some(start))
+    else {
+        return Err("immediate predecessor requires a transition".into());
+    };
+    assert_eq!(previous, start);
+    assert_eq!(
+        observed.snapshot().to_string(),
+        next.scope().context.snapshot
+    );
+    let signal = eqm_protocol::to_bounded_json(&feed.poll(Some(start)), 512)?;
+    let signal: serde_json::Value = serde_json::from_slice(&signal)?;
+    assert_eq!(signal["outcome"], "changed");
+    assert_eq!(signal["previous"]["sequence"], 0);
+    assert_eq!(signal["current"]["sequence"], 1);
+    assert_eq!(signal["current"]["snapshot"], next.scope().context.snapshot);
+
+    // Simulate abandoned polls and a stalled reader. The producer retains
+    // only one transition regardless of how often either reader polls.
+    let held = feed.poll(Some(observed));
+    for _ in 0..2_048 {
+        let _ = feed.poll(Some(observed));
+        feed.publish(initial)?;
+        feed.publish(next)?;
+    }
+    feed.publish(initial)?;
+    assert_eq!(held, Unchanged { current: observed });
+    let ResyncRequired { current } = feed.poll(Some(observed)) else {
+        return Err("slow consumer requires an explicit resync".into());
+    };
+    assert_eq!(current.snapshot(), start.snapshot());
+    assert_ne!(current, start);
+    assert!(matches!(feed.poll(Some(start)), ResyncRequired { .. }));
+    assert_eq!(feed.poll(Some(current)), Unchanged { current });
+
+    let other = DecisionChangeFeed::new(initial)?;
+    assert!(matches!(other.poll(Some(current)), ResyncRequired { .. }));
+    assert!(matches!(other.poll(Some(start)), ResyncRequired { .. }));
+    Ok(())
 }
 
 fn check_decision_pages(
@@ -1064,11 +1125,10 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert_eq!(permuted.bytes(), retry_snapshot.bytes());
     let view_verifier_calls = fixture.verifier_calls.get();
     let views = PreparedDecisionQuery::from_snapshot(&retry_snapshot)?;
+    let original_views = PreparedDecisionQuery::from_snapshot(&original_snapshot)?;
+    check_decision_changes(&original_views, &views)?;
     if fixture.stronger.is_none() {
-        check_decision_pages(
-            &views,
-            &PreparedDecisionQuery::from_snapshot(&original_snapshot)?,
-        )?;
+        check_decision_pages(&views, &original_views)?;
     }
     let scope = views.scope();
     let obligations = views.obligations();

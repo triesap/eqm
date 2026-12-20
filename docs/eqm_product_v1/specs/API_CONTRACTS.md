@@ -112,6 +112,15 @@ error, including metadata and any continuation. An admitted budget starts at
 512 bytes. If the next whole record cannot fit, the response carries a
 bounded error with the original decision context.
 
+An application change feed publishes identities of already prepared decisions.
+Its generation identifies the feed, publication sequence, and exact snapshot.
+Polling that generation returns unchanged or one transition from the
+immediate predecessor. A new reader or a reader that missed a transition
+receives an explicit resync with the latest snapshot identity. Polls are
+synchronous and return owned identities with no subscription, queue or task
+for the reader. Consumers still read and authorize the indicated snapshot
+through their usual entry points.
+
 S063 count constraints use the actual prepared coordinate's composed policy minimum
 and exact source specification minima. Engine validates complete frozen manifests,
 including all alternative definitions, under a cumulative 1,000,000-work budget

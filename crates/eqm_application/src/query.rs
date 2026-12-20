@@ -24,8 +24,8 @@ mod decisions;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use decisions::{
-    DecisionExplanation, DecisionFindings, DecisionProvenance, DecisionQueryError, DecisionSummary,
-    PreparedDecisionQuery,
+    DecisionChangeError, DecisionChangeFeed, DecisionExplanation, DecisionFindings,
+    DecisionProvenance, DecisionQueryError, DecisionSummary, PreparedDecisionQuery,
 };
 
 /// A projection failure keeps the complete query unavailable, never truncated.

@@ -428,7 +428,10 @@ and summary views over immutable decisions. See the [S140 report](reports/S140.m
 S141 qualified bounded snapshot pagination for saved decision rows with exact
 continuation context and unchanged scope. See the [S141 report](reports/S141.md).
 
-There are 141 numbered local acceptances. S142–S211 remain (70 steps). The owner approved the two real product
+S142 qualified the bounded pull feed for immutable decision generations and
+explicit resynchronization. See the [S142 report](reports/S142.md).
+
+There are 142 numbered local acceptances. S143–S211 remain (69 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

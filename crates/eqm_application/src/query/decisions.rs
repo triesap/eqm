@@ -15,7 +15,10 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
+mod changes;
 mod pagination;
+
+pub use changes::{DecisionChangeError, DecisionChangeFeed};
 
 /// A decision could not be projected coherently.
 #[derive(Debug)]
