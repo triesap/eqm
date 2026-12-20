@@ -44,6 +44,8 @@ pub enum StoreRootError {
     /// A path component was a symlink, a non-directory, or could not be
     /// validated under the required ownership and permissions.
     UnsafeDirectory,
+    /// An existing store directory is missing a required child.
+    IncompleteLayout,
     /// A directory operation failed before initialization could complete.
     Io(io::Error),
 }
@@ -63,6 +65,9 @@ impl Display for StoreRootError {
                 formatter.write_str("evidence store directory moved during initialization")
             }
             Self::UnsafeDirectory => formatter.write_str("evidence storage directory is unsafe"),
+            Self::IncompleteLayout => {
+                formatter.write_str("existing evidence store layout is incomplete")
+            }
             Self::Io(error) => write!(
                 formatter,
                 "evidence storage directory operation failed: {error}"
@@ -155,7 +160,55 @@ pub fn initialize_store_roots(location: StoreLocation<'_>) -> Result<StoreRoots,
         all(target_os = "linux", target_arch = "x86_64")
     ))]
     {
-        native::initialize(location)
+        native::open_layout(location, native::Access::Initialize)?
+            .ok_or(StoreRootError::NamespaceChanged)
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        let _ = location;
+        Err(StoreRootError::UnsupportedHost)
+    }
+}
+
+/// Existing store layout with inspection access only.
+///
+/// ```compile_fail
+/// use eqm_application::storage::{ReadOnlyStore, sqlite::StoreEvidenceIndex};
+/// fn publish(store: &ReadOnlyStore) {
+///     let _ = StoreEvidenceIndex::open(store);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use eqm_application::{Capabilities, storage::ReadOnlyStore};
+/// fn acquire(store: &ReadOnlyStore) {
+///     let _ = Capabilities::new().with_executor(store);
+/// }
+/// ```
+#[derive(Debug)]
+pub struct ReadOnlyStore(
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(super) StoreRoots,
+);
+
+/// Checks the exact configured layout without creating directories.
+/// Returns `None` when the store is absent and an error for an incomplete layout.
+pub fn open_read_only_store(
+    location: StoreLocation<'_>,
+) -> Result<Option<ReadOnlyStore>, StoreRootError> {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        native::open_layout(location, native::Access::Existing)
+            .map(|roots| roots.map(ReadOnlyStore))
     }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),

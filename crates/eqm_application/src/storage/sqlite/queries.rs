@@ -1,11 +1,16 @@
 //! Indexed queries by exact evidence coordinates.
 
 use super::publication::check_current_database;
-use super::{IndexPublicationError, StoreEvidenceIndex, verify_schema};
+use super::{
+    BusyBudget, IndexPublicationError, ReadOnlyEvidenceIndex, StoreEvidenceIndex, verify_schema,
+};
+use crate::storage::StoreRoots;
 use eqm_domain::{CampaignId, Sha256Digest};
 use rusqlite::{Connection, TransactionBehavior, params_from_iter, types::Value};
+use rustix::fs::Stat;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::num::NonZeroUsize;
 
 /// Exact coordinates that a query requires. A coordinate that is `None`
 /// places no condition. A query with no condition matches every reference.
@@ -76,6 +81,8 @@ pub enum QueryError {
     Index(IndexPublicationError),
     /// A stored coordinate is not a valid digest.
     CorruptCoordinate,
+    /// The requested ceiling is unsupported or complete results exceed it.
+    LimitExceeded,
 }
 
 impl Display for QueryError {
@@ -83,6 +90,7 @@ impl Display for QueryError {
         match self {
             Self::Index(error) => write!(f, "evidence index unavailable: {error}"),
             Self::CorruptCoordinate => f.write_str("stored evidence coordinate is invalid"),
+            Self::LimitExceeded => f.write_str("evidence reference query exceeds its result limit"),
         }
     }
 }
@@ -264,9 +272,10 @@ pub(super) fn selection_sql(query: &CoordinateQuery<'_>) -> (String, Vec<Value>)
 }
 
 /// Answers one query on a connection already inside a read transaction.
-pub(super) fn query_with_connection(
+fn query_with_connection(
     connection: &Connection,
     query: &CoordinateQuery<'_>,
+    limit: Option<NonZeroUsize>,
 ) -> Result<Vec<LocatedReference>, QueryError> {
     // The conflict flag describes a whole attempt, so every reference of
     // every matching reference's attempt must still resolve to its original
@@ -278,7 +287,11 @@ pub(super) fn query_with_connection(
     if incomplete {
         return Err(IndexPublicationError::IncompleteReference.into());
     }
-    let (sql, bindings) = selection_sql(query);
+    let (mut sql, mut bindings) = selection_sql(query);
+    if let Some(limit) = limit {
+        sql.push_str(" LIMIT ?");
+        bindings.push(Value::Integer((limit.get() + 1) as i64));
+    }
     let mut statement = connection.prepare(&sql)?;
     let rows = statement.query_map(params_from_iter(bindings.iter()), |row| {
         Ok((
@@ -291,6 +304,9 @@ pub(super) fn query_with_connection(
     })?;
     let mut located = Vec::new();
     for row in rows {
+        if limit.is_some_and(|limit| located.len() == limit.get()) {
+            return Err(QueryError::LimitExceeded);
+        }
         let (attempt, raw, specification, policy, conflicted) = row?;
         if raw.len() != 32 {
             return Err(QueryError::CorruptCoordinate);
@@ -324,13 +340,49 @@ pub fn query_evidence(
     query: &CoordinateQuery<'_>,
 ) -> Result<Vec<LocatedReference>, QueryError> {
     let _deadline = index.deadline.start(index.busy_budget().duration());
-    check_current_database(index.store, &index.database, &index.index.connection)?;
-    let transaction = index
-        .index
-        .connection
-        .transaction_with_behavior(TransactionBehavior::Deferred)?;
+    query_existing(
+        index.store,
+        &index.database,
+        &mut index.index.connection,
+        query,
+        None,
+    )
+}
+
+impl ReadOnlyEvidenceIndex<'_> {
+    /// Finds exact references through an already admitted read-only index.
+    /// An overflow returns no partial results.
+    pub fn query_evidence(
+        &mut self,
+        query: &CoordinateQuery<'_>,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<LocatedReference>, QueryError> {
+        if limit.get() > crate::MAX_EVIDENCE_READ {
+            return Err(QueryError::LimitExceeded);
+        }
+        let _deadline = self.deadline.start(BusyBudget::ceiling().duration());
+        query_existing(
+            self.store,
+            &self.database,
+            &mut self.connection,
+            query,
+            Some(limit),
+        )
+    }
+}
+
+fn query_existing(
+    store: &StoreRoots,
+    database: &Stat,
+    connection: &mut Connection,
+    query: &CoordinateQuery<'_>,
+    limit: Option<NonZeroUsize>,
+) -> Result<Vec<LocatedReference>, QueryError> {
+    check_current_database(store, database, connection)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
     verify_schema(&transaction).map_err(QueryError::from)?;
-    let located = query_with_connection(&transaction, query)?;
+    let located = query_with_connection(&transaction, query, limit)?;
+    check_current_database(store, database, &transaction)?;
     transaction.commit()?;
     Ok(located)
 }
@@ -338,7 +390,7 @@ pub fn query_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{StoreLocation, initialize_store_roots};
+    use crate::storage::{StoreLocation, initialize_store_roots, open_read_only_store};
     use eqm_domain::CampaignId;
     use rusqlite::params;
     use std::error::Error;
@@ -572,6 +624,86 @@ mod tests {
             },
         )?);
         Ok(history)
+    }
+
+    #[test]
+    fn read_only_evidence_index_preserves_absence_and_reads_committed_wal() -> Result<(), BoxError>
+    {
+        let fixture = tempfile::Builder::new()
+            .prefix("inspection #%? ")
+            .tempdir()?;
+        let directory = fixture.path().canonicalize()?;
+        let location = || StoreLocation::Development {
+            repository: &directory,
+        };
+        assert!(open_read_only_store(location())?.is_none());
+        let store = initialize_store_roots(location())?;
+        let read_roots = open_read_only_store(location())?.ok_or("existing read-only layout")?;
+        let index_path = directory.join(".eqm/store/index");
+        assert!(ReadOnlyEvidenceIndex::open(&read_roots)?.is_none());
+        assert!(std::fs::read_dir(&index_path)?.next().is_none());
+
+        let mut writer = StoreEvidenceIndex::open(&store)?;
+        assert!(matches!(
+            ReadOnlyEvidenceIndex::open(&read_roots),
+            Err(IndexPublicationError::InitializationBusy)
+        ));
+        let history = synthetic_history(&mut writer)?;
+        let query = CoordinateQuery::default();
+        let expected = full_scan(&history, &query);
+        let limit = NonZeroUsize::new(expected.len()).ok_or("synthetic result count")?;
+        drop(writer);
+        assert!(index_path.join("evidence.sqlite3-wal").metadata()?.len() > 0);
+
+        let contents = || -> Result<std::collections::BTreeMap<_, _>, std::io::Error> {
+            std::fs::read_dir(&index_path)?
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok((entry.file_name(), std::fs::read(entry.path())?))
+                })
+                .collect()
+        };
+        let before = contents()?;
+        let mut reader = ReadOnlyEvidenceIndex::open(&read_roots)?.ok_or("existing index")?;
+        assert!(matches!(
+            reader.query_evidence(&query, NonZeroUsize::MIN),
+            Err(QueryError::LimitExceeded)
+        ));
+        assert_eq!(reader.query_evidence(&query, limit)?, expected);
+        assert!(matches!(
+            StoreEvidenceIndex::open(&store),
+            Err(IndexPublicationError::InitializationBusy)
+        ));
+        drop(reader);
+        assert_eq!(before, contents()?);
+
+        let shared_memory = index_path.join("evidence.sqlite3-shm");
+        let held = directory.join("held-shared-memory");
+        std::fs::rename(&shared_memory, &held)?;
+        assert!(matches!(
+            ReadOnlyEvidenceIndex::open(&read_roots),
+            Err(IndexPublicationError::ReadOnlyWalUnavailable)
+        ));
+        assert!(!shared_memory.exists());
+        std::fs::rename(held, &shared_memory)?;
+
+        let mut writer = StoreEvidenceIndex::open(&store)?;
+        assert!(
+            writer
+                .checkpoint(super::super::CheckpointMode::Truncate)?
+                .complete()
+        );
+        drop(writer);
+        let wal = index_path.join("evidence.sqlite3-wal");
+        assert_eq!(wal.metadata()?.len(), 0);
+        std::fs::remove_file(wal)?;
+        std::fs::remove_file(shared_memory)?;
+        let before = contents()?;
+        let mut reader = ReadOnlyEvidenceIndex::open(&read_roots)?.ok_or("checkpointed index")?;
+        assert_eq!(reader.query_evidence(&query, limit)?, expected);
+        drop(reader);
+        assert_eq!(before, contents()?);
+        Ok(())
     }
 
     #[test]

@@ -3,10 +3,11 @@ use eqm_application::evaluation::{
 };
 use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
+    open_read_only_store,
     sqlite::{
         FreezeEvaluationError, FreezeEvaluationRequest, FrozenEvaluationInputs,
-        FrozenSupportingInput, FrozenVerificationInput, StoreEvidenceIndex, SupportingRecordError,
-        SupportingRecordExpectation,
+        FrozenSupportingInput, FrozenVerificationInput, ReadOnlyEvidenceIndex, StoreEvidenceIndex,
+        SupportingRecordError, SupportingRecordExpectation,
     },
     stage_evidence_object,
 };
@@ -879,6 +880,21 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         frozen.verification()[0].receipt(),
         later.verification()[0].receipt()
     );
+    drop(writer);
+    let read_only = open_read_only_store(StoreLocation::Development {
+        repository: &repository,
+    })?
+    .ok_or("existing evidence store")?;
+    let mut reader = ReadOnlyEvidenceIndex::open(&read_only)?.ok_or("existing evidence index")?;
+    let inspected = reader.freeze_evaluation_inputs(request()?)?;
+    assert_eq!(inspected.generation(), later.generation());
+    assert_eq!(inspected.evidence().len(), 3);
+    assert_eq!(
+        inspected.verification()[0].receipt(),
+        later.verification()[0].receipt()
+    );
+    drop(reader);
+    let mut writer = StoreEvidenceIndex::open(&store)?;
     let runtime_path = repository
         .join(".eqm/store/objects")
         .join(installed_runtime.digest().to_string());

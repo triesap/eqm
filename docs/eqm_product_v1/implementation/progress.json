@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S136",
+ "next_step": "S137",
  "implementation": "in_progress",
- "local_verification": "S135 accepted. Native macOS arm64 immutable decision snapshots, exact equivalent and changed snapshot identities, full standard gate and independent review passed. 135 numbered steps accepted.",
+ "local_verification": "S136 accepted. Native macOS arm64 read-only evidence inspection, coherent capture, full standard gate and independent review passed. 136 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2827,7 +2827,7 @@
   {
    "id": "S135",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "7fa07b9ab1d3afc12bf72cffd6c028923a83bfb1",
    "report": "implementation/reports/S135.md",
    "verification": ["canonical decision record retained semantic scope, exact selected receipts, evaluator, time, retry outcomes, reasons and waiver", "equivalent delivery order reproduced bytes and identity; changed time, input, selected receipt or clock policy yielded a new identity", "native owning, standard, package structure and independent source and evidence gates passed"],
    "baseline_exceptions": [],
@@ -2835,11 +2835,12 @@
   },
   {
    "id": "S136",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S136.md",
+   "verification": ["session inspection distinguishes absent and incomplete stores and rejects unavailable WAL without repair or creation", "bounded read-only queries and freezes preserve committed WAL and checkpointed records and expose no acquisition or publication authority", "native owning, compile-fail API, standard, package structure and independent source and evidence gates passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S137",
@@ -3765,7 +3766,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S135 accepted. S136 pending.",
+ "planning_status": "DEV-037 product scope approved. S136 accepted. S137 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3872,10 +3873,10 @@
    "first_step": "S132",
    "last_step": "S143",
    "status": "in_progress",
-   "completed_steps": 4,
+   "completed_steps": 5,
    "total_steps": 12,
-   "accepted_steps": 4,
-   "next_step": "S136"
+   "accepted_steps": 5,
+   "next_step": "S137"
   },
   {
    "id": "EQM-P10",
@@ -4140,7 +4141,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S136",
+ "next_checkpoint": "S137",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5244,7 +5245,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S136",
+ "first_unfinished_original_step": "S137",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

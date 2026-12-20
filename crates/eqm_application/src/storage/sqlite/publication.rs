@@ -6,7 +6,8 @@ use super::contention::{
 };
 use super::{IndexSchemaError, SqliteEvidenceIndex, contention, verify_schema};
 use crate::storage::{
-    InstallError, InstalledEvidenceObject, PublicationPinError, StoreRootError, StoreRoots,
+    InstallError, InstalledEvidenceObject, PublicationPinError, ReadOnlyStore, StoreRootError,
+    StoreRoots,
 };
 use eqm_domain::{EvidenceLineage, RawObjectDigest, SemanticEvidenceDigest, Sha256Digest};
 use eqm_protocol::{AdmittedEvidenceV2, V2DtoError, canonical_evidence_subject_v2};
@@ -29,6 +30,8 @@ use std::os::unix::fs::MetadataExt;
 
 const DATABASE_NAME: &str = "evidence.sqlite3";
 const ROLLBACK_JOURNAL_NAME: &str = "evidence.sqlite3-journal";
+const WAL_NAME: &str = "evidence.sqlite3-wal";
+const SHM_NAME: &str = "evidence.sqlite3-shm";
 
 /// A checked original could not be made visible through the local index.
 #[derive(Debug)]
@@ -39,6 +42,8 @@ pub enum IndexPublicationError {
     PublicationPin(PublicationPinError),
     /// A database entry or sidecar changed or is unsafe.
     UnsafeDatabase,
+    /// WAL inspection requires existing shared memory and a non-root user.
+    ReadOnlyWalUnavailable,
     /// Another connection is preparing the index.
     InitializationBusy,
     /// The installed receipt belongs to a different store.
@@ -75,6 +80,9 @@ impl Display for IndexPublicationError {
                 write!(formatter, "cannot protect evidence read: {error}")
             }
             Self::UnsafeDatabase => formatter.write_str("evidence index entry is unsafe"),
+            Self::ReadOnlyWalUnavailable => formatter.write_str(
+                "evidence WAL inspection requires existing shared memory and a non-root user",
+            ),
             Self::InitializationBusy => {
                 formatter.write_str("evidence index initialization is busy")
             }
@@ -201,6 +209,80 @@ pub struct StoreEvidenceIndex<'a> {
     // Declared after the connection so that it is released only after the
     // connection has closed: ownership ends after the last possible write.
     _directory_lock: IndexDirectoryLock,
+}
+
+/// A native SQLite inspection handle with no publication or execution capability.
+pub struct ReadOnlyEvidenceIndex<'a> {
+    pub(super) store: &'a StoreRoots,
+    pub(super) database: Stat,
+    pub(super) deadline: OperationDeadline,
+    pub(super) connection: Connection,
+    _directory_lock: IndexDirectoryLock,
+}
+
+impl<'a> ReadOnlyEvidenceIndex<'a> {
+    /// Opens an existing index, or reports absence without bootstrapping it.
+    /// An active writer can temporarily make the inspection unavailable.
+    pub fn open(store: &'a ReadOnlyStore) -> Result<Option<Self>, IndexPublicationError> {
+        let store = &store.0;
+        let lock = PreparedDatabase::lock_directory(store, FlockOperation::NonBlockingLockShared)?;
+        let Some(database) = inspect_entries(store)? else {
+            return Ok(None);
+        };
+        refuse_rollback_journal(&lock)?;
+        let (version, source, thread_safe, wal_omitted) =
+            linked_identity(&Connection::open_in_memory()?)?;
+        check_linked_identity(&version, &source, thread_safe, wal_omitted)
+            .map_err(IndexPublicationError::Runtime)?;
+        let directory = store
+            .index_directory()
+            .map_err(IndexPublicationError::Store)?;
+        let path = directory.join(DATABASE_NAME);
+        // The shared namespace lock excludes every owned writer. Immutable
+        // mode reads the checkpointed database without creating sidecars.
+        // With a WAL present, the pinned SQLite build reads an existing SHM
+        // file in read-only mode and reconstructs its index in memory when
+        // needed. Immutable mode would ignore uncheckpointed WAL frames.
+        let existing = |name| match statat(&lock, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(IndexPublicationError::Io(error.into())),
+        };
+        let options = if existing(WAL_NAME)? {
+            // The Unix VFS attempts fchown on SHM when run as root, even
+            // for readonly_shm connections.
+            if geteuid().as_raw() == 0 || !existing(SHM_NAME)? {
+                return Err(IndexPublicationError::ReadOnlyWalUnavailable);
+            }
+            "?mode=ro&readonly_shm=1"
+        } else {
+            "?mode=ro&immutable=1"
+        };
+        let mut uri = String::from("file:");
+        use std::fmt::Write;
+        for byte in path.as_os_str().as_encoded_bytes() {
+            write!(&mut uri, "%{byte:02X}")
+                .map_err(|error| IndexPublicationError::Io(io::Error::other(error)))?;
+        }
+        uri.push_str(options);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let mut connection = Connection::open_with_flags(uri, flags)?;
+        let deadline = OperationDeadline::default();
+        deadline.install(&mut connection)?;
+        PreparedDatabase::disable_checkpoint_on_close(&connection)?;
+        connection.pragma_update(None, "temp_store", "MEMORY")?;
+        check_current_database(store, &database, &connection)?;
+        Ok(Some(Self {
+            store,
+            database,
+            deadline,
+            connection,
+            _directory_lock: lock,
+        }))
+    }
 }
 
 struct IndexDirectoryLock(OwnedFd);
@@ -386,6 +468,13 @@ impl<'a> PreparedDatabase<'a> {
     }
 
     fn lock_index(store: &StoreRoots) -> Result<IndexDirectoryLock, IndexPublicationError> {
+        Self::lock_directory(store, FlockOperation::NonBlockingLockExclusive)
+    }
+
+    fn lock_directory(
+        store: &StoreRoots,
+        operation: FlockOperation,
+    ) -> Result<IndexDirectoryLock, IndexPublicationError> {
         store
             .index_directory()
             .map_err(IndexPublicationError::Store)?;
@@ -399,7 +488,7 @@ impl<'a> PreparedDatabase<'a> {
             Mode::empty(),
         )
         .map_err(|error| IndexPublicationError::Io(error.into()))?;
-        match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+        match flock(&lock, operation) {
             Ok(()) => Ok(IndexDirectoryLock(lock)),
             Err(Errno::WOULDBLOCK) => Err(IndexPublicationError::InitializationBusy),
             Err(error) => Err(IndexPublicationError::Io(error.into())),
@@ -558,15 +647,7 @@ impl<'a> PreparedDatabase<'a> {
         {
             // Refuse rollback mode before opening read-write, which could
             // replay a hot rollback journal while loading the schema.
-            match statat(&self.lock, ROLLBACK_JOURNAL_NAME, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(_) => {
-                    return Err(IndexPublicationError::Runtime(
-                        RuntimeAdmissionError::JournalMode("rollback journal present".into()),
-                    ));
-                }
-                Err(Errno::NOENT) => {}
-                Err(error) => return Err(IndexPublicationError::Io(error.into())),
-            }
+            refuse_rollback_journal(&self.lock)?;
             let mut probe =
                 Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             deadline.install(&mut probe)?;
@@ -610,6 +691,16 @@ impl<'a> PreparedDatabase<'a> {
     }
 }
 
+fn refuse_rollback_journal(lock: &IndexDirectoryLock) -> Result<(), IndexPublicationError> {
+    match statat(lock, ROLLBACK_JOURNAL_NAME, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Err(IndexPublicationError::Runtime(
+            RuntimeAdmissionError::JournalMode("rollback journal present".into()),
+        )),
+        Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err(IndexPublicationError::Io(error.into())),
+    }
+}
+
 pub(super) fn same_store(
     left: &StoreRoots,
     right: &StoreRoots,
@@ -635,12 +726,7 @@ fn same_entry(left: &Stat, right: &Stat) -> bool {
 fn inspect_entries(store: &StoreRoots) -> Result<Option<Stat>, IndexPublicationError> {
     let mut database = None;
     let mut sidecar = false;
-    for name in [
-        DATABASE_NAME,
-        ROLLBACK_JOURNAL_NAME,
-        "evidence.sqlite3-wal",
-        "evidence.sqlite3-shm",
-    ] {
+    for name in [DATABASE_NAME, ROLLBACK_JOURNAL_NAME, WAL_NAME, SHM_NAME] {
         let entry = match statat(store.index(), name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(entry) => entry,
             Err(Errno::NOENT) => continue,

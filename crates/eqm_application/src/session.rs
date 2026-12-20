@@ -105,6 +105,16 @@ impl PreparedSession {
         &self.repository_root
     }
 
+    /// Finds an existing development evidence store for inspection.
+    /// A workspace can be prepared successfully with no generated evidence.
+    pub fn evidence_store(
+        &self,
+    ) -> Result<Option<crate::storage::ReadOnlyStore>, crate::storage::StoreRootError> {
+        crate::storage::open_read_only_store(crate::storage::StoreLocation::Development {
+            repository: self.repository_root(),
+        })
+    }
+
     /// Returns the finalized graph used by every query in the session.
     #[must_use]
     pub const fn finalized(&self) -> &FinalizedWorkspaceGraph {
@@ -665,6 +675,35 @@ mod tests {
         assert_eq!(moved.evaluation_time(), later_at);
         assert_eq!(first.workspace_digest(), moved.workspace_digest());
         assert_eq!(first.finalized(), moved.finalized());
+        Ok(())
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn preparing_an_inspection_does_not_initialize_generated_evidence() -> Result<(), Box<dyn Error>>
+    {
+        let fixture = example()?;
+        let generated = fixture.path().join(".eqm");
+        let request = SessionRequest::new(None, "2026-01-02T03:04:05Z".parse()?);
+        let session = prepare(&request, fixture.path())?;
+        assert!(session.evidence_store()?.is_none());
+        assert!(!generated.exists());
+
+        fs::create_dir(&generated)?;
+        assert!(session.evidence_store()?.is_none());
+        assert!(fs::read_dir(&generated)?.next().is_none());
+
+        use std::os::unix::fs::DirBuilderExt;
+        let partial = generated.join("store");
+        fs::DirBuilder::new().mode(0o700).create(&partial)?;
+        assert!(matches!(
+            session.evidence_store(),
+            Err(crate::storage::StoreRootError::IncompleteLayout)
+        ));
+        assert!(fs::read_dir(partial)?.next().is_none());
         Ok(())
     }
 }

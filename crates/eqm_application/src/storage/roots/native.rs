@@ -53,6 +53,21 @@ struct SelectedRoot {
     parents: Vec<File>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Access {
+    Existing,
+    Initialize,
+}
+
+impl Access {
+    fn missing(self, parent: &File, name: &OsStr) -> Result<Option<File>, StoreRootError> {
+        match self {
+            Self::Existing => Ok(None),
+            Self::Initialize => create_directory(parent, name).map(Some),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PublicationNamespace {
     path: PathBuf,
@@ -206,7 +221,8 @@ fn protected_root(
     candidate_repository: &Path,
     worker_writable_roots: &[&Path],
     worker_uid: u32,
-) -> Result<SelectedRoot, StoreRootError> {
+    access: Access,
+) -> Result<Option<SelectedRoot>, StoreRootError> {
     if worker_uid == 0 || worker_uid == geteuid().as_raw() {
         return Err(StoreRootError::UnseparatedWorker);
     }
@@ -242,7 +258,10 @@ fn protected_root(
         Some(root) => root,
         None => {
             require_current_directory(&parent.opened, parent_path, true)?;
-            create_directory(&parent.opened, name)?
+            let Some(root) = access.missing(&parent.opened, name)? else {
+                return Ok(None);
+            };
+            root
         }
     };
     let identity = check_private(&root)?;
@@ -254,13 +273,16 @@ fn protected_root(
     {
         return Err(StoreRootError::CandidateWritable);
     }
-    Ok(SelectedRoot {
+    Ok(Some(SelectedRoot {
         directory: root,
         parents: vec![parent.opened],
-    })
+    }))
 }
 
-fn development_root(repository: &Path) -> Result<SelectedRoot, StoreRootError> {
+fn development_root(
+    repository: &Path,
+    access: Access,
+) -> Result<Option<SelectedRoot>, StoreRootError> {
     let repository = open_chain(repository, false)?.opened;
     let name = OsStr::new(".eqm");
     let generated = match open_optional(&repository, name)? {
@@ -268,23 +290,38 @@ fn development_root(repository: &Path) -> Result<SelectedRoot, StoreRootError> {
             check_owner(&metadata(&directory)?, false)?;
             directory
         }
-        None => create_directory(&repository, name)?,
+        None => {
+            let Some(directory) = access.missing(&repository, name)? else {
+                return Ok(None);
+            };
+            directory
+        }
     };
     let directory = match open_store_child(&generated, "store")? {
         Some(directory) => directory,
-        None => create_directory(&generated, OsStr::new("store"))?,
+        None => {
+            let Some(directory) = access.missing(&generated, OsStr::new("store"))? else {
+                return Ok(None);
+            };
+            directory
+        }
     };
-    Ok(SelectedRoot {
+    Ok(Some(SelectedRoot {
         directory,
         parents: vec![generated, repository],
-    })
+    }))
 }
 
-pub(super) fn initialize(location: StoreLocation<'_>) -> Result<StoreRoots, StoreRootError> {
+pub(super) fn open_layout(
+    location: StoreLocation<'_>,
+    access: Access,
+) -> Result<Option<StoreRoots>, StoreRootError> {
     match location {
         StoreLocation::Development { repository } => {
-            let root = development_root(repository)?;
-            initialize_layout(root, &repository.join(".eqm/store"), false)
+            let Some(root) = development_root(repository, access)? else {
+                return Ok(None);
+            };
+            open_children(root, &repository.join(".eqm/store"), false, access)
         }
         StoreLocation::Protected {
             directory,
@@ -292,22 +329,27 @@ pub(super) fn initialize(location: StoreLocation<'_>) -> Result<StoreRoots, Stor
             worker_writable_roots,
             worker_uid,
         } => {
-            let root = protected_root(
+            let Some(root) = protected_root(
                 directory,
                 candidate_repository,
                 worker_writable_roots,
                 worker_uid,
-            )?;
-            initialize_layout(root, directory, true)
+                access,
+            )?
+            else {
+                return Ok(None);
+            };
+            open_children(root, directory, true, access)
         }
     }
 }
 
-fn initialize_layout(
+fn open_children(
     selected: SelectedRoot,
     directory: &Path,
     protected: bool,
-) -> Result<StoreRoots, StoreRootError> {
+    access: Access,
+) -> Result<Option<StoreRoots>, StoreRootError> {
     let root = selected.directory;
     require_current_directory(&root, directory, protected)?;
     // Inspect the entire existing layout before creating any missing child.
@@ -315,16 +357,20 @@ fn initialize_layout(
     let objects = open_store_child(&root, "objects")?;
     let index = open_store_child(&root, "index")?;
     let finish = |child: Option<File>, name: &str| match child {
-        Some(child) => Ok(child),
+        Some(child) => Ok(Some(child)),
         None => {
             require_current_directory(&root, directory, protected)?;
-            create_directory(&root, OsStr::new(name))
+            access.missing(&root, OsStr::new(name))
         }
     };
-    let staging = finish(staging, "staging")?;
-    let objects = finish(objects, "objects")?;
-    let index = finish(index, "index")?;
-    Ok(StoreRoots {
+    let (Some(staging), Some(objects), Some(index)) = (
+        finish(staging, "staging")?,
+        finish(objects, "objects")?,
+        finish(index, "index")?,
+    ) else {
+        return Err(StoreRootError::IncompleteLayout);
+    };
+    Ok(Some(StoreRoots {
         root,
         staging,
         objects,
@@ -334,7 +380,7 @@ fn initialize_layout(
             protected,
             parents: selected.parents,
         },
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -352,12 +398,13 @@ mod tests {
         let candidate = fixture.path().join("candidate");
         fs::create_dir(&candidate)?;
         let worker_uid = if geteuid().as_raw() == 1 { 2 } else { 1 };
-        let retained = protected_root(&protected, &candidate, &[], worker_uid)?;
+        let retained = protected_root(&protected, &candidate, &[], worker_uid, Access::Initialize)?
+            .ok_or("initialized root")?;
         let moved = candidate.join("moved");
         fs::rename(&protected, &moved)?;
         fs::create_dir(&protected)?;
         assert!(matches!(
-            initialize_layout(retained, &protected, true),
+            open_children(retained, &protected, true, Access::Initialize),
             Err(StoreRootError::NamespaceChanged)
         ));
         assert!(fs::read_dir(moved)?.next().is_none());

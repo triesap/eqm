@@ -7,13 +7,13 @@ use super::receipts::{
 use super::snapshots::read_snapshot_rows;
 use super::supporting::{load_supporting_original, supporting_length_at};
 use super::{
-    IndexPublicationError, SnapshotError, SnapshotReference, StoreEvidenceIndex,
-    SupportingRecordError, SupportingRecordExpectation, VerificationReceiptError,
-    VerificationReceiptExpectation, verify_schema,
+    BusyBudget, IndexPublicationError, ReadOnlyEvidenceIndex, SnapshotError, SnapshotReference,
+    StoreEvidenceIndex, SupportingRecordError, SupportingRecordExpectation,
+    VerificationReceiptError, VerificationReceiptExpectation, verify_schema,
 };
 use crate::authority::ProtectedEvaluatorReceipt;
 use crate::storage::{
-    InstallError, objects::read_installed_original_named, retention::PublicationPin,
+    InstallError, StoreRoots, objects::read_installed_original_named, retention::PublicationPin,
 };
 use crate::{MAX_EVIDENCE_READ, PreparedObligationIdentities};
 use eqm_domain::{
@@ -25,7 +25,8 @@ use eqm_engine::{
     CampaignPolicy, EvaluationMode, MAX_COMPLETE_COVERAGE_WORK, ObligationKey,
     ReferenceExpectation, ScopeSubject, TruthValue, VerificationBinding,
 };
-use rusqlite::TransactionBehavior;
+use rusqlite::{Connection, TransactionBehavior};
+use rustix::fs::Stat;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroUsize;
@@ -603,16 +604,50 @@ impl StoreEvidenceIndex<'_> {
         &mut self,
         request: FreezeEvaluationRequest<'_>,
     ) -> Result<FrozenEvaluationInputs, FreezeEvaluationError> {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        EvaluationRead {
+            store: self.store,
+            database: &self.database,
+            connection: &mut self.index.connection,
+        }
+        .capture(request)
+    }
+}
+
+impl ReadOnlyEvidenceIndex<'_> {
+    /// Captures selected immutable inputs without creating or writing store state.
+    pub fn freeze_evaluation_inputs(
+        &mut self,
+        request: FreezeEvaluationRequest<'_>,
+    ) -> Result<FrozenEvaluationInputs, FreezeEvaluationError> {
+        let _deadline = self.deadline.start(BusyBudget::ceiling().duration());
+        EvaluationRead {
+            store: self.store,
+            database: &self.database,
+            connection: &mut self.connection,
+        }
+        .capture(request)
+    }
+}
+
+struct EvaluationRead<'a> {
+    store: &'a StoreRoots,
+    database: &'a Stat,
+    connection: &'a mut Connection,
+}
+
+impl EvaluationRead<'_> {
+    fn capture(
+        self,
+        request: FreezeEvaluationRequest<'_>,
+    ) -> Result<FrozenEvaluationInputs, FreezeEvaluationError> {
         use FreezeEvaluationError as Error;
         validate_context(&request)?;
-        let _deadline = self.deadline.start(self.busy_budget().duration());
         let store = self.store;
         let _pin = PublicationPin::acquire(store)
             .map_err(|error| Error::Index(IndexPublicationError::PublicationPin(error)))?;
-        check_current_database(store, &self.database, &self.index.connection)
-            .map_err(Error::Index)?;
+        check_current_database(store, self.database, self.connection).map_err(Error::Index)?;
         let transaction = self
-            .index
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(|error| Error::Index(error.into()))?;
@@ -670,7 +705,7 @@ impl StoreEvidenceIndex<'_> {
             }
             receipts.push((input, key.binding, receipt_length, material));
         }
-        check_current_database(store, &self.database, &transaction).map_err(Error::Index)?;
+        check_current_database(store, self.database, &transaction).map_err(Error::Index)?;
         transaction
             .commit()
             .map_err(|error| Error::Index(error.into()))?;
@@ -746,8 +781,7 @@ impl StoreEvidenceIndex<'_> {
             return Err(Error::ForeignContext);
         }
 
-        check_current_database(store, &self.database, &self.index.connection)
-            .map_err(Error::Index)?;
+        check_current_database(store, self.database, self.connection).map_err(Error::Index)?;
         let mut projection = b"eqm:frozen-index-generation:v1\0".to_vec();
         projection.extend_from_slice(evidence_generation.as_bytes());
         for entry in &evidence {

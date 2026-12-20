@@ -15,7 +15,10 @@ use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroUsize;
 
 mod roots;
-pub use roots::{StoreLocation, StoreRootError, StoreRoots, initialize_store_roots};
+pub use roots::{
+    ReadOnlyStore, StoreLocation, StoreRootError, StoreRoots, initialize_store_roots,
+    open_read_only_store,
+};
 pub mod sqlite;
 
 #[cfg(any(
