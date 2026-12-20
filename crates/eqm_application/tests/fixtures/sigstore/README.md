@@ -13,3 +13,13 @@ are public test material. [Pinned upstream files](https://github.com/sigstore/si
 
 The test pins the staging root shipped in sigstore-trust-root 0.18.0.
 Runtime verification requires explicit trust inputs from the operator.
+
+The linked backend exercises the unchanged signature with the expected
+signer and issuer, and rejects a different identity, issuer, or root pin.
+The protected application test checks the same offline original alongside
+builder, subject, material, time, configuration, and evaluator controls.
+The admitted evidence test refuses an attempt absent from the declared
+execution. It also refuses to import a checked receipt for a different
+original from a second execution into a fresh SQLite store. Historical
+replay of the staging bundle preserves unresolved release eligibility.
+Live identity and network verification remain unconfigured in these tests.

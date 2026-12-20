@@ -390,7 +390,11 @@ reporting in admitted evaluation. See the [S128 report](reports/S128.md).
 S129 qualified registered verifier dispatch and removed verified trust
 from CI-delegated preparation. See the [S129 report](reports/S129.md).
 
-There are 129 numbered local acceptances. S130–S211 remain (82 steps). The owner approved the two real product
+S130 qualified offline verification refusals, declared attempt admission,
+and native receipt isolation across originals and evaluator contexts. See the
+[S130 report](reports/S130.md).
+
+There are 130 numbered local acceptances. S131–S211 remain (81 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

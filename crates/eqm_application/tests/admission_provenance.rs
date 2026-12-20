@@ -1786,6 +1786,83 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
                 .assessment(),
             evidence_report.assessment()
         );
+
+        let original_lineage = lineage()?;
+        let attempt = eqm_domain::AttemptId::new("attempt.second")?;
+        let second_lineage = EvidenceLineage::from_parts(EvidenceLineageParts {
+            plan: Some(original_lineage.plan().clone()),
+            campaign: Some(original_lineage.campaign().clone()),
+            run: Some(original_lineage.run().clone()),
+            logical_case: Some(original_lineage.logical_case().clone()),
+            attempt: Some(attempt.clone()),
+        })?;
+        assert!(matches!(
+            admit_evidence_bytes(&copied_original, &second_lineage, &execution()?, &context),
+            Err(EvidenceConversionError::Admission(
+                EvidenceAdmissionError::Lineage(
+                    eqm_domain::EvidenceResultBuildError::AttemptNotDeclared
+                )
+            ))
+        ));
+
+        let second_execution = EvidenceExecution::new(
+            second_lineage.run().clone(),
+            second_lineage.logical_case().clone(),
+            vec![attempt],
+        )?;
+        let mut second_record = sealed.record().clone();
+        let EvidencePayloadV2Dto::Test { execution } = &mut second_record.payload else {
+            return Err("fixture executable evidence".into());
+        };
+        execution.attempts[0].message = Some("second fixture execution".to_owned());
+        let second_record = seal(second_record)?;
+        let second_attempt = admit_evidence_bytes(
+            second_record.raw_bytes(),
+            &second_lineage,
+            &second_execution,
+            &context,
+        )?;
+        let second_binding = VerificationBinding {
+            object: VerificationObject::Evidence(second_attempt.semantic_identity()),
+            ..binding.clone()
+        };
+        let second_request = VerificationRequest::for_evidence(
+            &second_attempt,
+            material(),
+            VerificationCoordinates {
+                binding: &second_binding,
+                ..coordinates
+            },
+            &policy,
+        )?
+        .with_signer_authorization(&evidence_grant)?;
+        let second_report = current(&second_request, &evidence_grant, policy.producer.clone())?;
+        assert_eq!(
+            second_report.assessment().status(),
+            VerificationStatus::MeetsMinimum
+        );
+        assert_ne!(second_report.request(), evidence_report.request());
+        assert!(matches!(
+            destination_index.import_checked_verification(
+                &receipt_original,
+                &second_request,
+                &verifier,
+                binding.evaluated_at
+            ),
+            Err(VerificationReceiptError::WrongContext)
+        ));
+        set_observation(&imported_request, &evidence_grant, policy.producer.clone())?;
+        assert_eq!(
+            destination_index
+                .replay_checked_verification(
+                    receipt,
+                    &imported_request,
+                    &verifier,
+                    binding.evaluated_at
+                )?
+                .assessment(),
+            evidence_report.assessment()
+        );
     }
     let release_report = current(&release_request, &release_grant, policy.producer.clone())?;
     let runtime_report = current(&runtime_request, &runtime_grant, policy.producer.clone())?;

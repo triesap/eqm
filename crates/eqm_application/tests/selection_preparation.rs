@@ -965,6 +965,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     assert_ne!(archived.request(), archived_request()?.identity());
     assert_eq!(archived.request(), replayed.request());
     assert_eq!(archived.evaluated_at(), archived_at);
+    assert_eq!(archived.status(), VerificationStatus::Unknown);
     assert_eq!(archived.status(), replayed.status());
     assert_eq!(archived.reasons(), replayed.reasons());
     assert!(
@@ -1224,7 +1225,60 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     ))]
-    check_retained_verification(&request, &report, &adapter, time)?;
+    {
+        use eqm_application::authority::EvaluatorObservation;
+
+        let mut other_evaluator = configured_baseline::evaluator_identity()?;
+        other_evaluator.configuration = Sha256Digest::hash_content(b"other evaluator settings");
+        let other_provider = MeasuredProvider {
+            configuration: configured_baseline::configuration_with_pins(
+                authority_request,
+                &provider.material,
+                other_evaluator.clone(),
+                policy.digest()?,
+            )?,
+            material: provider.material.clone(),
+            observation: Some(EvaluatorObservation::from_operator(
+                authority_request,
+                other_evaluator,
+            )),
+            verifier: Some(&adapter),
+        };
+        let other_prepared = prepare_protected_obligations(
+            graph,
+            authority_request.mode,
+            &input,
+            Some(&other_provider),
+            Some(release_context),
+        )?;
+        let other_selected = prepare_expected_selections(graph, &other_prepared, None)?;
+        let other_identities = prepare_obligation_identities(graph, &other_selected)?;
+        let other_binding = VerificationBinding {
+            obligation: other_identities
+                .identities()
+                .get(coordinate)
+                .ok_or("other evaluator obligation")?
+                .digest(),
+            ..binding.clone()
+        };
+        let other_request = VerificationRequest::for_release_record(
+            VerificationOriginals {
+                payload: &record_original,
+                payload_digest: Sha256Digest::hash_content(&record_original),
+                material: material_originals(bundle, root, root_digest, &revocation),
+            },
+            VerificationCoordinates {
+                preparation: &other_prepared,
+                identities: &other_identities,
+                binding: &other_binding,
+                ..coordinates
+            },
+            &policy,
+            &eqm_engine::ReleaseSubject::from(&typed_release),
+        )?
+        .with_signer_authorization(&grant)?;
+        check_retained_verification(&request, &report, &other_request, &adapter, time)?;
+    }
     let mut diagnostic = adapter.fixture_result()?.clone();
     diagnostic.request = diagnostic_request.identity();
     adapter.result.replace(Some(diagnostic));
@@ -1513,6 +1567,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
 fn check_retained_verification(
     request: &eqm_application::VerificationRequest<'_>,
     report: &eqm_application::VerificationReport,
+    other_evaluator_request: &eqm_application::VerificationRequest<'_>,
     verifier: &VerificationFixtureAdapter,
     time: UtcInstant,
 ) -> Result<(), Box<dyn Error>> {
@@ -1539,6 +1594,25 @@ fn check_retained_verification(
     assert_eq!(checked.assessment(), report.assessment());
     assert_eq!(checked.payload_digest(), report.payload_digest());
     assert_eq!(checked.effective_trust(), report.effective_trust());
+    assert_eq!(
+        other_evaluator_request.originals().payload,
+        request.originals().payload
+    );
+    assert_ne!(other_evaluator_request.identity(), request.identity());
+    let mut other_observation = verifier.fixture_result()?.clone();
+    other_observation.request = other_evaluator_request.identity();
+    let before = verifier.result.replace(Some(other_observation));
+    let other_report =
+        eqm_application::verify_protected_input(other_evaluator_request, verifier, time)?;
+    assert_eq!(other_report.effective_trust(), report.effective_trust());
+    assert_ne!(other_report.evaluator_receipt(), report.evaluator_receipt());
+    let refused =
+        index.replay_checked_verification(receipt, other_evaluator_request, verifier, time);
+    verifier.result.replace(before);
+    assert!(matches!(
+        refused,
+        Err(VerificationReceiptError::WrongContext)
+    ));
     let mut different = verifier.fixture_result()?.clone();
     different.producer = Some("producer://ci/fixture/substituted".parse()?);
     let before = verifier.result.replace(Some(different));
