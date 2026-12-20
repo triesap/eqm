@@ -90,7 +90,10 @@ pub use provenance::{
     PolicyProvenanceError, PolicyProvenanceV2, TargetConfigurationError, prepare_policy_provenance,
     prepare_target_configuration,
 };
-pub use query::{PreparedObligationQuery, QueryPreparationError, prepare_obligation_query};
+pub use query::{
+    DevelopmentScopeError, PreparedObligationQuery, QueryPreparationError,
+    prepare_development_scope, prepare_obligation_query,
+};
 pub use selection::{
     ObligationPreparationError, PolicyReference, PolicySelectionRequest, PreparedObligations,
     ProfileSelection, ProtectedPreparationError, SelectionPreparationError, applicability_context,

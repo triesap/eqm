@@ -3,7 +3,7 @@ use super::{CommandExecution, evaluation};
 use crate::cli::{OutputFormat, ParsedCli};
 use crate::renderer::OutputPayload;
 use crate::session::{SessionError, SessionRequest, prepare};
-use eqm_application::{QueryPreparationError, prepare_obligation_query};
+use eqm_application::{QueryPreparationError, prepare_development_scope, prepare_obligation_query};
 use eqm_protocol::*;
 use std::error::Error;
 use std::path::Path;
@@ -108,17 +108,18 @@ fn execute_query(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Qu
         failure.source = source;
         failure
     })?;
-    let (_, derived) =
-        evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)
+    let selection =
+        evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)
             .map_err(|e| failed(ObligationQueryErrorCode::InvalidAuthority, e))?;
+    let (_, identities) = prepare_development_scope(session.finalized(), &selection)
+        .map_err(|e| failed(ObligationQueryErrorCode::InvalidAuthority, e))?;
     let time = session
         .evaluation_time()
         .to_string()
         .parse()
         .map_err(|e| failed(ObligationQueryErrorCode::InternalFailure, e))?;
-    let prepared =
-        prepare_obligation_query(session.finalized(), derived.identities(), time, offline)
-            .map_err(projection_error)?;
+    let prepared = prepare_obligation_query(session.finalized(), &identities, time, offline)
+        .map_err(projection_error)?;
     // The complete view must fit its actual CLI framing before a filter can
     // hide work and make an otherwise oversized result appear available.
     query_payload(

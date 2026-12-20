@@ -2,13 +2,17 @@
 #[path = "../src/test_support.rs"]
 #[allow(dead_code)] // The shared helper also serves other fixture families.
 mod test_support;
-use eqm_protocol::{ObligationsReportV2Dto, RESULT_SCHEMA_V2};
+use eqm_protocol::{
+    CanonicalSet, ObligationQueryFiltersV2, ObligationsReportV2Dto, RESULT_SCHEMA_V2,
+};
 use jsonschema::{Draft, Validator};
 use serde_json::Value;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+type WorkspaceSnapshot = std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>;
 
 fn validator() -> Result<Validator, Box<dyn Error>> {
     let path =
@@ -19,23 +23,17 @@ fn validator() -> Result<Validator, Box<dyn Error>> {
         .should_validate_formats(true)
         .build(&schema)?)
 }
-fn snapshot(
-    root: &Path,
-) -> Result<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>, Box<dyn Error>> {
-    fn walk(
-        root: &Path,
-        path: &Path,
-        out: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
-    ) -> Result<(), Box<dyn Error>> {
+fn snapshot(root: &Path) -> Result<WorkspaceSnapshot, Box<dyn Error>> {
+    fn walk(root: &Path, path: &Path, out: &mut WorkspaceSnapshot) -> Result<(), Box<dyn Error>> {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root)?.to_path_buf();
             if entry.file_type()?.is_dir() {
-                walk(root, &entry.path(), out)?;
+                out.insert(relative, None);
+                walk(root, &path, out)?;
             } else {
-                out.insert(
-                    entry.path().strip_prefix(root)?.to_path_buf(),
-                    fs::read(entry.path())?,
-                );
+                out.insert(relative, Some(fs::read(path)?));
             }
         }
         Ok(())
@@ -146,6 +144,206 @@ fn real_success_filtered_and_execution_error_outputs_validate() -> Result<(), Bo
     let unavailable = tempfile::tempdir()?;
     let unavailable = invoke(unavailable.path(), &["obligations"], 6, &v)?;
     assert_eq!(unavailable["error"]["code"], "unavailable_workspace");
+    Ok(())
+}
+
+#[test]
+fn actual_obligations_preserve_complete_application_scope() -> Result<(), Box<dyn Error>> {
+    let root = test_support::example_repository()?;
+    let contracts = root.path().join("eqm/contracts");
+    let config_path = root.path().join("eqm.toml");
+    let config = fs::read_to_string(&config_path)?.replace(
+        "[targets.ios]",
+        "[targets.ios]\nproviders = [\"provider.identity\"]",
+    );
+    fs::write(config_path, config)?;
+    fs::write(
+        contracts.join("provider.identity.toml"),
+        format!(
+            "schema = \"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/manifest/provider.schema.json\"\n\
+             id = \"provider.identity\"\nconfiguration_digest = \"{}\"\nowners = [\"owner://team/providers\"]\n",
+            eqm_domain::Sha256Digest::hash_content(b"provider configuration fixture")
+        ),
+    )?;
+    let provider_surface = contracts.join("auth.signup.identifier.toml");
+    let provider_requirement = fs::read_to_string(&provider_surface)?.replace(
+        "scope = \"each_target\"",
+        "scope = \"shared_provider\"\nprovider = \"provider.identity\"",
+    );
+    fs::write(&provider_surface, &provider_requirement)?;
+    fs::write(
+        contracts.join("scenario.cli.toml"),
+        r#"schema = "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/manifest/scenario.schema.json"
+id = "scenario.cli"
+revision = 1
+[[participants]]
+id = "actor"
+role = "edge"
+[participants.subject]
+target = "android"
+[[participants]]
+id = "observer"
+role = "observer"
+[participants.subject]
+target = "ios"
+[[dependencies]]
+from = "observer"
+to = "actor"
+"#,
+    )?;
+    let v = validator()?;
+    let unknown = invoke(root.path(), &["obligations"], 0, &v)?;
+    assert!(
+        unknown["result"]["records"]
+            .as_array()
+            .ok_or("records")?
+            .iter()
+            .any(|record| record["state"] == "unknown"
+                && record["reason"] == "missing_scope_authority")
+    );
+    let arguments = [
+        "--policy",
+        "consumer.critical_flow@1",
+        "--profile",
+        "audience.default@1=region:us",
+        "--scenario",
+        "account.create.signup.otp#valid_code_advances=scenario.cli@1",
+        "obligations",
+    ];
+    let actual = invoke(root.path(), &arguments, 0, &v)?;
+    let records = actual["result"]["records"]
+        .as_array()
+        .ok_or("scope records")?;
+    let find_subject = |kind| {
+        records
+            .iter()
+            .find(|record| record["coordinate"]["subject"]["kind"] == kind)
+            .ok_or("complete provider or scenario record")
+    };
+    let provider = find_subject("provider")?;
+    let scenario = find_subject("scenario")?;
+    assert_eq!(
+        provider["coordinate"]["subject"]["provider"],
+        "provider.identity"
+    );
+    assert_eq!(
+        scenario["coordinate"]["subject"]["scenario"]["id"],
+        "scenario.cli"
+    );
+    for record in [provider, scenario] {
+        let reference = record["reference"].as_str().ok_or("scope reference")?;
+        reference
+            .strip_prefix("eqm:v2:obligation:")
+            .ok_or("required reference")?
+            .parse::<eqm_domain::Sha256Digest>()?;
+    }
+    let time = actual["context"]["evaluated_at"]
+        .as_str()
+        .ok_or("evaluation time")?;
+    let session = eqm_application::prepare(
+        &eqm_application::SessionRequest::new(None, time.parse()?),
+        root.path(),
+    )?;
+    let request = eqm_application::PolicySelectionRequest::development(
+        Some(eqm_application::PolicyReference::new(
+            "consumer.critical_flow".parse()?,
+            Some(eqm_domain::Revision::new(1)?),
+        )),
+        vec![eqm_application::ProfileSelection::new(
+            "audience.default".parse()?,
+            Some(eqm_domain::Revision::new(1)?),
+            vec![("region".parse()?, Some("us".parse()?))],
+        )],
+    )
+    .with_scope_bindings(eqm_domain::RequirementScenarioBindings::new(vec![(
+        "account.create.signup.otp#valid_code_advances".parse()?,
+        eqm_domain::ScenarioRef::new("scenario.cli".parse()?, eqm_domain::Revision::new(1)?),
+    )])?);
+    let (_, identities) =
+        eqm_application::prepare_development_scope(session.finalized(), &request)?;
+    let expected = eqm_application::prepare_obligation_query(
+        session.finalized(),
+        &identities,
+        time.parse()?,
+        false,
+    )?
+    .view(ObligationQueryFiltersV2 {
+        unit: None,
+        target: None,
+        statuses: CanonicalSet::empty(),
+    })?;
+    assert_eq!(serde_json::to_value(expected)?, actual);
+
+    fs::write(
+        provider_surface,
+        format!(
+            "{provider_requirement}\n[requirements.applicability]\ndimension = \"region\"\noperator = \"eq\"\nvalue = \"eu\"\n"
+        ),
+    )?;
+    let inapplicable = invoke(root.path(), &arguments, 0, &v)?;
+    assert!(
+        inapplicable["result"]["records"]
+            .as_array()
+            .ok_or("records")?
+            .iter()
+            .any(|record| record["requirement"]
+                == "account.create.signup.identifier#email_default"
+                && record["state"] == "not_applicable"
+                && record["reason"] == "not_applicable")
+    );
+    Ok(())
+}
+
+#[test]
+fn actual_obligations_reject_duplicate_profiles_and_ambiguous_policy() -> Result<(), Box<dyn Error>>
+{
+    let root = test_support::example_repository()?;
+    let v = validator()?;
+    let duplicate = invoke(
+        root.path(),
+        &[
+            "--profile",
+            "audience.default@1=region:us",
+            "--profile",
+            "audience.default@1=region:us",
+            "obligations",
+        ],
+        6,
+        &v,
+    )?;
+    assert_eq!(duplicate["error"]["code"], "invalid_authority");
+    assert!(
+        duplicate["error"]["message"]
+            .as_str()
+            .ok_or("profile error")?
+            .contains("selected more than once")
+    );
+    let policies = root.path().join("eqm/policies");
+    let policy = fs::read_to_string(policies.join("consumer.critical_flow.toml"))?;
+    fs::write(
+        policies.join("consumer.critical_flow.rev2.toml"),
+        policy.replace("revision = 1", "revision = 2"),
+    )?;
+    let ambiguous = invoke(
+        root.path(),
+        &["--policy", "consumer.critical_flow", "obligations"],
+        6,
+        &v,
+    )?;
+    assert_eq!(ambiguous["error"]["code"], "invalid_authority");
+    assert!(
+        ambiguous["error"]["message"]
+            .as_str()
+            .ok_or("authority error")?
+            .contains("multiple revisions")
+    );
+    let exact = invoke(
+        root.path(),
+        &["--policy", "consumer.critical_flow@2", "obligations"],
+        0,
+        &v,
+    )?;
+    assert_eq!(exact["context"]["policy"]["revision"], 2);
     Ok(())
 }
 

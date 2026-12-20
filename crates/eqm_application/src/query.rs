@@ -1,5 +1,9 @@
 //! Complete pure pre-evidence scope projection, before presentation filtering.
-use crate::{ObligationIdentityError, PreparedObligationIdentities};
+use crate::{
+    ExpectedSelectionPreparationError, ObligationIdentityError, ObligationPreparationError,
+    PolicySelectionRequest, PreparedObligationIdentities, PreparedObligations,
+    prepare_expected_selections, prepare_obligation_identities, prepare_obligations_from_request,
+};
 use eqm_domain::UtcInstantV2;
 use eqm_engine::{AuthorityOrigin, EvaluationMode, FinalizedWorkspaceGraph, UnresolvedReason};
 use eqm_manifest::{
@@ -27,6 +31,54 @@ pub use decisions::{
     DecisionChangeError, DecisionChangeFeed, DecisionExplanation, DecisionFindings,
     DecisionProvenance, DecisionQueryError, DecisionSummary, PreparedDecisionQuery,
 };
+
+/// A complete development scope could not be prepared from the selected graph.
+#[derive(Debug)]
+pub enum DevelopmentScopeError {
+    /// The policy selection or complete scope derivation failed.
+    Obligations(ObligationPreparationError),
+    /// The pre-evidence selection expectations could not be prepared.
+    Expectations(ExpectedSelectionPreparationError),
+    /// Exact obligation references could not be constructed.
+    Identities(ObligationIdentityError),
+}
+
+impl Display for DevelopmentScopeError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Obligations(error) => Display::fmt(error, formatter),
+            Self::Expectations(error) => Display::fmt(error, formatter),
+            Self::Identities(error) => Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl Error for DevelopmentScopeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(match self {
+            Self::Obligations(error) => error,
+            Self::Expectations(error) => error,
+            Self::Identities(error) => error,
+        })
+    }
+}
+
+/// Resolves one development selection and retains its entire checked scope.
+/// The identities come from the same graph, applicability, and pre-evidence
+/// expectations as the derivation. Presentation filters are applied later.
+pub fn prepare_development_scope<'a>(
+    graph: &'a FinalizedWorkspaceGraph,
+    request: &PolicySelectionRequest,
+) -> Result<(PreparedObligations<'a>, PreparedObligationIdentities), DevelopmentScopeError> {
+    let prepared =
+        prepare_obligations_from_request(graph, EvaluationMode::Development, request, None)
+            .map_err(DevelopmentScopeError::Obligations)?;
+    let expected = prepare_expected_selections(graph, &prepared, None)
+        .map_err(DevelopmentScopeError::Expectations)?;
+    let identities = prepare_obligation_identities(graph, &expected)
+        .map_err(DevelopmentScopeError::Identities)?;
+    Ok((prepared, identities))
+}
 
 /// A projection failure keeps the complete query unavailable, never truncated.
 #[derive(Debug)]

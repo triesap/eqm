@@ -3,15 +3,13 @@
 use crate::session::PreparedSession;
 use eqm_application::{
     PolicyReference, PolicySelectionRequest, PreparedObligationIdentities, ProfileSelection,
-    prepare_expected_selections, prepare_obligation_identities, prepare_obligations_from_request,
+    prepare_development_scope,
 };
 use eqm_domain::{
     DimensionId, FullRequirementId, PolicyId, ProfileId, RequirementScenarioBindings, Revision,
     ScenarioId, ScenarioRef, SymbolicValueId,
 };
-use eqm_engine::{
-    EvaluationMode, Obligation, ObligationDerivation, ScopeSubject, SelectedPolicyProfiles,
-};
+use eqm_engine::{Obligation, ObligationDerivation, ScopeSubject, SelectedPolicyProfiles};
 use eqm_protocol::{FacetStatusDto, ObligationDto, ProfileValueDto};
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -20,7 +18,7 @@ use std::ops::Deref;
 #[cfg(test)]
 use eqm_application::{prepare_obligations, resolve_selection_request};
 #[cfg(test)]
-use eqm_engine::PolicyProfileRequest;
+use eqm_engine::{EvaluationMode, PolicyProfileRequest};
 
 /// Parses CLI policy/profile arguments and resolves them through the shared
 /// application operation.
@@ -89,12 +87,6 @@ pub struct PreparedQueryDerivation {
     derivation: ObligationDerivation,
     identities: PreparedObligationIdentities,
 }
-impl PreparedQueryDerivation {
-    /// Borrows the complete checked pre-filter identity map retained by preparation.
-    pub const fn identities(&self) -> &PreparedObligationIdentities {
-        &self.identities
-    }
-}
 impl Deref for PreparedQueryDerivation {
     type Target = ObligationDerivation;
     fn deref(&self) -> &Self::Target {
@@ -110,14 +102,7 @@ pub fn derive_with_policy<'a>(
     scenarios: &[String],
 ) -> Result<(SelectedPolicyProfiles<'a>, PreparedQueryDerivation), Box<dyn Error>> {
     let input = selection_request_with_scopes(policy, requested, scenarios)?;
-    let prepared = prepare_obligations_from_request(
-        session.finalized(),
-        EvaluationMode::Development,
-        &input,
-        None,
-    )?;
-    let expected = prepare_expected_selections(session.finalized(), &prepared, None)?;
-    let identities = prepare_obligation_identities(session.finalized(), &expected)?;
+    let (prepared, identities) = prepare_development_scope(session.finalized(), &input)?;
     let (selection, _applicability, derivation, _universe) = prepared.into_parts();
     Ok((
         selection,
