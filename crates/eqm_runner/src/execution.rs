@@ -1,7 +1,9 @@
 //! Bounded shell-free local process execution.
 
 use crate::process::{ProcessError, ProcessOutcome, supervise};
-use crate::{InvocationBindings, ResolvedProgram, ResolvedRunner, substitute_argv};
+use crate::{
+    InvocationBindings, OutputRedaction, ResolvedProgram, ResolvedRunner, substitute_argv,
+};
 use eqm_domain::{
     EnvironmentName, EnvironmentSource, RunnerBackend, Sha256Digest, WorkingDirectoryTemplate,
 };
@@ -68,7 +70,7 @@ pub struct ExecutionReport {
     pub stdout: Vec<u8>,
     /// Bounded stderr prefix. Secret-bearing invocations retain no stream bytes.
     pub stderr: Vec<u8>,
-    /// Whether either stream exceeded its cap.
+    /// Whether either raw stream or its UTF-8 rendering exceeded the cap.
     pub output_truncated: bool,
 }
 
@@ -205,18 +207,16 @@ fn execute_local(
         ProcessOutcome::TimedOut => ExecutionOutcome::TimedOut,
         ProcessOutcome::Overflow => ExecutionOutcome::OutputLimitExceeded,
     };
-    let retain = |bytes: &[u8]| {
-        if context.secrets.is_empty() {
-            String::from_utf8_lossy(bytes).into_owned().into_bytes()
-        } else {
-            Vec::new()
-        }
-    };
+    let redaction = OutputRedaction::new(&context.secrets);
+    let (stdout, stdout_truncated) = redaction.retained_stream(&process.stdout, cap);
+    let (stderr, stderr_truncated) = redaction.retained_stream(&process.stderr, cap);
     Ok(ExecutionReport {
         outcome,
-        stdout: retain(&process.stdout),
-        stderr: retain(&process.stderr),
-        output_truncated: outcome == ExecutionOutcome::OutputLimitExceeded,
+        stdout,
+        stderr,
+        output_truncated: stdout_truncated
+            || stderr_truncated
+            || outcome == ExecutionOutcome::OutputLimitExceeded,
     })
 }
 

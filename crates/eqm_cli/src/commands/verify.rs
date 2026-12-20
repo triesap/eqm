@@ -25,7 +25,7 @@ use eqm_protocol::{
 };
 use eqm_runner::{
     CancellationToken, InvocationBindings, LocalExecutionContext, MAX_RESULT_BYTES,
-    NormalizedTestResult, TestResultReadError, read_test_result_for,
+    NormalizedTestResult, OutputRedaction, TestResultReadError, read_test_result_for,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -351,6 +351,7 @@ fn execute_authorized(
                     secrets,
                     cancellation: cancellation.clone(),
                 };
+                let redaction = OutputRedaction::new(&context.secrets);
                 let normalized = (|| -> Result<_, Box<dyn Error>> {
                     let report = dispatch_acquisition(
                         &resolved,
@@ -400,7 +401,9 @@ fn execute_authorized(
                             AcquisitionTerminal::InvalidResult
                         };
                     }
-                    captured.map(Some)
+                    captured
+                        .map(Some)
+                        .map_err(|error| redaction.result_error(error))
                 })();
                 result_file.clear_sensitive_contents()?;
                 let Some(normalized) = normalized? else {
@@ -449,12 +452,7 @@ fn execute_authorized(
                     &normalized,
                     &provenance,
                 )?;
-                if context.secrets.values().any(|secret| {
-                    contains_secret(&evidence["payload"], secret)
-                        || contains_secret(&evidence["attachments"], secret)
-                }) {
-                    return Err("runner result contains a configured secret".into());
-                }
+                redaction.check_evidence(&evidence["payload"], &evidence["attachments"])?;
                 let bytes = serde_json::to_vec(&evidence)?;
                 let digest = evidence["result_digest"]
                     .as_str()
@@ -695,16 +693,6 @@ fn evidence_value(
     object.insert("id".to_owned(), Value::String(digest.clone()));
     object.insert("result_digest".to_owned(), Value::String(digest));
     Ok(value)
-}
-
-fn contains_secret(value: &Value, secret: &str) -> bool {
-    match value {
-        Value::String(text) => text.contains(secret),
-        Value::Number(number) => number.to_string().contains(secret),
-        Value::Array(values) => values.iter().any(|value| contains_secret(value, secret)),
-        Value::Object(fields) => fields.values().any(|value| contains_secret(value, secret)),
-        Value::Null | Value::Bool(_) => false,
-    }
 }
 
 fn profile_values(
@@ -1261,6 +1249,10 @@ provider = "{reference}"
 [ "$EQM_S103_TOKEN" = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ] || exit 74
 printf '%s' "$EQM_S103_TOKEN"
 printf '%s' "$EQM_S103_TOKEN" >&2
+if [ -f malformed-secret ]; then
+    printf '{"%s' "$EQM_S103_TOKEN" > "$5"
+    exit 0
+fi
 message=null
 attachments='[]'
 if [ -f leak-message ]; then
@@ -1401,11 +1393,29 @@ JSON
             );
             fs::remove_file(marker)?;
         }
+        let malformed = root.join("apps/android/malformed-secret");
+        fs::write(&malformed, [])?;
+        let error = execute_with_host(
+            parsed(false)?,
+            root,
+            Some(&host),
+            Some(&approval),
+            Some(&provider),
+        )
+        .err()
+        .ok_or("malformed secret-bearing result was accepted")?;
+        assert_eq!(
+            error.downcast_ref::<eqm_runner::OutputRedactionError>(),
+            Some(&eqm_runner::OutputRedactionError::InvalidResult)
+        );
+        assert!(!format!("{error:?} {error}").contains(CREDENTIAL));
+        assert!(error.source().is_none());
+        fs::remove_file(malformed)?;
         assert_eq!(fs::read_to_string(results[0].path())?, persisted);
         assert_eq!(fs::read_dir(root.join(".eqm/results"))?.count(), 1);
         let work = root.join(".eqm/work/binding.android.auth_signup/identifier_behavior");
         let retired = fs::read_dir(work)?.collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(retired.len(), 3);
+        assert_eq!(retired.len(), 4);
         assert!(
             retired
                 .iter()

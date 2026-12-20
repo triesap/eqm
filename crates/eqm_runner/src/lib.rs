@@ -12,6 +12,7 @@ mod normalized;
 mod persistence;
 mod process;
 mod reconciliation;
+mod redaction;
 mod resolution;
 mod scheduling;
 mod substitution;
@@ -45,6 +46,7 @@ pub use persistence::{
     validate_published_result_bounded,
 };
 pub use reconciliation::{InventoryExposureInput, reconcile_inventory_exposure};
+pub use redaction::{OutputRedaction, OutputRedactionError};
 pub use resolution::{
     ResolvedProgram, ResolvedRunner, RunnerResolutionAuthority, RunnerResolutionError,
     resolve_runner,

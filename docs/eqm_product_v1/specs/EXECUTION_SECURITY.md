@@ -106,7 +106,13 @@ The operator grants an exact runner, environment name, and provider reference
 within the reviewed local plan. The entire batch is admitted before provider
 lookup. Missing authorization or values prevent launch. Local evidence still
 has development trust. Secret-bearing runs suppress retained stream bytes and
-reject literal secret values in the normalized evidence payload or attachments.
+reject literal secret values in decoded result keys and values. The inspection
+shares one budget across payload and attachments, and a rejected result exposes
+only a safe error category. Ordinary retained streams apply their byte ceiling
+after UTF-8 replacement and end on a character boundary. A cut through a
+secret-bearing stream leaves no retained prefix. These rules protect retained
+output from accidental disclosure. An authorized process with network or
+filesystem access can still disclose values it receives.
 
 ## Resource limits (R42)
 

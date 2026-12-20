@@ -413,3 +413,59 @@ fn secret_bearing_invocations_retain_no_stream_bytes() -> Result<(), Box<dyn Err
     }
     Ok(())
 }
+
+#[test]
+fn split_secret_and_invalid_utf8_obey_retention_bounds() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let bindings = bindings(root.path())?;
+    let first = EnvironmentName::new("FIRST")?;
+    let second = EnvironmentName::new("SECOND")?;
+    let secrets = vec![
+        SecretBinding::new(
+            first.clone(),
+            SecretProviderRef::new("secret://fixture/first")?,
+        ),
+        SecretBinding::new(
+            second.clone(),
+            SecretProviderRef::new("secret://fixture/second")?,
+        ),
+    ];
+    let sensitive = context(
+        PathBuf::from("/"),
+        BTreeMap::from([(first, "café-alpha".into()), (second, "alpha-βeta".into())]),
+    );
+    let literal = |value| SelectorText::new(value).map(ArgumentTemplate::Literal);
+    let split =
+        r"printf 'caf\303'; /bin/sleep 0.05; printf '\251-alpha-\316\262eta'; printf '\377' >&2";
+    for (cap, expected) in [
+        (128, ExecutionOutcome::Succeeded),
+        (4, ExecutionOutcome::OutputLimitExceeded),
+    ] {
+        let program = runner(
+            "/bin/sh",
+            vec![literal("-c")?, literal(split)?],
+            2_000,
+            cap,
+            secrets.clone(),
+        )?;
+        let report = execute_local_process(&program, &bindings, &sensitive)?;
+        assert_eq!(report.outcome, expected);
+        assert!(report.stdout.is_empty() && report.stderr.is_empty());
+    }
+    let program = runner(
+        "/bin/sh",
+        vec![literal("-c")?, literal(r"printf '\377\303\251'")?],
+        2_000,
+        3,
+        Vec::new(),
+    )?;
+    let report = execute_local_process(
+        &program,
+        &bindings,
+        &context(PathBuf::from("/"), BTreeMap::new()),
+    )?;
+    assert_eq!(report.outcome, ExecutionOutcome::Succeeded);
+    assert!(report.output_truncated);
+    assert_eq!(report.stdout, "\u{fffd}".as_bytes());
+    Ok(())
+}
