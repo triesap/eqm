@@ -28,7 +28,11 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
     let graph = session.finalized().graph();
-    validate_filters(graph, &units, &targets)?;
+    evaluation::validate_scope_filters(
+        graph,
+        units.iter().map(String::as_str),
+        targets.iter().map(String::as_str),
+    )?;
     let selection =
         evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
     let (prepared, identities) = prepare_development_scope(session.finalized(), &selection)?;
@@ -117,14 +121,11 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             .evidence(coordinate)
             .and_then(|references| references.first())
             .map(ToString::to_string);
-        let message = if status == FacetStatusDto::Missing && evidence.is_none() {
-            format!("required evidence is missing for `{id}`")
-        } else {
-            format!(
-                "required evidence for `{id}` is {status:?}: {:?}",
-                decision.reasons()
-            )
-        };
+        diagnostics.push(evaluation::evidence_diagnostic(
+            &id,
+            decision,
+            evidence.is_some(),
+        )?);
         findings.insert(FindingDto {
             diagnostic_code: "EQM-E0500".to_owned(),
             obligation: Some(id),
@@ -132,14 +133,6 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             evidence,
             waiver: None,
         });
-        diagnostics.push(Diagnostic::new(
-            DiagnosticCode::from_number(500).ok_or("diagnostic code")?,
-            Severity::Error,
-            message,
-            None,
-            Vec::new(),
-            Some("Provide current trusted evidence for this exact obligation.".into()),
-        )?);
     }
     for coordinate in &prepared.derivation().unresolved {
         if coordinate.reason == eqm_engine::UnresolvedReason::NotApplicable {
@@ -215,35 +208,6 @@ fn option_values(parsed: &ParsedCli, name: &str) -> BTreeSet<String> {
         .flatten()
         .filter_map(Clone::clone)
         .collect()
-}
-
-fn validate_filters(
-    graph: &eqm_domain::WorkspaceGraph,
-    units: &BTreeSet<String>,
-    targets: &BTreeSet<String>,
-) -> Result<(), Box<dyn Error>> {
-    let known_units: BTreeSet<_> = graph
-        .capabilities()
-        .keys()
-        .map(|id| id.as_str())
-        .chain(graph.journeys().keys().map(|id| id.as_str()))
-        .chain(graph.surfaces().keys().map(|id| id.as_str()))
-        .chain(graph.fragments().keys().map(|(id, _)| id.as_str()))
-        .collect();
-    for unit in units {
-        if !known_units.contains(unit.as_str()) {
-            return Err(format!("check selected an unknown unit `{unit}`").into());
-        }
-    }
-    for target in targets {
-        if !graph
-            .targets()
-            .contains_key(&target.parse::<eqm_domain::TargetId>()?)
-        {
-            return Err(format!("check selected an unknown target `{target}`").into());
-        }
-    }
-    Ok(())
 }
 
 fn subject_matches(subject: &ScopeSubject, targets: &BTreeSet<String>) -> bool {
@@ -577,10 +541,61 @@ mod tests {
                     "stored case {status} was not visible: {result}"
                 );
             }
+            assert_stored_matrix_views(root, status)?;
             assert_eq!(fs::read(index)?, before);
             assert!(!root.join("apps/android/runner-invoked").exists());
             assert!(!root.join("runner-invoked").exists());
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_stored_matrix_views(root: &Path, status: &str) -> Result<(), Box<dyn Error>> {
+        let unit = "account.create.signup.identifier";
+        let row = format!("unit:{unit}");
+        let run = |kind, filter: &[&str]| -> Result<serde_json::Value, Box<dyn Error>> {
+            let ParseOutcome::Run(parsed) = parse(
+                ["matrix", kind, "--unit", unit, "--format", "json"]
+                    .into_iter()
+                    .chain(filter.iter().copied()),
+            )?
+            else {
+                return Err("matrix fixture request".into());
+            };
+            Ok(super::super::matrix::execute(parsed, root)?.payload.json["result"].clone())
+        };
+        let conformance = run("conformance", &["--target", "android"])?;
+        let cell = conformance["cells"]
+            .as_array()
+            .ok_or("conformance cells")?
+            .iter()
+            .find(|cell| cell["row"] == row && cell["column"] == "target:android")
+            .ok_or("Android conformance cell")?;
+        assert_eq!(cell["status"], status);
+        assert_eq!(cell["obligations"].as_array().map(Vec::len), Some(1));
+        let evidence = run("evidence", &[])?;
+        let selected = run("evidence", &["--target", "android"])?;
+        let cell = evidence["cells"]
+            .as_array()
+            .ok_or("evidence cells")?
+            .iter()
+            .find(|cell| cell["row"] == row && cell["column"] == "facet:behavior")
+            .ok_or("behavior evidence cell")?;
+        assert_eq!(cell["obligations"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            cell["status"],
+            if status == "satisfied" {
+                "missing"
+            } else {
+                status
+            }
+        );
+        assert!(
+            selected["cells"]
+                .as_array()
+                .ok_or("filtered evidence cells")?
+                .contains(cell)
+        );
         Ok(())
     }
 

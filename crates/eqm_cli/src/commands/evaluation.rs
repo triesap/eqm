@@ -15,6 +15,55 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::ops::Deref;
 
+pub(super) fn validate_scope_filters<'a>(
+    graph: &eqm_domain::WorkspaceGraph,
+    units: impl IntoIterator<Item = &'a str>,
+    targets: impl IntoIterator<Item = &'a str>,
+) -> Result<(), Box<dyn Error>> {
+    for unit in units {
+        let known = graph.capabilities().keys().any(|id| id.as_str() == unit)
+            || graph.journeys().keys().any(|id| id.as_str() == unit)
+            || graph.surfaces().keys().any(|id| id.as_str() == unit)
+            || graph.fragments().keys().any(|(id, _)| id.as_str() == unit);
+        if !known {
+            return Err(format!("selected an unknown unit `{unit}`").into());
+        }
+    }
+    for target in targets {
+        if !graph
+            .targets()
+            .contains_key(&target.parse::<eqm_domain::TargetId>()?)
+        {
+            return Err(format!("selected an unknown target `{target}`").into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn evidence_diagnostic(
+    reference: &str,
+    decision: &eqm_engine::FacetDecision,
+    has_evidence: bool,
+) -> Result<eqm_domain::Diagnostic, Box<dyn Error>> {
+    let status = decision.status();
+    let message = if status == eqm_engine::FacetStatus::Missing && !has_evidence {
+        format!("required evidence is missing for `{reference}`")
+    } else {
+        format!(
+            "required evidence for `{reference}` is {status:?}: {:?}",
+            decision.reasons()
+        )
+    };
+    Ok(eqm_domain::Diagnostic::new(
+        eqm_domain::DiagnosticCode::from_number(500).ok_or("diagnostic code")?,
+        eqm_domain::Severity::Error,
+        message,
+        None,
+        Vec::new(),
+        Some("Provide current trusted evidence for this exact obligation.".into()),
+    )?)
+}
+
 #[cfg(test)]
 use eqm_application::{prepare_obligations, resolve_selection_request};
 #[cfg(test)]

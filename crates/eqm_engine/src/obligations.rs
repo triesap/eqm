@@ -538,14 +538,8 @@ fn derive_derivation(
             let risk = requirement
                 .risk_class()
                 .unwrap_or_else(|| journey.risk_class());
-            let rules: Vec<_> = policy
-                .rules()
-                .iter()
-                .filter(|rule| {
-                    selector_matches(rule.selector(), &unit, &full, risk, requirement)
-                        && requirement.level() >= rule.minimum_level()
-                })
-                .collect();
+            let rules =
+                matching_policy_rules(policy, &unit, &full, risk, requirement).collect::<Vec<_>>();
             if rules.is_empty() {
                 if requirement.level() == RequirementLevel::Required {
                     return Err(ObligationError::UnmatchedRequiredRequirement);
@@ -628,6 +622,19 @@ fn unresolved_coordinate(
         release_context,
         reason,
     }
+}
+
+pub(crate) fn matching_policy_rules<'a>(
+    policy: &'a eqm_domain::Policy,
+    unit: &'a UnitId,
+    requirement: &'a FullRequirementId,
+    risk: RiskClass,
+    definition: &'a Requirement,
+) -> impl Iterator<Item = &'a eqm_domain::PolicyRule> {
+    policy.rules().iter().filter(move |rule| {
+        selector_matches(rule.selector(), unit, requirement, risk, definition)
+            && definition.level() >= rule.minimum_level()
+    })
 }
 
 fn selector_matches(

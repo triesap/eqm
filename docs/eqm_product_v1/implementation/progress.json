@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S146",
+ "next_step": "S147",
  "implementation": "in_progress",
- "local_verification": "S145 accepted. Native macOS arm64 read-only local acquisition evidence in development checks, full standard gate and independent review passed. 145 numbered steps accepted.",
+ "local_verification": "S146 accepted. Native macOS arm64 conformance and evidence matrices from complete evaluations, full standard gate and independent review passed. 146 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2917,7 +2917,7 @@
   {
    "id": "S145",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "20939868c6f63515fb3240c7f156a63975be816d",
    "report": "implementation/reports/S145.md",
    "verification": ["bounded existing local acquisition history and checked published originals bind exact pre-run case, source, runner and development scope", "stored passing, stale, failed, insufficient trust and competing campaign results, complete counts under filters, invalid/empty scope refusals and non-executing verify-to-check fixture", "native CLI and application owning, full standard, package structure and independent source and evidence gates passed"],
    "baseline_exceptions": [],
@@ -2925,11 +2925,12 @@
   },
   {
    "id": "S146",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S146.md",
+   "verification": ["conformance and evidence matrices project complete stored-evidence resolutions and actual frozen decision outcomes with canonical references", "passing, stale, failed, unknown and mixed cells match check; unresolved scope and reasons stay visible under display-only filters", "native CLI, engine and application owning, public golden, full standard, package structure and independent source and evidence gates passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S147",
@@ -3775,7 +3776,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S145 accepted. S146 pending.",
+ "planning_status": "DEV-037 product scope approved. S146 accepted. S147 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3891,10 +3892,10 @@
    "first_step": "S144",
    "last_step": "S157",
    "status": "in_progress",
-   "completed_steps": 2,
+   "completed_steps": 3,
    "total_steps": 14,
-   "accepted_steps": 2,
-   "next_step": "S146"
+   "accepted_steps": 3,
+   "next_step": "S147"
   },
   {
    "id": "EQM-P11",
@@ -4151,7 +4152,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S146",
+ "next_checkpoint": "S147",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5255,7 +5256,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S146",
+ "first_unfinished_original_step": "S147",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

@@ -88,7 +88,7 @@ pub use freshness::{
 pub use invariants::validate_graph_invariants;
 pub use matrix::{
     Matrix, MatrixAxis, MatrixAxisKey, MatrixCell, MatrixError, MatrixKind, MatrixStatus,
-    MatrixValue, generate_matrix,
+    MatrixValue, generate_evaluated_matrix, generate_matrix,
 };
 pub use monotonicity::{
     MonotonicChange, MonotonicityError, ProtectedPolicyInput, ProtectedRequirement,

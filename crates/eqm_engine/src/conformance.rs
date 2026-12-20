@@ -351,7 +351,7 @@ pub fn evaluate_complete_target_conformance(
     Ok(result.status())
 }
 
-fn unresolved_blocks(unresolved: &UnresolvedCoordinate, target: &TargetId) -> bool {
+pub(crate) fn unresolved_blocks(unresolved: &UnresolvedCoordinate, target: &TargetId) -> bool {
     if unresolved.reason == UnresolvedReason::MissingScopeAuthority {
         return true;
     }

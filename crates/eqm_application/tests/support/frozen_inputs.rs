@@ -848,6 +848,18 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
             .any(|value| std::ptr::eq(*value, unavailable))
     );
     assert_eq!(fixture.verifier_calls.get(), before_missing_calls);
+    let unavailable_matrix = eqm_engine::generate_evaluated_matrix(
+        eqm_engine::MatrixKind::Conformance,
+        missing_snapshot.result().conformance().resolution(),
+        Some(&coordinate.unit),
+        Some(fixture.admitted.result().target()),
+    )?;
+    let [cell] = unavailable_matrix.cells.as_slice() else {
+        return Err("one unavailable snapshot matrix cell".into());
+    };
+    assert_eq!(cell.value.status, eqm_engine::MatrixStatus::Unknown);
+    assert!(cell.value.obligations.contains(coordinate));
+    assert!(cell.value.diagnostics.is_empty());
     let verification = |reports| FrozenVerificationReports {
         reports,
         future_skew: None,
@@ -1257,6 +1269,22 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     let view_verifier_calls = fixture.verifier_calls.get();
     let views = PreparedDecisionQuery::from_snapshot(&retry_snapshot)?;
     let original_views = PreparedDecisionQuery::from_snapshot(&original_snapshot)?;
+    for (snapshot, status) in [
+        (&original_snapshot, eqm_engine::MatrixStatus::Pass),
+        (&retry_snapshot, eqm_engine::MatrixStatus::Unknown),
+    ] {
+        let matrix = eqm_engine::generate_evaluated_matrix(
+            eqm_engine::MatrixKind::Conformance,
+            snapshot.result().conformance().resolution(),
+            Some(&coordinate.unit),
+            Some(fixture.admitted.result().target()),
+        )?;
+        let [cell] = matrix.cells.as_slice() else {
+            return Err("one focused snapshot matrix cell".into());
+        };
+        assert_eq!(cell.value.status, status);
+        assert!(cell.value.obligations.contains(coordinate));
+    }
     check_decision_changes(&original_views, &views)?;
     if fixture.stronger.is_none() {
         check_decision_pages(&views, &original_views)?;

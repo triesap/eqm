@@ -1,7 +1,10 @@
 //! Stable exhaustive matrix construction for evaluation views.
 
-use crate::ObligationKey;
-use eqm_domain::{DiagnosticCode, Facet, TargetId, UnitId};
+use crate::{
+    CompletePolicyResolution, FacetStatus, ObligationKey, ScopeSubject, UnresolvedCoordinate,
+    UnresolvedReason,
+};
+use eqm_domain::{DiagnosticCode, Facet, LocalRequirementId, SurfaceId, TargetId, UnitId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -107,6 +110,288 @@ pub struct Matrix {
     pub cells: Vec<MatrixCell>,
 }
 
+/// Projects one complete resolution into a conformance or evidence matrix.
+/// In an evidence matrix a target filter selects the visible units. Every
+/// displayed facet keeps all of its contributing obligations and status.
+pub fn generate_evaluated_matrix(
+    kind: MatrixKind,
+    resolution: &CompletePolicyResolution,
+    unit: Option<&UnitId>,
+    target: Option<&TargetId>,
+) -> Result<Matrix, MatrixError> {
+    let evidence = match kind {
+        MatrixKind::Evidence => true,
+        MatrixKind::Conformance => false,
+        _ => return Err(MatrixError::UnsupportedResolutionKind),
+    };
+    let universe = resolution.universe();
+    let visible_target = |key: &ObligationKey| {
+        !evidence || target.is_none_or(|selected| key.subject.participates(selected))
+    };
+    let rows: BTreeMap<_, _> = universe
+        .coordinates()
+        .iter()
+        .filter(|key| visible_target(key))
+        .map(|key| &key.unit)
+        .chain(
+            universe
+                .unresolved()
+                .iter()
+                .filter(|coordinate| coordinate.reason != UnresolvedReason::UnmatchedPolicy)
+                .filter(|coordinate| {
+                    !evidence
+                        || target.is_none_or(|selected| unresolved_affects(coordinate, selected))
+                })
+                .map(|coordinate| &coordinate.unit),
+        )
+        .filter(|value| unit.is_none_or(|selected| *value == selected))
+        .map(|value| {
+            (
+                MatrixAxisKey::Unit(value.clone()),
+                value.to_string().into_boxed_str(),
+            )
+        })
+        .collect();
+    let mut work = crate::MAX_COMPLETE_COVERAGE_WORK;
+    let unresolved_facets = if evidence {
+        universe
+            .unresolved()
+            .iter()
+            .filter(|coordinate| {
+                coordinate.reason != UnresolvedReason::UnmatchedPolicy
+                    && rows.contains_key(&MatrixAxisKey::Unit(coordinate.unit.clone()))
+            })
+            .map(|coordinate| {
+                work = work
+                    .checked_sub(universe.policy().rules().len())
+                    .ok_or(MatrixError::Limit)?;
+                let surface_id = SurfaceId::new(coordinate.unit.as_str())
+                    .map_err(|_| MatrixError::UnresolvedRequirement)?;
+                let requirement_id = LocalRequirementId::new(coordinate.requirement.local())
+                    .map_err(|_| MatrixError::UnresolvedRequirement)?;
+                let graph = &universe.context.graph;
+                let surface = graph
+                    .surfaces()
+                    .get(&surface_id)
+                    .ok_or(MatrixError::UnresolvedRequirement)?;
+                let requirement = surface
+                    .requirements()
+                    .get(&requirement_id)
+                    .ok_or(MatrixError::UnresolvedRequirement)?;
+                let journey = graph
+                    .journeys()
+                    .get(surface.journey())
+                    .ok_or(MatrixError::UnresolvedRequirement)?;
+                let risk = requirement
+                    .risk_class()
+                    .unwrap_or_else(|| journey.risk_class());
+                let mut facets: BTreeSet<_> = crate::obligations::matching_policy_rules(
+                    universe.policy(),
+                    &coordinate.unit,
+                    &coordinate.requirement,
+                    risk,
+                    requirement,
+                )
+                .flat_map(|rule| rule.facets().iter().copied())
+                .collect();
+                if facets.is_empty() {
+                    facets.extend(requirement.facets());
+                }
+                Ok((coordinate, facets))
+            })
+            .collect::<Result<Vec<_>, MatrixError>>()?
+    } else {
+        Vec::new()
+    };
+    let columns: BTreeMap<_, _> = if evidence {
+        universe
+            .coordinates()
+            .iter()
+            .filter(|key| rows.contains_key(&MatrixAxisKey::Unit(key.unit.clone())))
+            .map(|key| key.facet)
+            .chain(
+                unresolved_facets
+                    .iter()
+                    .flat_map(|(_, facets)| facets.iter().copied()),
+            )
+            .map(|facet| {
+                (
+                    MatrixAxisKey::Facet(facet),
+                    facet.to_string().into_boxed_str(),
+                )
+            })
+            .collect()
+    } else {
+        universe
+            .policy()
+            .required_targets()
+            .iter()
+            .filter(|value| target.is_none_or(|selected| *value == selected))
+            .map(|value| {
+                (
+                    MatrixAxisKey::Target(value.clone()),
+                    value.to_string().into_boxed_str(),
+                )
+            })
+            .collect()
+    };
+    work = work
+        .checked_sub(rows.len().saturating_mul(columns.len()))
+        .ok_or(MatrixError::Limit)?;
+    let mut values = BTreeMap::new();
+    for key in universe.coordinates() {
+        let row = MatrixAxisKey::Unit(key.unit.clone());
+        if !rows.contains_key(&row) {
+            continue;
+        }
+        let decision = resolution.decisions().get(key);
+        let status = decision.map_or(MatrixStatus::Unknown, |decision| {
+            MatrixStatus::from(decision.status())
+        });
+        let diagnostic = decision.and(DiagnosticCode::from_number(500));
+        if evidence {
+            include_value(
+                &mut values,
+                (row, MatrixAxisKey::Facet(key.facet)),
+                status,
+                Some(key),
+                diagnostic,
+            );
+        } else {
+            let targets = key.subject.targets();
+            work = work.checked_sub(targets.len()).ok_or(MatrixError::Limit)?;
+            for target in targets {
+                let column = MatrixAxisKey::Target(target);
+                if columns.contains_key(&column) {
+                    include_value(
+                        &mut values,
+                        (row.clone(), column),
+                        status,
+                        Some(key),
+                        diagnostic,
+                    );
+                }
+            }
+        }
+    }
+    if evidence {
+        for (unresolved, facets) in unresolved_facets {
+            let row = MatrixAxisKey::Unit(unresolved.unit.clone());
+            let status = unresolved_status(unresolved.reason);
+            work = work.checked_sub(facets.len()).ok_or(MatrixError::Limit)?;
+            for facet in facets {
+                include_value(
+                    &mut values,
+                    (row.clone(), MatrixAxisKey::Facet(facet)),
+                    status,
+                    None,
+                    DiagnosticCode::from_number(501),
+                );
+            }
+        }
+    } else {
+        for unresolved in universe.unresolved() {
+            if unresolved.reason == UnresolvedReason::UnmatchedPolicy {
+                continue;
+            }
+            let status = unresolved_status(unresolved.reason);
+            let row = MatrixAxisKey::Unit(unresolved.unit.clone());
+            if !rows.contains_key(&row) {
+                continue;
+            }
+            work = work.checked_sub(columns.len()).ok_or(MatrixError::Limit)?;
+            for column in columns.keys() {
+                let MatrixAxisKey::Target(target) = column else {
+                    continue;
+                };
+                if unresolved_affects(unresolved, target) {
+                    include_value(
+                        &mut values,
+                        (row.clone(), column.clone()),
+                        status,
+                        None,
+                        DiagnosticCode::from_number(501),
+                    );
+                }
+            }
+        }
+    }
+    generate_matrix(kind, rows, columns, values)
+}
+
+fn unresolved_status(reason: UnresolvedReason) -> MatrixStatus {
+    if reason == UnresolvedReason::NotApplicable {
+        MatrixStatus::NotApplicable
+    } else {
+        MatrixStatus::Unknown
+    }
+}
+
+fn unresolved_affects(coordinate: &UnresolvedCoordinate, target: &TargetId) -> bool {
+    if coordinate.reason == UnresolvedReason::NotApplicable {
+        coordinate
+            .subject
+            .as_ref()
+            .is_none_or(|subject| match subject {
+                ScopeSubject::CheckedProvider(scope) => scope.dependers().contains(target),
+                ScopeSubject::Scenario(scope) => scope.participation().contains_key(target),
+                _ => subject.participates(target),
+            })
+    } else {
+        crate::conformance::unresolved_blocks(coordinate, target)
+    }
+}
+
+fn include_value(
+    values: &mut BTreeMap<(MatrixAxisKey, MatrixAxisKey), MatrixValue>,
+    coordinate: (MatrixAxisKey, MatrixAxisKey),
+    status: MatrixStatus,
+    obligation: Option<&ObligationKey>,
+    diagnostic: Option<DiagnosticCode>,
+) {
+    let rank = |status| match status {
+        MatrixStatus::NotApplicable => 0,
+        MatrixStatus::Pass => 1,
+        MatrixStatus::Conditional => 2,
+        MatrixStatus::Missing => 3,
+        MatrixStatus::Stale => 4,
+        MatrixStatus::Fail => 5,
+        MatrixStatus::Unstable => 6,
+        MatrixStatus::Unknown => 7,
+    };
+    let value = values.entry(coordinate).or_insert_with(|| MatrixValue {
+        status,
+        ..MatrixValue::default()
+    });
+    if rank(status) > rank(value.status) {
+        value.status = status;
+    }
+    if let Some(key) = obligation {
+        value.obligations.insert(key.clone());
+    }
+    if !matches!(
+        status,
+        MatrixStatus::NotApplicable | MatrixStatus::Pass | MatrixStatus::Conditional
+    ) {
+        value.diagnostics.extend(diagnostic);
+    }
+}
+
+impl From<FacetStatus> for MatrixStatus {
+    fn from(status: FacetStatus) -> Self {
+        match status {
+            FacetStatus::NotApplicable => Self::NotApplicable,
+            FacetStatus::Satisfied => Self::Pass,
+            FacetStatus::Waived => Self::Conditional,
+            FacetStatus::Failed => Self::Fail,
+            FacetStatus::Stale => Self::Stale,
+            FacetStatus::Missing => Self::Missing,
+            FacetStatus::Unstable => Self::Unstable,
+            FacetStatus::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Generates a complete stable matrix from explicit required axes and known values.
 pub fn generate_matrix(
     kind: MatrixKind,
@@ -172,6 +457,12 @@ pub enum MatrixError {
     EmptyLabel,
     /// A value named a coordinate outside the required axes.
     ValueOutsideAxes,
+    /// The evaluated resolution does not describe this matrix family.
+    UnsupportedResolutionKind,
+    /// The complete Cartesian view exceeds its work bound.
+    Limit,
+    /// A retained unresolved coordinate lacks its frozen requirement definition.
+    UnresolvedRequirement,
 }
 
 impl Display for MatrixError {
