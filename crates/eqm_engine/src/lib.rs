@@ -49,7 +49,7 @@ pub use comparison::{
 pub use complete_coverage::{
     CompleteCoverageError, CompleteCoverageExpectation, CompleteCoverageMismatch,
     CompleteCoverageReport, CompleteEvidenceCandidate, CoverageSubjectManifest,
-    MAX_COMPLETE_COVERAGE_WORK, evaluate_complete_evidence_coverage,
+    MAX_COMPLETE_COVERAGE_WORK, evaluate_complete_evidence_coverage, exact_coverage_scope,
 };
 pub use conformance::{
     CompleteParticipantConformance, CompletePolicyResolution, ConformanceError, EvaluatedFacets,

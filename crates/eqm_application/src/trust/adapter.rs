@@ -1,0 +1,433 @@
+//! Protected, structured verification adapter boundary.
+
+use super::protected_verification_binding_digest;
+use crate::authority::AuthorityProgram;
+use crate::{PreparedObligationIdentities, PreparedObligations};
+use eqm_domain::{
+    EvidenceSubject, MAX_RAW_EVIDENCE_BYTES, ProducerRef, SelectorText, Sha256Digest, TargetId,
+    TrustConfigurationDigest, TrustLevel,
+};
+use eqm_engine::{
+    ObligationKey, VerificationAssessment, VerificationBinding, VerificationCheck,
+    VerificationDimension, VerificationFacts, assess_independent_verification,
+};
+use eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES;
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+const MAX_MATERIAL_ORIGINALS: usize = 64;
+
+/// The use of one supporting original expected by the verifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VerificationMaterialRole {
+    /// Detached signature bytes.
+    Signature,
+    /// A signed verification bundle.
+    Bundle,
+    /// Issued certificate or chain.
+    CertificateChain,
+    /// Approved verification roots or public-key material.
+    TrustRoots,
+    /// Authenticated signing-time evidence.
+    Timestamp,
+    /// Authenticated revocation evidence.
+    Revocation,
+    /// Transparency material.
+    Transparency,
+}
+
+impl VerificationMaterialRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Signature => "signature",
+            Self::Bundle => "bundle",
+            Self::CertificateChain => "certificate_chain",
+            Self::TrustRoots => "trust_roots",
+            Self::Timestamp => "timestamp",
+            Self::Revocation => "revocation",
+            Self::Transparency => "transparency",
+        }
+    }
+}
+
+/// One exact supporting original and its intended verification role.
+pub struct VerificationMaterial<'a> {
+    /// The role bound to the original in the request.
+    pub role: VerificationMaterialRole,
+    /// Exact bytes retained for verification.
+    pub bytes: &'a [u8],
+}
+
+/// Exact originals supplied to a verifier.
+pub struct VerificationOriginals<'a> {
+    /// Exact immutable payload to be verified.
+    pub payload: &'a [u8],
+    /// Independently expected raw digest of the payload.
+    pub payload_digest: Sha256Digest,
+    /// Bounded signature, bundle and supporting originals indexed by raw digest.
+    pub material: BTreeMap<Sha256Digest, VerificationMaterial<'a>>,
+}
+
+/// Explicit expected signer, producer and policy values. This projection must
+/// match the trust configuration pinned by protected evaluation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerificationPolicy {
+    /// Operator-selected verifier identity.
+    pub verifier: ProducerRef,
+    /// Exact authenticated signer identity.
+    pub signer: SelectorText,
+    /// Exact authenticated issuer.
+    pub issuer: SelectorText,
+    /// Identity of the approved signer authorization.
+    pub signer_authorization: Sha256Digest,
+    /// Exact expected builder.
+    pub builder: ProducerRef,
+    /// Exact expected producer.
+    pub producer: ProducerRef,
+    /// Independently pinned supporting material required for the checks.
+    pub required_material: BTreeMap<Sha256Digest, VerificationMaterialRole>,
+}
+
+impl VerificationPolicy {
+    /// Computes the versioned policy projection pinned by the operator.
+    pub fn digest(&self) -> Result<TrustConfigurationDigest, VerificationError> {
+        if self.required_material.is_empty()
+            || self.required_material.len() > MAX_MATERIAL_ORIGINALS
+        {
+            return Err(VerificationError::InvalidRequest);
+        }
+        let bytes = serde_json::to_vec(&(
+            "eqm:verification-policy:v1",
+            self.verifier.as_str(),
+            self.signer.as_str(),
+            self.issuer.as_str(),
+            self.signer_authorization.to_string(),
+            self.builder.as_str(),
+            self.producer.as_str(),
+            self.required_material
+                .iter()
+                .map(|(digest, role)| (digest.to_string(), role.as_str()))
+                .collect::<Vec<_>>(),
+        ))
+        .map_err(|_| VerificationError::InvalidRequest)?;
+        Ok(TrustConfigurationDigest::hash_content(&bytes))
+    }
+}
+
+/// Components from one checked protected preparation.
+#[derive(Clone, Copy)]
+pub struct VerificationCoordinates<'a> {
+    /// Protected preparation with a matched evaluator receipt.
+    pub preparation: &'a PreparedObligations<'a>,
+    /// Exact obligation identities for the frozen preparation.
+    pub identities: &'a PreparedObligationIdentities,
+    /// Exact consuming obligation coordinate.
+    pub coordinate: &'a ObligationKey,
+    /// Consuming implementation at that coordinate, including grouped scopes.
+    pub target: &'a TargetId,
+    /// Exact mandatory object, subject, context and evaluation time.
+    pub binding: &'a VerificationBinding,
+}
+
+/// Bounded request built only after checking protected preparation and pins.
+pub struct VerificationRequest<'a> {
+    originals: VerificationOriginals<'a>,
+    coordinates: VerificationCoordinates<'a>,
+    policy: &'a VerificationPolicy,
+    verifier: AuthorityProgram,
+    identity: Sha256Digest,
+    minimum_trust: TrustLevel,
+}
+
+impl<'a> VerificationRequest<'a> {
+    /// Checks the immutable originals and the operator's exact trust policy.
+    pub fn new(
+        originals: VerificationOriginals<'a>,
+        coordinates: VerificationCoordinates<'a>,
+        policy: &'a VerificationPolicy,
+    ) -> Result<Self, VerificationError> {
+        check_originals(&originals)?;
+        if !coordinates.identities.matches_verification_subject(
+            coordinates.coordinate,
+            coordinates.target,
+            coordinates.binding,
+        ) {
+            return Err(VerificationError::InvalidRequest);
+        }
+        let context = protected_verification_binding_digest(
+            coordinates.binding,
+            coordinates.preparation,
+            coordinates.identities,
+            coordinates.coordinate,
+        )
+        .map_err(|_| VerificationError::InvalidRequest)?;
+        let receipt = coordinates
+            .preparation
+            .evaluator_receipt()
+            .ok_or(VerificationError::InvalidRequest)?;
+        if policy.digest()? != receipt.trust_configuration() {
+            return Err(VerificationError::InvalidRequest);
+        }
+        let verifier = receipt
+            .verifier(&policy.verifier)
+            .ok_or(VerificationError::MissingVerifier)?;
+        let obligation = coordinates
+            .identities
+            .universe()
+            .obligations()
+            .get(coordinates.coordinate)
+            .ok_or(VerificationError::InvalidRequest)?;
+        let bytes = serde_json::to_vec(&(
+            "eqm:verification-request:v1",
+            context.to_string(),
+            coordinates.target.as_str(),
+            originals.payload_digest.to_string(),
+            originals
+                .material
+                .iter()
+                .map(|(digest, material)| (digest.to_string(), material.role.as_str()))
+                .collect::<Vec<_>>(),
+            verifier.identity.as_str(),
+            verifier.artifact.to_string(),
+        ))
+        .map_err(|_| VerificationError::InvalidRequest)?;
+        Ok(Self {
+            originals,
+            coordinates,
+            policy,
+            verifier,
+            identity: Sha256Digest::hash_content(&bytes),
+            minimum_trust: obligation.strength.minimum_trust,
+        })
+    }
+
+    /// Returns the exact bytes and material selected for verification.
+    #[must_use]
+    pub const fn originals(&self) -> &VerificationOriginals<'a> {
+        &self.originals
+    }
+
+    /// Returns the exact expected object, subject and protected evaluation time.
+    #[must_use]
+    pub const fn binding(&self) -> &VerificationBinding {
+        self.coordinates.binding
+    }
+
+    /// Returns the independently pinned selection of trust checks and values.
+    #[must_use]
+    pub const fn policy(&self) -> &VerificationPolicy {
+        self.policy
+    }
+
+    /// Returns the exact request identity the adapter must echo.
+    #[must_use]
+    pub const fn identity(&self) -> Sha256Digest {
+        self.identity
+    }
+}
+
+fn check_originals(originals: &VerificationOriginals<'_>) -> Result<(), VerificationError> {
+    if originals.payload.is_empty()
+        || originals.payload.len() > MAX_RAW_EVIDENCE_BYTES
+        || originals.material.len() > MAX_MATERIAL_ORIGINALS
+        || Sha256Digest::hash_content(originals.payload) != originals.payload_digest
+    {
+        return Err(VerificationError::InvalidRequest);
+    }
+    let mut remaining = MAX_INGRESS_BATCH_BYTES - originals.payload.len();
+    for (digest, material) in &originals.material {
+        let bytes = material.bytes;
+        if bytes.is_empty() || bytes.len() > MAX_RAW_EVIDENCE_BYTES {
+            return Err(VerificationError::InvalidRequest);
+        }
+        remaining = remaining
+            .checked_sub(bytes.len())
+            .ok_or(VerificationError::InvalidRequest)?;
+        if Sha256Digest::hash_content(bytes) != *digest {
+            return Err(VerificationError::InvalidRequest);
+        }
+    }
+    Ok(())
+}
+
+/// Individual conclusions returned by a trusted adapter. These values are
+/// claims until checked against the same prepared request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdapterVerification {
+    /// Exact request identity the adapter processed.
+    pub request: Sha256Digest,
+    /// Independent dimension checks. Omitted checks are unknown.
+    pub checks: BTreeMap<VerificationDimension, VerificationCheck>,
+    /// Authenticated signer identity, when verified.
+    pub signer: Option<SelectorText>,
+    /// Authenticated issuer, when verified.
+    pub issuer: Option<SelectorText>,
+    /// Exact signer authorization used for the check.
+    pub signer_authorization: Option<Sha256Digest>,
+    /// Independently verified builder.
+    pub builder: Option<ProducerRef>,
+    /// Independently verified producer.
+    pub producer: Option<ProducerRef>,
+    /// Independently verified subject.
+    pub subject: Option<EvidenceSubject>,
+    /// The exact material digests checked by the adapter.
+    pub material: Option<BTreeMap<Sha256Digest, VerificationMaterialRole>>,
+    /// Independently concluded effective trust, when available.
+    pub effective_trust: Option<TrustLevel>,
+    /// Independently verified subject source content, when available.
+    pub source_content: Option<Sha256Digest>,
+}
+
+/// Privileged adapter selected by the operator. Only this port submits
+/// conclusions to the verification boundary.
+pub trait EvidenceVerifier {
+    /// Exact adapter identity and artifact independently selected by the host.
+    fn program(&self) -> &AuthorityProgram;
+
+    /// Checks the request and returns each known dimension explicitly.
+    fn verify(
+        &self,
+        request: &VerificationRequest<'_>,
+    ) -> Result<AdapterVerification, VerificationError>;
+}
+
+/// Checked result of a protected adapter invocation.
+///
+/// This type has no public constructor or serialized trust flag. The result
+/// records verification prerequisites and yields no release authorization.
+/// ```compile_fail
+/// let _: Result<eqm_application::VerificationReport, _> =
+///     serde_json::from_str(r#"{"verified":true}"#);
+/// ```
+pub struct VerificationReport {
+    request: Sha256Digest,
+    assessment: VerificationAssessment,
+}
+
+impl VerificationReport {
+    /// Returns the exact request that produced these conclusions.
+    #[must_use]
+    pub const fn request(&self) -> Sha256Digest {
+        self.request
+    }
+
+    /// Returns the checked verification prerequisites, including unknown dimensions.
+    #[must_use]
+    pub const fn assessment(&self) -> &VerificationAssessment {
+        &self.assessment
+    }
+}
+
+/// Protected verification could not establish an applicable adapter response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VerificationError {
+    /// The supplied request did not match the protected inputs or budgets.
+    InvalidRequest,
+    /// No matching verifier was independently configured.
+    MissingVerifier,
+    /// Verification material was unavailable or ineligible.
+    Unavailable,
+    /// The adapter response belongs to another request.
+    ForeignResult,
+}
+
+impl Display for VerificationError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidRequest => "verification request differs from protected configuration",
+            Self::MissingVerifier => "evidence verifier is not configured for this request",
+            Self::Unavailable => "verification material is unavailable",
+            Self::ForeignResult => "verification adapter response belongs to another request",
+        })
+    }
+}
+
+impl Error for VerificationError {}
+
+/// Runs the exact protected adapter and checks each conclusion before assessment.
+pub fn verify_protected_input(
+    request: &VerificationRequest<'_>,
+    adapter: &dyn EvidenceVerifier,
+) -> Result<VerificationReport, VerificationError> {
+    if adapter.program() != &request.verifier {
+        return Err(VerificationError::MissingVerifier);
+    }
+    let observed = adapter.verify(request)?;
+    if observed.request != request.identity {
+        return Err(VerificationError::ForeignResult);
+    }
+    use VerificationDimension::*;
+    let material: BTreeMap<_, _> = request
+        .originals
+        .material
+        .iter()
+        .map(|(digest, original)| (*digest, original.role))
+        .collect();
+    let policy = request.policy;
+    let material_complete = policy
+        .required_material
+        .iter()
+        .all(|(digest, role)| material.get(digest) == Some(role));
+    let signature_present = material.values().any(|role| {
+        matches!(
+            role,
+            VerificationMaterialRole::Signature | VerificationMaterialRole::Bundle
+        )
+    });
+    let binding = request.binding();
+    let checks = VerificationDimension::ALL
+        .into_iter()
+        .map(|dimension| {
+            let declared = observed
+                .checks
+                .get(&dimension)
+                .copied()
+                .unwrap_or(VerificationCheck::Unknown);
+            let observed_matches = match dimension {
+                Identity => observed
+                    .signer
+                    .as_ref()
+                    .map(|value| value == &policy.signer),
+                Issuer => observed
+                    .issuer
+                    .as_ref()
+                    .map(|value| value == &policy.issuer),
+                SignerAuthority => observed
+                    .signer_authorization
+                    .map(|value| value == policy.signer_authorization),
+                Producer => observed
+                    .builder
+                    .as_ref()
+                    .zip(observed.producer.as_ref())
+                    .map(|(builder, producer)| {
+                        builder == &policy.builder && producer == &policy.producer
+                    }),
+                Subject => observed
+                    .subject
+                    .as_ref()
+                    .map(|subject| subject == &binding.subject),
+                Material if !material_complete => None,
+                Material => observed.material.as_ref().map(|value| value == &material),
+                Signature if !signature_present => None,
+                Signature | ExecutionContext | TemporalEligibility | Revocation => Some(true),
+            };
+            let checked = match (declared, observed_matches) {
+                (VerificationCheck::Passed, None) => VerificationCheck::Unknown,
+                (VerificationCheck::Passed, Some(false)) => VerificationCheck::Rejected,
+                (check, _) => check,
+            };
+            (dimension, checked)
+        })
+        .collect();
+    let facts = VerificationFacts {
+        binding: binding.clone(),
+        checks,
+        effective_trust: observed.effective_trust,
+        source_content: observed.source_content,
+    };
+    Ok(VerificationReport {
+        request: request.identity,
+        assessment: assess_independent_verification(binding, Some(&facts), request.minimum_trust),
+    })
+}

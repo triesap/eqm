@@ -20,6 +20,20 @@ pub fn configuration_with_evaluator(
     material: &BaselineMaterial<'_>,
     evaluator: EvaluatorIdentity,
 ) -> Result<ProtectedAuthorityConfiguration, AuthorityError> {
+    configuration_with_pins(
+        request,
+        material,
+        evaluator,
+        TrustConfigurationDigest::hash_content(b"test baseline trust configuration"),
+    )
+}
+
+pub fn configuration_with_pins(
+    request: AuthorityRequest,
+    material: &BaselineMaterial<'_>,
+    evaluator: EvaluatorIdentity,
+    trust: TrustConfigurationDigest,
+) -> Result<ProtectedAuthorityConfiguration, AuthorityError> {
     let origin = AuthorityOrigin::ProtectedBaseline;
     let baseline = project_baseline_expectations(request, origin, material)?;
     ProtectedAuthorityConfiguration::new(
@@ -31,7 +45,7 @@ pub fn configuration_with_evaluator(
             program: program("test-verifier")?,
             dimensions: VerificationDimension::ALL.to_vec(),
         }],
-        TrustConfigurationDigest::hash_content(b"test baseline trust configuration"),
+        trust,
     )
     .map_err(|_| AuthorityError::Invalid)
 }

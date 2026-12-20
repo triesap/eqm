@@ -271,6 +271,304 @@ fn check_receipt_contexts(
     Ok(())
 }
 
+struct VerificationFixtureAdapter {
+    program: eqm_application::authority::AuthorityProgram,
+    result: eqm_application::AdapterVerification,
+}
+
+impl eqm_application::EvidenceVerifier for VerificationFixtureAdapter {
+    fn program(&self) -> &eqm_application::authority::AuthorityProgram {
+        &self.program
+    }
+
+    fn verify(
+        &self,
+        _: &eqm_application::VerificationRequest<'_>,
+    ) -> Result<eqm_application::AdapterVerification, eqm_application::VerificationError> {
+        Ok(self.result.clone())
+    }
+}
+
+#[test]
+fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Result<(), Box<dyn Error>>
+{
+    use eqm_application::authority::{AuthorityProgram, BaselineMaterial};
+    use eqm_application::{
+        AdapterVerification, VerificationCoordinates, VerificationError, VerificationMaterial,
+        VerificationMaterialRole, VerificationOriginals, VerificationPolicy, VerificationRequest,
+        prepare_expected_selections, prepare_obligation_identities, verify_protected_input,
+    };
+    use eqm_domain::{
+        EvidenceScopeSubject, EvidenceSubject, RequirementScenarioBindings, SelectorText,
+        Sha256Digest, TargetId, TrustLevel,
+    };
+    use eqm_engine::{
+        ScopeSubject, VerificationBinding, VerificationCheck, VerificationDimension,
+        VerificationObject, VerificationReason, VerificationStatus,
+    };
+    use std::collections::BTreeMap;
+
+    // Public Ed25519 test 2 from RFC 8032 section 7.1. The adapter fixture
+    // exercises transport and assessment using these original byte sequences.
+    let message = b"r";
+    let signature = [
+        0x92, 0xa0, 0x09, 0xa9, 0xf0, 0xd4, 0xca, 0xb8, 0x72, 0x0e, 0x82, 0x0b, 0x5f, 0x64, 0x25,
+        0x40, 0xa2, 0xb2, 0x7b, 0x54, 0x16, 0x50, 0x3f, 0x8f, 0xb3, 0x76, 0x22, 0x23, 0xeb, 0xdb,
+        0x69, 0xda, 0x08, 0x5a, 0xc1, 0xe4, 0x3e, 0x15, 0x99, 0x6e, 0x45, 0x8f, 0x36, 0x13, 0xd0,
+        0xf1, 0x1d, 0x8c, 0x38, 0x7b, 0x2e, 0xae, 0xb4, 0x30, 0x2a, 0xee, 0xb0, 0x0d, 0x29, 0x16,
+        0x12, 0xbb, 0x0c, 0x00,
+    ];
+    let public_key = [
+        0x3d, 0x40, 0x17, 0xc3, 0xe8, 0x43, 0x89, 0x5a, 0x92, 0xb7, 0x0a, 0xa7, 0x4d, 0x1b, 0x7e,
+        0xbc, 0x9c, 0x98, 0x2c, 0xcf, 0x2e, 0xc4, 0x96, 0x8c, 0xc0, 0xcd, 0x55, 0xf1, 0x2a, 0xf4,
+        0x66, 0x0c,
+    ];
+    let raw_digest = Sha256Digest::hash_content(message);
+    let signature_digest = Sha256Digest::hash_content(&signature);
+    let root_digest = Sha256Digest::hash_content(&public_key);
+    let policy = VerificationPolicy {
+        verifier: "producer://release/test_baseline/test-verifier".parse()?,
+        signer: SelectorText::new("test signer")?,
+        issuer: SelectorText::new("test issuer")?,
+        signer_authorization: Sha256Digest::hash_content(b"test signer grant"),
+        builder: "producer://ci/fixture/builder".parse()?,
+        producer: "producer://ci/fixture/producer".parse()?,
+        required_material: BTreeMap::from([(root_digest, VerificationMaterialRole::TrustRoots)]),
+    };
+    let material_originals = || {
+        BTreeMap::from([
+            (
+                signature_digest,
+                VerificationMaterial {
+                    role: VerificationMaterialRole::Signature,
+                    bytes: signature.as_slice(),
+                },
+            ),
+            (
+                root_digest,
+                VerificationMaterial {
+                    role: VerificationMaterialRole::TrustRoots,
+                    bytes: public_key.as_slice(),
+                },
+            ),
+        ])
+    };
+    let repository = example()?;
+    let time = evaluation_time()?;
+    let session = prepare(&SessionRequest::new(None, time), repository.path())?;
+    let graph = session.finalized();
+    let input = exact_selection()?;
+    let scope = RequirementScenarioBindings::new(vec![])?;
+    let material = BaselineMaterial {
+        graph,
+        scope_bindings: &scope,
+        selection: input.clone(),
+        expected_selections: Default::default(),
+    };
+    let release_context = Sha256Digest::hash_content(b"test release");
+    let authority_request =
+        AuthorityRequest::new(EvaluationMode::Release).with_release_context(Some(release_context));
+    let provider = MeasuredProvider {
+        configuration: configured_baseline::configuration_with_pins(
+            authority_request,
+            &material,
+            configured_baseline::evaluator_identity()?,
+            policy.digest()?,
+        )?,
+        material,
+        observation: Some(configured_baseline::observation(authority_request)?),
+    };
+    let prepared = prepare_protected_obligations(
+        graph,
+        authority_request.mode,
+        &input,
+        Some(&provider),
+        Some(release_context),
+    )?;
+    let frozen = prepare_expected_selections(graph, &prepared, None)?;
+    let identities = prepare_obligation_identities(graph, &frozen)?;
+    let target = TargetId::new("android")?;
+    let (coordinate, identity) = identities
+        .identities()
+        .iter()
+        .find(|(coordinate, _)| coordinate.subject == ScopeSubject::Target(target.clone()))
+        .ok_or("test obligation")?;
+    let configuration = eqm_manifest::canonicalize_target_configuration_v2(
+        graph.graph().targets().get(&target).ok_or("test target")?,
+    )?
+    .digest()
+    .as_digest();
+    let binding = VerificationBinding {
+        object: VerificationObject::Release(release_context),
+        obligation: identity.digest(),
+        subject: EvidenceSubject::new(
+            "https://example.com/protected-fixture".parse()?,
+            Sha256Digest::hash_content(b"test repository"),
+            EvidenceScopeSubject::Target(target.clone()),
+            "a".repeat(40).parse()?,
+            None,
+            None,
+            configuration,
+        ),
+        grouped_subjects: None,
+        trust_configuration: policy.digest()?,
+        evaluated_at: time,
+    };
+    let coordinates = VerificationCoordinates {
+        preparation: &prepared,
+        identities: &identities,
+        coordinate,
+        target: &target,
+        binding: &binding,
+    };
+    let originals = || VerificationOriginals {
+        payload: message,
+        payload_digest: raw_digest,
+        material: material_originals(),
+    };
+    let request = VerificationRequest::new(originals(), coordinates, &policy)?;
+    let observed = AdapterVerification {
+        request: request.identity(),
+        checks: VerificationDimension::ALL
+            .into_iter()
+            .map(|dimension| (dimension, VerificationCheck::Passed))
+            .collect(),
+        signer: Some(policy.signer.clone()),
+        issuer: Some(policy.issuer.clone()),
+        signer_authorization: Some(policy.signer_authorization),
+        builder: Some(policy.builder.clone()),
+        producer: Some(policy.producer.clone()),
+        subject: Some(binding.subject.clone()),
+        material: Some(
+            material_originals()
+                .into_iter()
+                .map(|(digest, value)| (digest, value.role))
+                .collect(),
+        ),
+        effective_trust: Some(TrustLevel::SignedCi),
+        source_content: None,
+    };
+    let program = AuthorityProgram {
+        identity: policy.verifier.clone(),
+        artifact: Sha256Digest::hash_content(b"test-verifier"),
+    };
+    let mut adapter = VerificationFixtureAdapter {
+        program: program.clone(),
+        result: observed.clone(),
+    };
+    let report = verify_protected_input(&request, &adapter)?;
+    assert_eq!(report.request(), request.identity());
+    assert_eq!(
+        report.assessment().status(),
+        VerificationStatus::MeetsMinimum
+    );
+    for dimension in VerificationDimension::ALL {
+        adapter.result = observed.clone();
+        adapter.result.checks.remove(&dimension);
+        let report = verify_protected_input(&request, &adapter)?;
+        assert_eq!(report.assessment().status(), VerificationStatus::Unknown);
+        assert!(
+            report
+                .assessment()
+                .reasons()
+                .contains(&VerificationReason::MissingDimension(dimension))
+        );
+    }
+    adapter.result = observed.clone();
+    adapter.result.builder = Some("producer://ci/fixture/wrong_builder".parse()?);
+    assert_eq!(
+        verify_protected_input(&request, &adapter)?
+            .assessment()
+            .status(),
+        VerificationStatus::Rejected,
+    );
+    adapter.result = observed.clone();
+    adapter.result.issuer = None;
+    assert_eq!(
+        verify_protected_input(&request, &adapter)?
+            .assessment()
+            .status(),
+        VerificationStatus::Unknown,
+    );
+    let wrong_policy = VerificationPolicy {
+        issuer: SelectorText::new("another issuer")?,
+        ..policy.clone()
+    };
+    assert!(matches!(
+        VerificationRequest::new(originals(), coordinates, &wrong_policy),
+        Err(VerificationError::InvalidRequest)
+    ));
+    let substituted = VerificationOriginals {
+        payload: b"s",
+        ..originals()
+    };
+    assert!(matches!(
+        VerificationRequest::new(substituted, coordinates, &policy),
+        Err(VerificationError::InvalidRequest)
+    ));
+    let unrelated = VerificationBinding {
+        subject: EvidenceSubject::new(
+            binding.subject.repository().clone(),
+            binding.subject.repository_id_digest(),
+            EvidenceScopeSubject::Target(TargetId::new("ios")?),
+            binding.subject.source_commit().clone(),
+            None,
+            None,
+            configuration,
+        ),
+        ..binding.clone()
+    };
+    assert!(matches!(
+        VerificationRequest::new(
+            originals(),
+            VerificationCoordinates {
+                binding: &unrelated,
+                ..coordinates
+            },
+            &policy
+        ),
+        Err(VerificationError::InvalidRequest)
+    ));
+    let mut wrong_material = originals();
+    wrong_material
+        .material
+        .get_mut(&root_digest)
+        .ok_or("fixture trust roots")?
+        .role = VerificationMaterialRole::Timestamp;
+    let wrong_material = VerificationRequest::new(wrong_material, coordinates, &policy)?;
+    adapter.result = observed.clone();
+    adapter.result.request = wrong_material.identity();
+    adapter.result.material = Some(
+        wrong_material
+            .originals()
+            .material
+            .iter()
+            .map(|(digest, original)| (*digest, original.role))
+            .collect(),
+    );
+    assert!(
+        verify_protected_input(&wrong_material, &adapter)?
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::MissingDimension(
+                VerificationDimension::Material
+            ))
+    );
+    adapter.program.artifact = Sha256Digest::hash_content(b"other adapter");
+    assert!(matches!(
+        verify_protected_input(&request, &adapter),
+        Err(VerificationError::MissingVerifier)
+    ));
+    adapter.program = program;
+    adapter.result = observed;
+    adapter.result.request = Sha256Digest::hash_content(b"another request");
+    assert!(matches!(
+        verify_protected_input(&request, &adapter),
+        Err(VerificationError::ForeignResult)
+    ));
+    Ok(())
+}
+
 #[test]
 fn protected_preparation_requires_a_real_capability_and_exact_context() -> Result<(), Box<dyn Error>>
 {

@@ -10,7 +10,7 @@ use eqm_domain::{
 use eqm_engine::{
     AuthorityOrigin, CompleteCoverageExpectation, CoverageExpectation, CoverageSubjectManifest,
     EvaluationMode, FinalizedWorkspaceGraph, ObligationKey, ProviderScope, RequiredUniverse,
-    ScopeSubject, TruthValue,
+    ScopeSubject, TruthValue, VerificationBinding, exact_coverage_scope,
 };
 use eqm_manifest::{
     CanonicalObligationV2, CanonicalizationError, canonicalize_contract_v2, canonicalize_graph_v2,
@@ -49,11 +49,34 @@ impl PreparedObligationIdentities {
     ) -> bool {
         if value.contract_digest != self.contract.as_digest()
             || value.policy_digest != self.policy.as_digest()
-            || self
-                .target_configurations
-                .get(&value.target)
-                .map(|digest| digest.as_digest())
-                != Some(value.subject.target_configuration_digest())
+        {
+            return false;
+        }
+        self.matches_subject_configuration(&value.target, &value.subject, subjects)
+    }
+
+    pub(crate) fn matches_verification_subject(
+        &self,
+        coordinate: &ObligationKey,
+        target: &TargetId,
+        binding: &VerificationBinding,
+    ) -> bool {
+        let grouped = binding.grouped_subjects.as_deref();
+        exact_coverage_scope(coordinate, &binding.subject, target, grouped)
+            && self.matches_subject_configuration(target, &binding.subject, grouped)
+    }
+
+    fn matches_subject_configuration(
+        &self,
+        target: &TargetId,
+        subject: &eqm_domain::EvidenceSubject,
+        subjects: Option<&CoverageSubjectManifest>,
+    ) -> bool {
+        if self
+            .target_configurations
+            .get(target)
+            .map(|digest| digest.as_digest())
+            != Some(subject.target_configuration_digest())
         {
             return false;
         }

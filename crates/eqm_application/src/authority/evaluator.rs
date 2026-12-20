@@ -100,6 +100,7 @@ pub struct ProtectedEvaluatorReceipt {
     authority: AuthorityDigest,
     trust_configuration: TrustConfigurationDigest,
     bytes: Vec<u8>,
+    operator_configuration: ProtectedAuthorityConfiguration,
 }
 
 impl ProtectedEvaluatorReceipt {
@@ -142,6 +143,7 @@ impl ProtectedEvaluatorReceipt {
             authority,
             trust_configuration,
             bytes,
+            operator_configuration: configuration.clone(),
         })
     }
 
@@ -167,6 +169,15 @@ impl ProtectedEvaluatorReceipt {
     #[must_use]
     pub const fn trust_configuration(&self) -> TrustConfigurationDigest {
         self.trust_configuration
+    }
+
+    pub(crate) fn verifier(&self, identity: &ProducerRef) -> Option<AuthorityProgram> {
+        self.operator_configuration
+            .verifier(identity)
+            .map(|(artifact, _)| AuthorityProgram {
+                identity: identity.clone(),
+                artifact: *artifact,
+            })
     }
 
     /// Returns exact versioned receipt bytes for later recording.

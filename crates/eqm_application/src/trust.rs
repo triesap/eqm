@@ -4,6 +4,14 @@
 //! verification context. The digest identifies the context only; it grants no
 //! trust, and a stored receipt stays a claim until it is verified again.
 
+mod adapter;
+
+pub use adapter::{
+    AdapterVerification, EvidenceVerifier, VerificationCoordinates, VerificationError,
+    VerificationMaterial, VerificationMaterialRole, VerificationOriginals, VerificationPolicy,
+    VerificationReport, VerificationRequest, verify_protected_input,
+};
+
 use crate::{PreparedObligationIdentities, PreparedObligations};
 use eqm_domain::Sha256Digest;
 use eqm_engine::{CoverageSubjectManifest, ObligationKey, VerificationBinding, VerificationObject};

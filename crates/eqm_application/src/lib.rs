@@ -52,8 +52,7 @@ pub mod structure;
 pub mod trust;
 
 pub use acquisition::{
-    AcquisitionError, AcquisitionOutcome, AcquisitionReceipt, AcquisitionRequest, EvidenceVerifier,
-    Executor, VerificationError, VerificationReport, VerificationRequest,
+    AcquisitionError, AcquisitionOutcome, AcquisitionReceipt, AcquisitionRequest, Executor,
 };
 pub use authority::{AuthorityError, AuthorityProvider, AuthorityRequest, ProtectedAuthority};
 pub use clock::{ClockError, host_evaluation_time};
@@ -106,6 +105,11 @@ pub use structure::{
     MAX_STRUCTURAL_PATHS, PreparedStructuralObservations, RoleObservation, RoleObservationError,
     RoleObservationRequest, StructuralRoleObserver, StructurePreparationError,
     prepare_structural_observations,
+};
+pub use trust::{
+    AdapterVerification, EvidenceVerifier, VerificationCoordinates, VerificationError,
+    VerificationMaterial, VerificationMaterialRole, VerificationOriginals, VerificationPolicy,
+    VerificationReport, VerificationRequest, verify_protected_input,
 };
 
 /// A capability an application operation may require.
@@ -338,28 +342,35 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
     struct SpyVerifier {
         calls: Cell<usize>,
+        program: authority::AuthorityProgram,
     }
 
     impl EvidenceVerifier for SpyVerifier {
+        fn program(&self) -> &authority::AuthorityProgram {
+            &self.program
+        }
+
         fn verify(
             &self,
-            request: &VerificationRequest,
-        ) -> Result<VerificationReport, VerificationError> {
+            _request: &VerificationRequest<'_>,
+        ) -> Result<AdapterVerification, VerificationError> {
             self.calls.set(self.calls.get() + 1);
-            Ok(VerificationReport {
-                subject_digest: request.subject_digest,
-                verified: true,
-            })
+            Err(VerificationError::Unavailable)
         }
     }
 
     #[test]
     fn read_view_never_reaches_execution_or_verification() -> Result<(), Box<dyn Error>> {
         let executor = SpyExecutor::default();
-        let verifier = SpyVerifier::default();
+        let verifier = SpyVerifier {
+            calls: Cell::new(0),
+            program: authority::AuthorityProgram {
+                identity: "producer://release/test_reader/spy".parse()?,
+                artifact: eqm_domain::Sha256Digest::hash_content(b"test verifier"),
+            },
+        };
         let reader = SpyReader;
         let aggregate = Capabilities::new()
             .with_evidence(&reader)

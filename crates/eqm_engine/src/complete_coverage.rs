@@ -205,7 +205,10 @@ fn expected_valid(expected: &CompleteCoverageExpectation) -> bool {
     exact_coverage_scope(key, &base.subject, &base.target, expected.subjects.as_ref())
 }
 
-pub(crate) fn exact_coverage_scope(
+/// Checks the primary subject and complete role-bearing assignments against
+/// one derived coordinate. The supplied subject still requires verification.
+#[must_use]
+pub fn exact_coverage_scope(
     key: &ObligationKey,
     subject: &EvidenceSubject,
     target: &eqm_domain::TargetId,
