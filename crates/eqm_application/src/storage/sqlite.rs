@@ -39,7 +39,9 @@ mod history;
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
-pub use history::{CampaignHistoryError, RecordedCampaign, RecordedRun, RunState};
+pub use history::{
+    CampaignHistoryError, RecordedCampaign, RecordedInvocation, RecordedRun, RunState,
+};
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
@@ -142,7 +144,7 @@ pub use migration::{IndexMigrationError, PreparedIndexMigration, prepare_index_m
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 
 /// The current local index version, independent of evidence and result schemas.
-pub const EVIDENCE_INDEX_VERSION: i32 = 6;
+pub const EVIDENCE_INDEX_VERSION: i32 = 7;
 
 // Keep each statement exact. Reopen checks it against SQLite's stored shape,
 // including constraints, before handing the connection to index operations.
@@ -597,6 +599,66 @@ ON execution_attempts (subject, id)",
                 "CREATE INDEX archive_originals_by_raw ON archive_originals (raw_digest, archive_digest)",
             ),
         ]),
+        7 => {
+            let mut objects = vec![
+                (
+                    "table",
+                    "acquisition_invocations",
+                    "CREATE TABLE acquisition_invocations (
+    plan TEXT NOT NULL,
+    campaign TEXT NOT NULL,
+    run TEXT NOT NULL,
+    selection TEXT NOT NULL CHECK (length(CAST(selection AS BLOB)) BETWEEN 1 AND 511),
+    expected_cases BLOB NOT NULL CHECK (length(expected_cases) BETWEEN 2 AND 1048576),
+    PRIMARY KEY (plan, campaign, run),
+    FOREIGN KEY (plan, campaign, run) REFERENCES campaign_runs (plan, campaign, run)
+) STRICT, WITHOUT ROWID",
+                ),
+                (
+                    "table",
+                    "acquisition_publications",
+                    "CREATE TABLE acquisition_publications (
+    plan TEXT NOT NULL,
+    campaign TEXT NOT NULL,
+    run TEXT NOT NULL,
+    evidence_digest BLOB NOT NULL CHECK (length(evidence_digest) = 32),
+    PRIMARY KEY (plan, campaign, run),
+    FOREIGN KEY (plan, campaign, run) REFERENCES acquisition_invocations (plan, campaign, run)
+) STRICT, WITHOUT ROWID",
+                ),
+                (
+                    "table",
+                    "acquisition_terminals",
+                    "CREATE TABLE acquisition_terminals (
+    plan TEXT NOT NULL,
+    campaign TEXT NOT NULL,
+    run TEXT NOT NULL,
+    reason INTEGER NOT NULL CHECK (reason BETWEEN 1 AND 7),
+    evidence_digest BLOB NOT NULL CHECK ((reason = 1 AND length(evidence_digest) = 32)
+        OR (reason <> 1 AND length(evidence_digest) = 0)),
+    PRIMARY KEY (plan, campaign, run),
+    FOREIGN KEY (plan, campaign, run) REFERENCES acquisition_invocations (plan, campaign, run),
+    FOREIGN KEY (plan, campaign, run) REFERENCES worker_receipts (plan, campaign, run)
+) STRICT, WITHOUT ROWID",
+                ),
+            ];
+            let key = append_only_history!(
+                "acquisition_invocations",
+                "plan = NEW.plan AND campaign = NEW.campaign AND run = NEW.run"
+            );
+            objects.extend([key.0, key.1, key.2]);
+            let key = append_only_history!(
+                "acquisition_publications",
+                "plan = NEW.plan AND campaign = NEW.campaign AND run = NEW.run"
+            );
+            objects.extend([key.0, key.1, key.2]);
+            let key = append_only_history!(
+                "acquisition_terminals",
+                "plan = NEW.plan AND campaign = NEW.campaign AND run = NEW.run"
+            );
+            objects.extend([key.0, key.1, key.2]);
+            Some(objects)
+        }
         _ => None,
     }
 }

@@ -40,7 +40,8 @@ pub use normalized::{
 };
 pub use persistence::{
     EvidenceWriteError, EvidenceWriteOutcome, persist_evidence_result,
-    persist_evidence_result_cancellable,
+    persist_evidence_result_cancellable, validate_published_result,
+    validate_published_result_bounded,
 };
 pub use reconciliation::{InventoryExposureInput, reconcile_inventory_exposure};
 pub use resolution::{

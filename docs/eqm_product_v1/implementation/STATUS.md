@@ -330,7 +330,10 @@ capabilities and fail-closed dispatch. See the [S109 report](reports/S109.md).
 S110 qualified explicit discovery approval, bounded Git plan preparation and
 native worker cancellation. See the [S110 report](reports/S110.md).
 
-There are 110 numbered local acceptances. S111–S211 remain (101 steps). The owner approved the two real product
+S111 qualified terminal acquisition receipts, bounded recovery and preservation
+of failed and interrupted selections. See the [S111 report](reports/S111.md).
+
+There are 111 numbered local acceptances. S112–S211 remain (100 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

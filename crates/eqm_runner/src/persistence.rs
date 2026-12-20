@@ -41,6 +41,40 @@ pub fn persist_evidence_result_cancellable(
     persist_result(repository_root, bytes, Some(cancellation), || {}, || {})
 }
 
+/// Checks whether the exact result is available from the confined publication path.
+/// This checks identity and format, without granting evidence trust.
+pub fn validate_published_result(
+    repository_root: &Path,
+    expected: Sha256Digest,
+) -> Result<(), EvidenceWriteError> {
+    let mut remaining = MAX_RESULT_BYTES;
+    validate_published_result_bounded(repository_root, expected, &mut remaining)
+}
+
+/// Checks a publication while consuming a caller-owned cumulative read budget.
+pub fn validate_published_result_bounded(
+    repository_root: &Path,
+    expected: Sha256Digest,
+    remaining: &mut usize,
+) -> Result<(), EvidenceWriteError> {
+    let rendered = expected.to_string();
+    let hex = rendered
+        .strip_prefix("sha256:")
+        .ok_or(EvidenceWriteError::InvalidDigest)?;
+    let path = PathBuf::from(".eqm/results").join(format!("{hex}.json"));
+    let bytes = eqm_manifest::confined::ConfinedFile::open(repository_root, &path)
+        .and_then(|file| file.read(MAX_RESULT_BYTES, remaining))
+        .map_err(|error| match error {
+            eqm_manifest::confined::ConfinedReadError::TooLarge => EvidenceWriteError::TooLarge,
+            _ => EvidenceWriteError::UnsafeDestination,
+        })?;
+    let (_, actual) = validate_evidence_result_bytes(&bytes)?;
+    if actual != expected {
+        return Err(EvidenceWriteError::DigestMismatch);
+    }
+    Ok(())
+}
+
 fn persist_result(
     repository_root: &Path,
     bytes: &[u8],

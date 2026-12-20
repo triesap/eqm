@@ -251,10 +251,13 @@ mod tests {
             let receipt = install_staged_evidence_object(&receipt)?;
             let signature = install_staged_evidence_object(&signature)?;
             assert!(writer.commit_verification_receipt(&receipt, expected, &[&signature])?);
-            // Only v6 schema objects are removed. The v5 receipt and its exact
+            // Only post-v5 schema objects are removed. The v5 receipt and its exact
             // material remain in the normal WAL recording path.
             writer.index.connection.execute_batch(
                 "BEGIN IMMEDIATE;
+                 DROP TABLE main.acquisition_terminals;
+                 DROP TABLE main.acquisition_publications;
+                 DROP TABLE main.acquisition_invocations;
                  DROP TABLE main.storage_leases;
                  DROP TABLE main.archive_originals;
                  PRAGMA main.user_version = 5;

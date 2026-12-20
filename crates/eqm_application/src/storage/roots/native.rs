@@ -61,6 +61,13 @@ pub(super) struct PublicationNamespace {
 }
 
 impl PublicationNamespace {
+    pub(super) fn development_repository(&self) -> Option<&Path> {
+        if self.protected {
+            return None;
+        }
+        self.path.parent()?.parent()
+    }
+
     pub(super) fn index_directory(&self) -> PathBuf {
         self.path.join("index")
     }

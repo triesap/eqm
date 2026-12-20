@@ -6,7 +6,9 @@
 //! not authorized.
 
 use crate::host_execution::LocalHostPolicy;
-use eqm_domain::{AdapterDefinition, RunnerBackend, RunnerLimits, Sha256Digest};
+use eqm_domain::{
+    AdapterDefinition, CampaignId, PlanId, RunId, RunnerBackend, RunnerLimits, Sha256Digest,
+};
 use eqm_protocol::{AcquisitionPreviewDto, AdapterRequestDto, AdapterResponseDto};
 use eqm_runner::{
     AdapterExecutionAuthority, AdapterInvocationError, CancellationToken, ContainerAuthority,
@@ -259,6 +261,12 @@ impl LocalPlanApproval {
         }
     }
 
+    /// Exact plan identity contained in the independent execution grant.
+    #[must_use]
+    pub const fn plan_digest(&self) -> Sha256Digest {
+        self.request.plan_digest
+    }
+
     /// Requires the exact policy and a complete, freshly resolved plan.
     pub fn verify(
         &self,
@@ -307,6 +315,112 @@ pub enum AcquisitionOutcome {
     Failed,
     /// The plan was cancelled before completion.
     Cancelled,
+}
+
+/// Terminal state of an approved invocation. This records acquisition history
+/// without changing the evaluation or trust of any resulting evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcquisitionTerminal {
+    /// Validated result committed at this evidence digest.
+    Published(Sha256Digest),
+    /// Worker or orchestration failure.
+    Failed,
+    /// Worker deadline elapsed.
+    TimedOut,
+    /// Work was cancelled before publication.
+    Cancelled,
+    /// Worker output exceeded its configured bound.
+    OutputLimitExceeded,
+    /// Process exited successfully but its result could not be admitted.
+    InvalidResult,
+    /// An earlier batch failure prevented this admitted selection from running.
+    Skipped,
+}
+
+/// Plan and campaign identity for a single independently tracked worker run.
+pub struct AcquisitionRunKey<'a> {
+    /// Exact recorded plan identity.
+    pub plan: &'a PlanId,
+    /// Digest of the approved plan.
+    pub plan_digest: Sha256Digest,
+    /// Exact campaign containing the run.
+    pub campaign: &'a CampaignId,
+    /// Exact run within that campaign.
+    pub run: &'a RunId,
+}
+
+/// One durable event in the lifecycle of an approved local invocation.
+pub enum AcquisitionEvent<'a> {
+    /// The worker was admitted for the exact expected selection.
+    Started {
+        /// Binding and specification coordinate.
+        selection: &'a str,
+        /// Cases named by the plan before execution.
+        expected_cases: &'a [String],
+    },
+    /// Binds a proposed result digest before attempting publication.
+    Publication(Sha256Digest),
+    /// The worker and its result reached a terminal disposition.
+    Terminal(AcquisitionTerminal),
+}
+
+/// Records an acquisition event in the workspace's native development index.
+/// Storage errors remain explicit, including a required older-index migration.
+pub fn record_acquisition_event(
+    repository: &Path,
+    key: &AcquisitionRunKey<'_>,
+    event: AcquisitionEvent<'_>,
+) -> Result<(), Box<dyn Error>> {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        use crate::storage::sqlite::StoreEvidenceIndex;
+        use crate::storage::{StoreLocation, initialize_store_roots};
+
+        let store = initialize_store_roots(StoreLocation::Development { repository })?;
+        let mut index = StoreEvidenceIndex::open(&store)?;
+        match event {
+            AcquisitionEvent::Started {
+                selection,
+                expected_cases,
+            } => {
+                index.record_acquisition_start(key, selection, expected_cases)?;
+            }
+            AcquisitionEvent::Publication(digest) => {
+                index.record_acquisition_publication(key, digest)?
+            }
+            AcquisitionEvent::Terminal(terminal) => {
+                index.record_acquisition_terminal(key, terminal)?
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        let _ = (repository, key, event);
+        Err("native acquisition history is unavailable".into())
+    }
+}
+
+impl AcquisitionTerminal {
+    /// Coarse lifecycle state used by existing campaign history readers.
+    #[must_use]
+    pub const fn outcome(self) -> AcquisitionOutcome {
+        match self {
+            Self::Published(_) => AcquisitionOutcome::Completed,
+            Self::Cancelled => AcquisitionOutcome::Cancelled,
+            Self::Failed
+            | Self::TimedOut
+            | Self::OutputLimitExceeded
+            | Self::InvalidResult
+            | Self::Skipped => AcquisitionOutcome::Failed,
+        }
+    }
 }
 
 /// Receipt binding a terminal outcome to its exact plan.

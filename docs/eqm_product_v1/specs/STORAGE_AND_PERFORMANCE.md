@@ -10,6 +10,17 @@ Handle concurrent directory initialization, duplicate installation, transaction 
 
 Store enough immutable manifests/receipts and metadata to rebuild indexes without minting trust or losing conflicts. Validate referenced objects when reopening/replaying. A missing or corrupt object produces a bounded explicit unavailable result, not fabricated history. Use short read snapshots for coherent decisions; avoid long-lived transactions across native test execution.
 
+Native acquisition stores the approved plan digest, campaign, run, selection
+and known cases before dispatch. Each terminal receipt records the exact
+acquisition outcome. Publication intent retains the proposed result digest
+before installation, and a successful terminal receipt requires the same digest
+and a confined readback of the installed result. If the process stops between
+installation and receipt commit, history retains an unfinished run and its
+publication intent. Evidence files can be checked against that intent, and
+subsequent evaluation still applies its independent evidence admission rules.
+Retain the result files referenced by successful receipts with the recovery
+manifest. Replay requires those exact bytes within its original-byte budget.
+
 ## SQLite operational contract (R36)
 
 Pin and audit an implementation containing SQLite's documented WAL-reset corruption fix. The upstream fix is in 3.51.3 and later or documented backports; this is a fix floor, not an instruction to pin that old release forever. Verify the actually linked runtime, not only a wrapper crate's version. WAL is for a local host, not network-filesystem or cross-device synchronization. One writer at a time requires bounded contention handling and explicit checkpoint ownership. Decide/test durability settings, transaction atomicity, busy behavior, crash recovery and backups.

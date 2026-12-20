@@ -8,8 +8,10 @@
 use super::contention::data_version;
 use super::publication::check_current_database;
 use super::{IndexSchemaError, StoreEvidenceIndex, verify_schema};
-use crate::acquisition::{AcquisitionOutcome, AcquisitionReceipt};
-use eqm_domain::{CampaignId, IdParseError, PlanId, RunId, Sha256Digest};
+use crate::acquisition::{
+    AcquisitionOutcome, AcquisitionReceipt, AcquisitionRunKey, AcquisitionTerminal,
+};
+use eqm_domain::{CampaignId, IdParseError, PlanId, RunId, SelectorText, Sha256Digest};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::error::Error;
@@ -34,6 +36,8 @@ pub enum CampaignHistoryError {
     ReceiptMismatch,
     /// A terminal receipt already records a different outcome.
     TerminalConflict,
+    /// The exact intended publication is currently unavailable.
+    ResultUnavailable(eqm_runner::EvidenceWriteError),
     /// The supersession relates a campaign to itself or closes a cycle.
     SupersessionCycle,
     /// The campaign to supersede is the plan's current selection.
@@ -42,6 +46,8 @@ pub enum CampaignHistoryError {
     Superseded,
     /// A stored identity, selection or receipt code is not valid.
     CorruptRecord,
+    /// A complete history view would exceed the retained byte budget.
+    LimitExceeded,
     /// An SQLite operation failed.
     Sqlite(rusqlite::Error),
 }
@@ -59,12 +65,18 @@ impl Display for CampaignHistoryError {
             Self::TerminalConflict => {
                 formatter.write_str("campaign run already has a terminal receipt")
             }
+            Self::ResultUnavailable(error) => {
+                write!(formatter, "acquisition result is unavailable: {error}")
+            }
             Self::SupersessionCycle => formatter.write_str("campaign supersession closes a cycle"),
             Self::SelectedCampaign => {
                 formatter.write_str("campaign is the current selection of its plan")
             }
             Self::Superseded => formatter.write_str("campaign is superseded"),
             Self::CorruptRecord => formatter.write_str("stored campaign record is not valid"),
+            Self::LimitExceeded => {
+                formatter.write_str("campaign history exceeds the read byte budget")
+            }
             Self::Sqlite(error) => write!(formatter, "campaign history operation failed: {error}"),
         }
     }
@@ -75,6 +87,7 @@ impl Error for CampaignHistoryError {
         match self {
             Self::Schema(error) => Some(error),
             Self::Index(error) => Some(error),
+            Self::ResultUnavailable(error) => Some(error),
             Self::Sqlite(error) => Some(error),
             _ => None,
         }
@@ -124,6 +137,20 @@ pub enum RunState {
 pub struct RecordedRun {
     run: RunId,
     state: RunState,
+    invocation: Option<RecordedInvocation>,
+}
+
+/// Retained approved selection and detailed terminal receipt for one invocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordedInvocation {
+    /// Exact binding and specification coordinate from the plan.
+    pub selection: String,
+    /// Cases named by the approved plan before the worker started.
+    pub expected_cases: Vec<String>,
+    /// Exact result proposed for publication, retained before installation.
+    pub publication_digest: Option<Sha256Digest>,
+    /// Terminal receipt, or `None` when no terminal state was committed.
+    pub terminal: Option<AcquisitionTerminal>,
 }
 
 impl RecordedRun {
@@ -136,6 +163,12 @@ impl RecordedRun {
     #[must_use]
     pub const fn state(&self) -> RunState {
         self.state
+    }
+
+    /// Exact invocation detail, when the executing path recorded one.
+    #[must_use]
+    pub const fn invocation(&self) -> Option<&RecordedInvocation> {
+        self.invocation.as_ref()
     }
 }
 
@@ -189,6 +222,45 @@ fn decode_outcome(code: i64) -> Option<AcquisitionOutcome> {
         3 => Some(AcquisitionOutcome::Cancelled),
         _ => None,
     }
+}
+
+fn terminal_columns(terminal: AcquisitionTerminal) -> (i64, Vec<u8>) {
+    match terminal {
+        AcquisitionTerminal::Published(digest) => (1, digest.as_bytes().to_vec()),
+        AcquisitionTerminal::Failed => (2, Vec::new()),
+        AcquisitionTerminal::TimedOut => (3, Vec::new()),
+        AcquisitionTerminal::Cancelled => (4, Vec::new()),
+        AcquisitionTerminal::OutputLimitExceeded => (5, Vec::new()),
+        AcquisitionTerminal::InvalidResult => (6, Vec::new()),
+        AcquisitionTerminal::Skipped => (7, Vec::new()),
+    }
+}
+
+fn decode_terminal(reason: i64, evidence: &[u8]) -> HistoryResult<AcquisitionTerminal> {
+    let terminal = match (reason, evidence) {
+        (1, bytes) => AcquisitionTerminal::Published(Sha256Digest::from_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| CampaignHistoryError::CorruptRecord)?,
+        )),
+        (2, []) => AcquisitionTerminal::Failed,
+        (3, []) => AcquisitionTerminal::TimedOut,
+        (4, []) => AcquisitionTerminal::Cancelled,
+        (5, []) => AcquisitionTerminal::OutputLimitExceeded,
+        (6, []) => AcquisitionTerminal::InvalidResult,
+        (7, []) => AcquisitionTerminal::Skipped,
+        _ => return Err(CampaignHistoryError::CorruptRecord),
+    };
+    Ok(terminal)
+}
+
+const MAX_CASE_BYTES: usize = 1024 * 1024;
+
+fn valid_cases(cases: &[String]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    cases
+        .iter()
+        .all(|case| SelectorText::new(case.as_str()).is_ok() && seen.insert(case))
 }
 
 /// Requires a recorded plan, recording it first when a digest is supplied.
@@ -260,7 +332,7 @@ fn ensure_recorded_history(connection: &Connection, stamp: i64) -> HistoryResult
 
 /// Validates the plan's recorded campaign, run and receipt rows.
 fn validate_recorded_runs(connection: &Connection, plan: &PlanId) -> HistoryResult<()> {
-    campaign_history(connection, plan).map(|_| ())?;
+    visit_recorded_runs(connection, plan, |_, _, _| Ok(()))?;
     // A receipt without its started run cannot be seen when reading runs.
     let orphan: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.worker_receipts AS receipt
@@ -290,6 +362,9 @@ pub(super) fn validate_recorded_history(
                  UNION ALL SELECT 1 FROM main.worker_receipts WHERE plan = ?1
                  UNION ALL SELECT 1 FROM main.campaign_supersessions WHERE plan = ?1
                  UNION ALL SELECT 1 FROM main.campaign_selections WHERE plan = ?1
+                 UNION ALL SELECT 1 FROM main.acquisition_invocations WHERE plan = ?1
+                 UNION ALL SELECT 1 FROM main.acquisition_publications WHERE plan = ?1
+                 UNION ALL SELECT 1 FROM main.acquisition_terminals WHERE plan = ?1
              )",
             [plan.as_str()],
             |row| row.get(0),
@@ -316,6 +391,29 @@ pub(super) fn validate_recorded_history(
         |row| row.get(0),
     )?;
     if dangling_supersession {
+        return Err(CampaignHistoryError::CorruptRecord);
+    }
+    let dangling_detail: bool = connection.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM main.acquisition_invocations AS invocation
+             WHERE invocation.plan = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM main.campaign_runs AS run
+                  WHERE (run.plan, run.campaign, run.run) =
+                        (invocation.plan, invocation.campaign, invocation.run))
+            UNION ALL SELECT 1 FROM main.acquisition_terminals AS terminal
+             WHERE terminal.plan = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM main.acquisition_invocations AS invocation
+                  WHERE (invocation.plan, invocation.campaign, invocation.run) =
+                        (terminal.plan, terminal.campaign, terminal.run))
+            UNION ALL SELECT 1 FROM main.acquisition_publications AS publication
+             WHERE publication.plan = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM main.acquisition_invocations AS invocation
+                  WHERE (invocation.plan, invocation.campaign, invocation.run) =
+                        (publication.plan, publication.campaign, publication.run)))",
+        [plan.as_str()],
+        |row| row.get(0),
+    )?;
+    if dangling_detail {
         return Err(CampaignHistoryError::CorruptRecord);
     }
     validate_recorded_runs(connection, plan)?;
@@ -360,6 +458,38 @@ fn require_run(
     } else {
         Err(CampaignHistoryError::UnknownRun)
     }
+}
+
+fn has_invocation(
+    connection: &Connection,
+    plan: &PlanId,
+    campaign: &CampaignId,
+    run: &RunId,
+) -> HistoryResult<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.acquisition_invocations
+         WHERE plan = ?1 AND campaign = ?2 AND run = ?3)",
+        params![plan.as_str(), campaign.as_str(), run.as_str()],
+        |row| row.get(0),
+    )?)
+}
+
+fn matches_publication(
+    connection: &Connection,
+    key: &AcquisitionRunKey<'_>,
+    digest: Sha256Digest,
+) -> HistoryResult<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.acquisition_publications
+         WHERE plan = ?1 AND campaign = ?2 AND run = ?3 AND evidence_digest = ?4)",
+        params![
+            key.plan.as_str(),
+            key.campaign.as_str(),
+            key.run.as_str(),
+            digest.as_bytes()
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 /// Whether the campaign started at least one run under the plan.
@@ -520,29 +650,77 @@ fn campaign_history(
     connection: &Connection,
     plan: &PlanId,
 ) -> HistoryResult<Vec<RecordedCampaign>> {
+    let mut history: Vec<RecordedCampaign> = Vec::new();
+    let mut remaining = eqm_domain::MAX_RAW_EVIDENCE_BYTES;
+    visit_recorded_runs(connection, plan, |campaign, superseded, run| {
+        let mut cost = size_of::<RecordedRun>()
+            + size_of::<RecordedCampaign>()
+            + campaign.as_str().len()
+            + run.run.as_str().len();
+        if let Some(invocation) = &run.invocation {
+            cost += invocation.selection.len();
+            cost += invocation
+                .expected_cases
+                .iter()
+                .map(|case| size_of::<String>() + case.len())
+                .sum::<usize>();
+        }
+        remaining = remaining
+            .checked_sub(cost)
+            .ok_or(CampaignHistoryError::LimitExceeded)?;
+        match history.last_mut() {
+            Some(last) if last.campaign == campaign => last.runs.push(run),
+            _ => history.push(RecordedCampaign {
+                campaign,
+                superseded,
+                runs: vec![run],
+            }),
+        }
+        Ok(())
+    })?;
+    Ok(history)
+}
+
+fn visit_recorded_runs(
+    connection: &Connection,
+    plan: &PlanId,
+    mut visit: impl FnMut(CampaignId, bool, RecordedRun) -> HistoryResult<()>,
+) -> HistoryResult<()> {
     require_plan(connection, plan, None)?;
     let mut statement = connection.prepare(
         "SELECT runs.campaign, runs.run, receipts.outcome,
                 EXISTS(SELECT 1 FROM main.campaign_supersessions AS relation
-                       WHERE relation.plan = runs.plan AND relation.superseded = runs.campaign)
+                       WHERE relation.plan = runs.plan AND relation.superseded = runs.campaign),
+                invocations.selection, invocations.expected_cases,
+                terminals.reason, terminals.evidence_digest, publications.evidence_digest
          FROM main.campaign_runs AS runs
          LEFT JOIN main.worker_receipts AS receipts
            ON receipts.plan = runs.plan AND receipts.campaign = runs.campaign
           AND receipts.run = runs.run
+         LEFT JOIN main.acquisition_invocations AS invocations
+           ON (invocations.plan, invocations.campaign, invocations.run) =
+              (runs.plan, runs.campaign, runs.run)
+         LEFT JOIN main.acquisition_terminals AS terminals
+           ON (terminals.plan, terminals.campaign, terminals.run) =
+              (runs.plan, runs.campaign, runs.run)
+         LEFT JOIN main.acquisition_publications AS publications
+           ON (publications.plan, publications.campaign, publications.run) =
+              (runs.plan, runs.campaign, runs.run)
          WHERE runs.plan = ?1
          ORDER BY runs.campaign, runs.run",
     )?;
-    let rows = statement.query_map(params![plan.as_str()], |row| {
-        let campaign = stored_bytes(row.get_ref(0)?)?;
-        let run = stored_bytes(row.get_ref(1)?)?;
+    let mut rows = statement.query([plan.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let campaign = row
+            .get_ref(0)?
+            .as_str()
+            .map_err(|_| CampaignHistoryError::CorruptRecord)?;
+        let run = row
+            .get_ref(1)?
+            .as_str()
+            .map_err(|_| CampaignHistoryError::CorruptRecord)?;
         let outcome: Option<i64> = row.get(2)?;
         let superseded: bool = row.get(3)?;
-        Ok((campaign, run, outcome, superseded))
-    })?;
-    let mut history: Vec<RecordedCampaign> = Vec::new();
-    for row in rows {
-        let (campaign, run, outcome, superseded) = row?;
-        let (campaign, run) = (stored_text(&campaign)?, stored_text(&run)?);
         let state = match outcome {
             None => RunState::Unfinished,
             Some(code) => {
@@ -552,17 +730,72 @@ fn campaign_history(
         let run = RecordedRun {
             run: RunId::new(run)?,
             state,
+            invocation: decode_invocation(row, state)?,
         };
-        match history.last_mut() {
-            Some(last) if last.campaign.as_str() == campaign => last.runs.push(run),
-            _ => history.push(RecordedCampaign {
-                campaign: CampaignId::new(campaign)?,
-                superseded,
-                runs: vec![run],
-            }),
-        }
+        visit(CampaignId::new(campaign)?, superseded, run)?;
     }
-    Ok(history)
+    Ok(())
+}
+
+fn decode_invocation(
+    row: &rusqlite::Row<'_>,
+    state: RunState,
+) -> HistoryResult<Option<RecordedInvocation>> {
+    let selection: Option<String> = row.get(4)?;
+    let reason: Option<i64> = row.get(6)?;
+    let publication_digest = match row.get_ref(8)? {
+        ValueRef::Null => None,
+        ValueRef::Blob(bytes) => Some(Sha256Digest::from_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| CampaignHistoryError::CorruptRecord)?,
+        )),
+        _ => return Err(CampaignHistoryError::CorruptRecord),
+    };
+    let Some(selection) = selection else {
+        if reason.is_some() || publication_digest.is_some() {
+            return Err(CampaignHistoryError::CorruptRecord);
+        }
+        return Ok(None);
+    };
+    let encoded = row
+        .get_ref(5)?
+        .as_blob()
+        .map_err(|_| CampaignHistoryError::CorruptRecord)?;
+    if selection.is_empty() || selection.len() > 511 || encoded.len() > MAX_CASE_BYTES {
+        return Err(CampaignHistoryError::CorruptRecord);
+    }
+    let expected_cases: Vec<String> =
+        serde_json::from_slice(encoded).map_err(|_| CampaignHistoryError::CorruptRecord)?;
+    if !valid_cases(&expected_cases) {
+        return Err(CampaignHistoryError::CorruptRecord);
+    }
+    let terminal = match (reason, state) {
+        (None, RunState::Unfinished) => None,
+        (Some(reason), RunState::Terminal(outcome)) => {
+            let bytes = row
+                .get_ref(7)?
+                .as_blob()
+                .map_err(|_| CampaignHistoryError::CorruptRecord)?;
+            let terminal = decode_terminal(reason, bytes)?;
+            if terminal.outcome() != outcome {
+                return Err(CampaignHistoryError::CorruptRecord);
+            }
+            if let AcquisitionTerminal::Published(digest) = terminal
+                && publication_digest != Some(digest)
+            {
+                return Err(CampaignHistoryError::CorruptRecord);
+            }
+            Some(terminal)
+        }
+        _ => return Err(CampaignHistoryError::CorruptRecord),
+    };
+    Ok(Some(RecordedInvocation {
+        selection,
+        expected_cases,
+        publication_digest,
+        terminal,
+    }))
 }
 
 fn selected_campaign(connection: &Connection, plan: &PlanId) -> HistoryResult<Option<CampaignId>> {
@@ -571,6 +804,143 @@ fn selected_campaign(connection: &Connection, plan: &PlanId) -> HistoryResult<Op
 }
 
 impl StoreEvidenceIndex<'_> {
+    /// Starts a run and retains its approved selection in the same transaction.
+    pub fn record_acquisition_start(
+        &mut self,
+        key: &AcquisitionRunKey<'_>,
+        selection: &str,
+        expected_cases: &[String],
+    ) -> HistoryResult<()> {
+        let raw_size = expected_cases.iter().try_fold(2_usize, |size, case| {
+            size.checked_add(case.len().checked_mul(6)?.checked_add(3)?)
+        });
+        if raw_size.is_none_or(|size| size > MAX_CASE_BYTES) {
+            return Err(CampaignHistoryError::ReceiptMismatch);
+        }
+        let cases = serde_json::to_vec(expected_cases)
+            .map_err(|_| CampaignHistoryError::ReceiptMismatch)?;
+        if selection.is_empty()
+            || selection.len() > 511
+            || cases.len() > MAX_CASE_BYTES
+            || !valid_cases(expected_cases)
+        {
+            return Err(CampaignHistoryError::ReceiptMismatch);
+        }
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        let stamp = self.validate_history_before_write(key.plan)?;
+        self.guarded(Some(stamp), |connection| {
+            record_run(connection, key.plan, key.plan_digest, key.campaign, key.run)?;
+            connection.execute(
+                "INSERT INTO main.acquisition_invocations (plan, campaign, run, selection, expected_cases)
+                 SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
+                     SELECT 1 FROM main.acquisition_invocations WHERE plan = ?1 AND campaign = ?2 AND run = ?3
+                 ) AND NOT EXISTS (
+                     SELECT 1 FROM main.worker_receipts WHERE plan = ?1 AND campaign = ?2 AND run = ?3
+                 )",
+                params![key.plan.as_str(), key.campaign.as_str(), key.run.as_str(), selection, cases],
+            )?;
+            let unchanged: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.acquisition_invocations
+                 WHERE plan = ?1 AND campaign = ?2 AND run = ?3 AND selection = ?4 AND expected_cases = ?5)",
+                params![key.plan.as_str(), key.campaign.as_str(), key.run.as_str(), selection, cases],
+                |row| row.get(0),
+            )?;
+            if !unchanged {
+                return Err(CampaignHistoryError::ReceiptMismatch);
+            }
+            Ok(())
+        })
+    }
+
+    /// Retains the exact result identity before attempting its publication.
+    pub fn record_acquisition_publication(
+        &mut self,
+        key: &AcquisitionRunKey<'_>,
+        digest: Sha256Digest,
+    ) -> HistoryResult<()> {
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        let stamp = self.validate_history_before_write(key.plan)?;
+        self.guarded(Some(stamp), |connection| {
+            if plan_digest_of(connection, key.plan)?.as_deref() != Some(key.plan_digest.as_bytes()) {
+                return Err(CampaignHistoryError::ReceiptMismatch);
+            }
+            if !has_invocation(connection, key.plan, key.campaign, key.run)? {
+                return Err(CampaignHistoryError::UnknownRun);
+            }
+            connection.execute(
+                "INSERT INTO main.acquisition_publications (plan, campaign, run, evidence_digest)
+                 SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
+                     SELECT 1 FROM main.acquisition_publications WHERE plan = ?1 AND campaign = ?2 AND run = ?3
+                 ) AND NOT EXISTS (
+                     SELECT 1 FROM main.worker_receipts WHERE plan = ?1 AND campaign = ?2 AND run = ?3
+                 )",
+                params![key.plan.as_str(), key.campaign.as_str(), key.run.as_str(), digest.as_bytes()],
+            )?;
+            if !matches_publication(connection, key, digest)? {
+                return Err(CampaignHistoryError::ReceiptMismatch);
+            }
+            Ok(())
+        })
+    }
+
+    /// Writes both the detailed terminal and the compatible campaign receipt atomically.
+    pub fn record_acquisition_terminal(
+        &mut self,
+        key: &AcquisitionRunKey<'_>,
+        terminal: AcquisitionTerminal,
+    ) -> HistoryResult<()> {
+        if let AcquisitionTerminal::Published(digest) = terminal {
+            // Check outside the writer transaction to avoid holding its lock
+            // while reading the complete result. The guarded write independently
+            // checks the same store namespace and exact publication intent.
+            self.check_acquisition_result(digest)?;
+        }
+        let _deadline = self.deadline.start(self.busy_budget().duration());
+        let stamp = self.validate_history_before_write(key.plan)?;
+        self.guarded(Some(stamp), |connection| {
+            if !has_invocation(connection, key.plan, key.campaign, key.run)? {
+                return Err(CampaignHistoryError::UnknownRun);
+            }
+            if let AcquisitionTerminal::Published(digest) = terminal
+                && !matches_publication(connection, key, digest)?
+            {
+                return Err(CampaignHistoryError::ReceiptMismatch);
+            }
+            record_receipt(connection, key.plan, key.campaign, key.run, &AcquisitionReceipt {
+                plan_digest: key.plan_digest,
+                outcome: terminal.outcome(),
+            })?;
+            let (reason, evidence) = terminal_columns(terminal);
+            connection.execute(
+                "INSERT INTO main.acquisition_terminals (plan, campaign, run, reason, evidence_digest)
+                 SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
+                     SELECT 1 FROM main.acquisition_terminals WHERE plan = ?1 AND campaign = ?2 AND run = ?3
+                 )",
+                params![key.plan.as_str(), key.campaign.as_str(), key.run.as_str(), reason, evidence],
+            )?;
+            let unchanged: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.acquisition_terminals
+                 WHERE plan = ?1 AND campaign = ?2 AND run = ?3 AND reason = ?4 AND evidence_digest = ?5)",
+                params![key.plan.as_str(), key.campaign.as_str(), key.run.as_str(), reason, evidence],
+                |row| row.get(0),
+            )?;
+            if !unchanged {
+                return Err(CampaignHistoryError::TerminalConflict);
+            }
+            Ok(())
+        })
+    }
+
+    /// Checks the exact installed result referred to by a recovered intent or receipt.
+    /// An unavailable file does not modify the retained historical receipt.
+    pub fn check_acquisition_result(&self, digest: Sha256Digest) -> HistoryResult<()> {
+        let repository = self.store.development_repository().map_err(|error| {
+            CampaignHistoryError::Index(super::IndexPublicationError::Store(error))
+        })?;
+        eqm_runner::validate_published_result(repository, digest)
+            .map_err(CampaignHistoryError::ResultUnavailable)
+    }
+
     /// Records one started campaign run under an exact acquisition plan.
     pub fn record_campaign_run(
         &mut self,
@@ -600,6 +970,9 @@ impl StoreEvidenceIndex<'_> {
         let _deadline = self.deadline.start(self.busy_budget().duration());
         let stamp = self.validate_history_before_write(plan)?;
         self.guarded(Some(stamp), |connection| {
+            if has_invocation(connection, plan, campaign, run)? {
+                return Err(CampaignHistoryError::ReceiptMismatch);
+            }
             record_receipt(connection, plan, campaign, run, receipt)
         })
     }
@@ -774,6 +1147,83 @@ mod tests {
             plan_digest,
             outcome,
         }
+    }
+
+    #[test]
+    fn acquisition_receipts_and_expected_cases_survive_reopen() -> Result<(), Box<dyn Error>> {
+        let fixture = fixture()?;
+        let selection = "binding.local:specification";
+        let cases = vec![String::from("case-one"), String::from("case-two")];
+        let outcomes = [
+            Some(AcquisitionTerminal::Failed),
+            Some(AcquisitionTerminal::TimedOut),
+            Some(AcquisitionTerminal::Cancelled),
+            Some(AcquisitionTerminal::OutputLimitExceeded),
+            Some(AcquisitionTerminal::InvalidResult),
+            Some(AcquisitionTerminal::Skipped),
+            None,
+        ];
+        let mut writer = StoreEvidenceIndex::open(&fixture.store)?;
+        for (index, terminal) in outcomes.iter().enumerate() {
+            let run = RunId::new(format!("run.case{index}"))?;
+            let key = AcquisitionRunKey {
+                plan: &fixture.plan,
+                plan_digest: fixture.digest,
+                campaign: &fixture.first,
+                run: &run,
+            };
+            writer.record_acquisition_start(&key, selection, &cases)?;
+            writer.record_acquisition_start(&key, selection, &cases)?;
+            assert!(matches!(
+                writer.record_acquisition_start(&key, "foreign:selection", &cases),
+                Err(CampaignHistoryError::ReceiptMismatch)
+            ));
+            if let Some(terminal) = terminal {
+                writer.record_acquisition_terminal(&key, *terminal)?;
+                writer.record_acquisition_terminal(&key, *terminal)?;
+                if *terminal != AcquisitionTerminal::Failed {
+                    assert!(matches!(
+                        writer.record_acquisition_terminal(&key, AcquisitionTerminal::Failed),
+                        Err(CampaignHistoryError::TerminalConflict)
+                    ));
+                }
+            } else {
+                let intended = Sha256Digest::hash_content(b"interrupted");
+                writer.record_acquisition_publication(&key, intended)?;
+                assert!(matches!(
+                    writer.record_acquisition_terminal(
+                        &key,
+                        AcquisitionTerminal::Published(intended)
+                    ),
+                    Err(CampaignHistoryError::ResultUnavailable(_))
+                ));
+            }
+        }
+        drop(writer);
+        let mut writer = StoreEvidenceIndex::open(&fixture.store)?;
+        let history = writer.campaign_history(&fixture.plan)?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].runs().len(), outcomes.len());
+        for (run, terminal) in history[0].runs().iter().zip(outcomes) {
+            assert_eq!(
+                run.state(),
+                terminal.map_or(RunState::Unfinished, |terminal| RunState::Terminal(
+                    terminal.outcome()
+                ))
+            );
+            let detail = run.invocation().ok_or("missing invocation detail")?;
+            assert_eq!(detail.selection, selection);
+            assert_eq!(detail.expected_cases, cases);
+            assert_eq!(detail.terminal, terminal);
+            match terminal {
+                None => assert_eq!(
+                    detail.publication_digest,
+                    Some(Sha256Digest::hash_content(b"interrupted"))
+                ),
+                _ => assert!(detail.publication_digest.is_none()),
+            }
+        }
+        Ok(())
     }
 
     #[test]
