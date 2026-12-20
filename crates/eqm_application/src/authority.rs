@@ -6,9 +6,11 @@
 //! the capability receives an explicit error.
 
 mod baseline;
+mod evaluator;
 mod transition;
 
 pub use baseline::{BaselineMaterial, project_baseline_expectations};
+pub use evaluator::{EvaluatorIdentity, EvaluatorObservation, ProtectedEvaluatorReceipt};
 pub use transition::{AppliedAuthorityTransition, ApprovedAuthorityTransition};
 
 use crate::{PreparedExpectedSelections, PreparedObligations};
@@ -63,6 +65,10 @@ pub enum AuthorityError {
     Unavailable,
     /// The supplied authority was invalid for the request.
     Invalid,
+    /// The protected launcher supplied no usable evaluator measurement.
+    EvaluatorUnavailable,
+    /// Evaluator measurement differs from the exact configured pin or request.
+    EvaluatorMismatch,
 }
 
 impl Display for AuthorityError {
@@ -71,6 +77,10 @@ impl Display for AuthorityError {
             Self::MissingProvider => "protected authority provider is not configured",
             Self::Unavailable => "protected authority is unavailable",
             Self::Invalid => "protected authority is invalid for the request",
+            Self::EvaluatorUnavailable => "protected evaluator measurement is unavailable",
+            Self::EvaluatorMismatch => {
+                "protected evaluator measurement differs from the pin or request"
+            }
         };
         formatter.write_str(message)
     }
@@ -148,7 +158,7 @@ pub struct ProtectedAuthorityConfiguration {
     mode: EvaluationMode,
     origin: AuthorityOrigin,
     baseline: BaselineExpectations,
-    evaluator: AuthorityProgram,
+    evaluator: EvaluatorIdentity,
     verifiers: BTreeMap<ProducerRef, (Sha256Digest, BTreeSet<VerificationDimension>)>,
     trust_configuration: TrustConfigurationDigest,
 }
@@ -159,7 +169,7 @@ impl ProtectedAuthorityConfiguration {
         mode: EvaluationMode,
         origin: AuthorityOrigin,
         baseline: BaselineExpectations,
-        evaluator: AuthorityProgram,
+        evaluator: EvaluatorIdentity,
         verifiers: Vec<VerifierAuthority>,
         trust_configuration: TrustConfigurationDigest,
     ) -> Result<Self, AuthorityConfigurationError> {
@@ -184,7 +194,7 @@ impl ProtectedAuthorityConfiguration {
                 return Err(AuthorityConfigurationError::InvalidDimensions);
             }
             let AuthorityProgram { identity, artifact } = verifier.program;
-            if identity == evaluator.identity
+            if identity == evaluator.program.identity
                 || configured
                     .insert(identity, (artifact, dimensions))
                     .is_some()
@@ -222,7 +232,7 @@ impl ProtectedAuthorityConfiguration {
 
     /// Returns the exact evaluator expected by the operator.
     #[must_use]
-    pub const fn evaluator(&self) -> &AuthorityProgram {
+    pub const fn evaluator(&self) -> &EvaluatorIdentity {
         &self.evaluator
     }
 
@@ -251,6 +261,7 @@ pub struct ProtectedAuthority<'a> {
     configuration: ProtectedAuthorityConfiguration,
     material: BaselineMaterial<'a>,
     transition: Option<ApprovedAuthorityTransition<'a>>,
+    observation: Option<EvaluatorObservation>,
 }
 
 pub(crate) struct VerifiedBaseline<'a> {
@@ -258,6 +269,11 @@ pub(crate) struct VerifiedBaseline<'a> {
     pub(crate) expected: PreparedExpectedSelections,
     pub(crate) material: BaselineMaterial<'a>,
     pub(crate) transition: Option<AppliedAuthorityTransition>,
+}
+
+pub(crate) struct VerifiedEvaluation<'a> {
+    pub(crate) baseline: VerifiedBaseline<'a>,
+    pub(crate) evaluator: ProtectedEvaluatorReceipt,
 }
 
 impl<'a> ProtectedAuthority<'a> {
@@ -271,6 +287,7 @@ impl<'a> ProtectedAuthority<'a> {
             configuration,
             material,
             transition: None,
+            observation: None,
         }
     }
 
@@ -281,13 +298,25 @@ impl<'a> ProtectedAuthority<'a> {
         self
     }
 
+    /// Supplies the observation from the independent launcher for this request.
+    #[must_use]
+    pub fn with_evaluator_observation(mut self, observation: EvaluatorObservation) -> Self {
+        self.observation = Some(observation);
+        self
+    }
+
     pub(crate) fn verify(
         self,
         request: AuthorityRequest,
-    ) -> Result<VerifiedBaseline<'a>, AuthorityError> {
+    ) -> Result<VerifiedEvaluation<'a>, AuthorityError> {
         let current = verify_baseline(request, &self.configuration, self.material)?;
         let Some(transition) = self.transition else {
-            return Ok(current);
+            let evaluator =
+                ProtectedEvaluatorReceipt::check(request, &self.configuration, self.observation)?;
+            return Ok(VerifiedEvaluation {
+                baseline: current,
+                evaluator,
+            });
         };
         if transition.predecessor != self.configuration
             || transition.successor == self.configuration
@@ -295,6 +324,8 @@ impl<'a> ProtectedAuthority<'a> {
             return Err(AuthorityError::Invalid);
         }
         let mut successor = verify_baseline(request, &transition.successor, transition.material)?;
+        let evaluator =
+            ProtectedEvaluatorReceipt::check(request, &transition.successor, self.observation)?;
         let issues =
             compare_protected_scope(current.expected.universe(), successor.expected.universe())
                 .map_err(|_| AuthorityError::Invalid)?;
@@ -304,7 +335,10 @@ impl<'a> ProtectedAuthority<'a> {
             successor: transition.successor,
             issues,
         });
-        Ok(successor)
+        Ok(VerifiedEvaluation {
+            baseline: successor,
+            evaluator,
+        })
     }
 }
 
@@ -364,6 +398,14 @@ mod tests {
         })
     }
 
+    fn fixture_evaluator() -> Result<EvaluatorIdentity, Box<dyn Error>> {
+        Ok(EvaluatorIdentity {
+            program: fixture_program("test-evaluator")?,
+            version: eqm_domain::SelectorText::new("0.0.0-test")?,
+            configuration: Sha256Digest::hash_content(b"test evaluator configuration"),
+        })
+    }
+
     fn fixture_configuration(
         mode: EvaluationMode,
         origin: AuthorityOrigin,
@@ -387,7 +429,7 @@ mod tests {
             mode,
             origin,
             baseline,
-            fixture_program("test-evaluator")?,
+            fixture_evaluator()?,
             verifiers,
             TrustConfigurationDigest::hash_content(b"test trust configuration"),
         )?)
@@ -508,10 +550,7 @@ mod tests {
             vec![verifier],
         )?;
         assert!(!configuration.matches_request(AuthorityRequest::new(EvaluationMode::PullRequest)));
-        assert_eq!(
-            configuration.evaluator(),
-            &fixture_program("test-evaluator")?
-        );
+        assert_eq!(configuration.evaluator(), &fixture_evaluator()?);
         let (artifact, dimensions) = configuration
             .verifier(&program.identity)
             .ok_or("test verifier")?;
@@ -522,7 +561,7 @@ mod tests {
         );
         assert!(
             configuration
-                .verifier(&configuration.evaluator().identity)
+                .verifier(&configuration.evaluator().program.identity)
                 .is_none()
         );
         let baseline = configuration.baseline();

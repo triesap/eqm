@@ -1157,10 +1157,10 @@ impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
             expected_selections: self.selections.clone(),
         };
         let configuration = configured_baseline::configuration(*request, &material)?;
-        Ok(eqm_application::ProtectedAuthority::new(
-            configuration,
-            material,
-        ))
+        Ok(
+            eqm_application::ProtectedAuthority::new(configuration, material)
+                .with_evaluator_observation(configured_baseline::observation(*request)?),
+        )
     }
 }
 

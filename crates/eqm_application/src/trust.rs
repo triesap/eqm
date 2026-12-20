@@ -4,8 +4,9 @@
 //! verification context. The digest identifies the context only; it grants no
 //! trust, and a stored receipt stays a claim until it is verified again.
 
+use crate::{PreparedObligationIdentities, PreparedObligations};
 use eqm_domain::Sha256Digest;
-use eqm_engine::{CoverageSubjectManifest, VerificationBinding, VerificationObject};
+use eqm_engine::{CoverageSubjectManifest, ObligationKey, VerificationBinding, VerificationObject};
 use eqm_protocol::canonical_evidence_subject_v2;
 
 /// A verification context could not be identified exactly.
@@ -13,12 +14,17 @@ use eqm_protocol::canonical_evidence_subject_v2;
 pub enum VerificationBindingDigestError {
     /// The exact evidence subject has no valid canonical representation.
     Subject,
+    /// A protected receipt belongs to a different trust or release context.
+    EvaluatorContext,
 }
 
 impl std::fmt::Display for VerificationBindingDigestError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Subject => formatter.write_str("verification subject is not canonical"),
+            Self::EvaluatorContext => {
+                formatter.write_str("verification differs from protected evaluator context")
+            }
         }
     }
 }
@@ -86,6 +92,44 @@ pub fn verification_binding_digest(
             .collect::<Vec<_>>(),
     );
     Ok(Sha256Digest::hash_content(&buffer))
+}
+
+/// Binds a protected receipt coordinate to its checked evaluator provenance.
+///
+/// Existing historical receipt identities retain their original representation.
+/// Protected recording uses this identity when an evaluator receipt is required.
+pub fn protected_verification_binding_digest(
+    binding: &VerificationBinding,
+    preparation: &PreparedObligations<'_>,
+    identities: &PreparedObligationIdentities,
+    coordinate: &ObligationKey,
+) -> Result<Sha256Digest, VerificationBindingDigestError> {
+    let evaluator = preparation
+        .evaluator_receipt()
+        .ok_or(VerificationBindingDigestError::EvaluatorContext)?;
+    let frozen = preparation
+        .protected_expected_selections
+        .as_ref()
+        .ok_or(VerificationBindingDigestError::EvaluatorContext)?;
+    if frozen.universe() != identities.universe()
+        || !identities
+            .identities()
+            .get(coordinate)
+            .is_some_and(|identity| identity.digest() == binding.obligation)
+        || binding.trust_configuration != evaluator.trust_configuration()
+        || matches!(
+            &binding.object,
+            VerificationObject::Release(digest)
+                if evaluator.request().release_context() != Some(*digest)
+        )
+    {
+        return Err(VerificationBindingDigestError::EvaluatorContext);
+    }
+    let mut bytes = Vec::new();
+    member(&mut bytes, 0, b"eqm:protected-verification-binding:v1");
+    digest(&mut bytes, 1, verification_binding_digest(binding)?);
+    digest(&mut bytes, 2, evaluator.digest());
+    Ok(Sha256Digest::hash_content(&bytes))
 }
 
 fn grouped_members(buffer: &mut Vec<u8>, grouped: &CoverageSubjectManifest) {

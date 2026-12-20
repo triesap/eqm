@@ -317,12 +317,12 @@ struct PinnedProvider<'a> {
 impl AuthorityProvider for PinnedProvider<'_> {
     fn load_authority(
         &self,
-        _: &AuthorityRequest,
+        request: &AuthorityRequest,
     ) -> Result<ProtectedAuthority<'_>, AuthorityError> {
-        Ok(ProtectedAuthority::new(
-            self.configuration.clone(),
-            self.material.clone(),
-        ))
+        Ok(
+            ProtectedAuthority::new(self.configuration.clone(), self.material.clone())
+                .with_evaluator_observation(configured_baseline::observation(*request)?),
+        )
     }
 }
 
@@ -459,7 +459,8 @@ impl AuthorityProvider for Provider<'_> {
             expected_selections: self.claims.clone(),
         };
         let configuration = configured_baseline::configuration(*authority_request, &material)?;
-        Ok(ProtectedAuthority::new(configuration, material))
+        Ok(ProtectedAuthority::new(configuration, material)
+            .with_evaluator_observation(configured_baseline::observation(*authority_request)?))
     }
 }
 #[test]

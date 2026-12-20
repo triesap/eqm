@@ -34,7 +34,7 @@ pub fn evaluate_prepared_participant_conformance(
 ) -> Result<eqm_engine::CompleteParticipantConformance, eqm_engine::ConformanceError> {
     let universe = prepared.universe();
     if universe.mode() != eqm_engine::EvaluationMode::Development
-        && !prepared.protected_authority_verified
+        && prepared.evaluator_receipt().is_none()
     {
         return Err(eqm_engine::ConformanceError::ForeignEvaluationContext);
     }

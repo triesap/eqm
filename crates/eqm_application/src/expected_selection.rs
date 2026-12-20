@@ -81,7 +81,7 @@ pub fn prepare_expected_selections(
         return Err(ExpectedSelectionPreparationError::Graph);
     }
     if prepared.selection().mode() != EvaluationMode::Development
-        && !prepared.protected_authority_verified
+        && prepared.evaluator_receipt().is_none()
     {
         return Err(ExpectedSelectionPreparationError::ProtectedGraph);
     }

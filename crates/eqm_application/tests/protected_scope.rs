@@ -159,9 +159,10 @@ struct Operator<'a> {
 impl AuthorityProvider for Operator<'_> {
     fn load_authority(
         &self,
-        _: &AuthorityRequest,
+        request: &AuthorityRequest,
     ) -> Result<ProtectedAuthority<'_>, AuthorityError> {
-        let current = ProtectedAuthority::new(self.current.clone(), self.material.clone());
+        let current = ProtectedAuthority::new(self.current.clone(), self.material.clone())
+            .with_evaluator_observation(configured_baseline::observation(*request)?);
         let Some((from, to, material)) = &self.transition else {
             return Ok(current);
         };
@@ -254,6 +255,20 @@ fn raising_the_floor_cannot_drop_work_without_an_exact_approved_transition()
         evaluate(&provider, &successor),
         Err(ProtectedPreparationError::Authority(
             AuthorityError::Invalid
+        ))
+    ));
+    let mut successor_evaluator = configured_baseline::evaluator_identity()?;
+    successor_evaluator.version = eqm_domain::SelectorText::new("0.0.1-test")?;
+    let new_pin = configured_baseline::configuration_with_evaluator(
+        request,
+        &successor,
+        successor_evaluator,
+    )?;
+    provider.transition = Some((current.clone(), new_pin, successor.clone()));
+    assert!(matches!(
+        evaluate(&provider, &successor),
+        Err(ProtectedPreparationError::Authority(
+            AuthorityError::EvaluatorMismatch
         ))
     ));
     provider.transition = Some((current.clone(), next.clone(), successor.clone()));

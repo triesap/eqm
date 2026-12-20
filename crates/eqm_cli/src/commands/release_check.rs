@@ -818,6 +818,7 @@ pub(crate) mod tests {
         scope_bindings: eqm_domain::RequirementScenarioBindings,
         selection: eqm_application::PolicySelectionRequest,
         configuration: eqm_application::authority::ProtectedAuthorityConfiguration,
+        evaluator_override: Option<eqm_application::authority::EvaluatorIdentity>,
         record_verified: bool,
         runtime_verified: bool,
     }
@@ -873,6 +874,7 @@ pub(crate) mod tests {
             scope_bindings,
             selection,
             configuration,
+            evaluator_override: None,
             record_verified: true,
             runtime_verified: true,
         })
@@ -887,6 +889,13 @@ pub(crate) mod tests {
             if request.mode != eqm_engine::EvaluationMode::Release {
                 return Err(eqm_application::AuthorityError::Invalid);
             }
+            let observation = match &self.evaluator_override {
+                Some(identity) => eqm_application::authority::EvaluatorObservation::from_operator(
+                    *request,
+                    identity.clone(),
+                ),
+                None => configured_baseline::observation(*request)?,
+            };
             Ok(eqm_application::ProtectedAuthority::new(
                 self.configuration.clone(),
                 eqm_application::authority::BaselineMaterial {
@@ -895,7 +904,8 @@ pub(crate) mod tests {
                     selection: self.selection.clone(),
                     expected_selections: Default::default(),
                 },
-            ))
+            )
+            .with_evaluator_observation(observation))
         }
     }
 
@@ -1239,6 +1249,34 @@ pub(crate) mod tests {
                 if expected == 0 { "pass" } else { "unknown" }
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn release_refuses_a_substituted_evaluator_before_reading_evidence()
+    -> Result<(), Box<dyn Error>> {
+        let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
+        let mut provider = synthetic_release_authority(repository.path())?;
+        let mut alternate = configured_baseline::evaluator_identity()?;
+        alternate.program.artifact =
+            Sha256Digest::hash_content(b"another test evaluator executable");
+        provider.evaluator_override = Some(alternate);
+        let runtime_directory = repository.path().join(".eqm/runtime-facts");
+        fs::create_dir_all(&runtime_directory)?;
+        fs::write(runtime_directory.join("bad.json"), b"invalid test input")?;
+
+        let execution = execute_with_authority(
+            release_invocation("pass")?,
+            repository.path(),
+            "2026-08-08T12:00:00Z".parse()?,
+            &provider,
+        )?;
+        assert_eq!(execution.exit_code, 7);
+        assert_eq!(execution.payload.json["result"]["status"], "unknown");
+        assert_eq!(
+            execution.payload.json["result"]["exposure"][0],
+            "protected_authority:unknown"
+        );
         Ok(())
     }
 

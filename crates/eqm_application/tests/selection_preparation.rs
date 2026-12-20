@@ -45,10 +45,10 @@ impl AuthorityProvider for ProtectedGraph {
             expected_selections: Default::default(),
         };
         let configuration = configured_baseline::configuration(*request, &material)?;
-        Ok(eqm_application::ProtectedAuthority::new(
-            configuration,
-            material,
-        ))
+        Ok(
+            eqm_application::ProtectedAuthority::new(configuration, material)
+                .with_evaluator_observation(configured_baseline::observation(*request)?),
+        )
     }
 }
 
@@ -67,6 +67,208 @@ fn exact_selection() -> Result<PolicySelectionRequest, Box<dyn Error>> {
             )],
         )],
     ))
+}
+
+struct MeasuredProvider<'a> {
+    configuration: eqm_application::authority::ProtectedAuthorityConfiguration,
+    material: eqm_application::authority::BaselineMaterial<'a>,
+    observation: Option<eqm_application::authority::EvaluatorObservation>,
+}
+
+impl AuthorityProvider for MeasuredProvider<'_> {
+    fn load_authority(
+        &self,
+        _: &AuthorityRequest,
+    ) -> Result<eqm_application::ProtectedAuthority<'_>, AuthorityError> {
+        let authority = eqm_application::ProtectedAuthority::new(
+            self.configuration.clone(),
+            self.material.clone(),
+        );
+        Ok(match &self.observation {
+            Some(observation) => authority.with_evaluator_observation(observation.clone()),
+            None => authority,
+        })
+    }
+}
+
+#[test]
+fn identical_candidate_cannot_replace_the_measured_evaluator_or_reuse_its_receipt()
+-> Result<(), Box<dyn Error>> {
+    use eqm_application::authority::{BaselineMaterial, EvaluatorObservation};
+    use eqm_domain::{RequirementScenarioBindings, SelectorText, Sha256Digest};
+
+    let repository = example()?;
+    let time = evaluation_time()?;
+    let session = prepare(&SessionRequest::new(None, time), repository.path())?;
+    let graph = session.finalized();
+    let input = exact_selection()?;
+    let scopes = RequirementScenarioBindings::new(vec![])?;
+    let material = BaselineMaterial {
+        graph,
+        scope_bindings: &scopes,
+        selection: input.clone(),
+        expected_selections: Default::default(),
+    };
+    let release = Sha256Digest::hash_content(b"first test release");
+    let request =
+        AuthorityRequest::new(EvaluationMode::Release).with_release_context(Some(release));
+    let measured = configured_baseline::evaluator_identity()?;
+    let mut other_artifact = measured.clone();
+    other_artifact.program.artifact = Sha256Digest::hash_content(b"other evaluator artifact");
+    let mut other_version = measured.clone();
+    other_version.version = SelectorText::new("0.0.1-test")?;
+    let mut other_configuration = measured.clone();
+    other_configuration.configuration = Sha256Digest::hash_content(b"other evaluator settings");
+    let foreign_release = Sha256Digest::hash_content(b"other test release");
+    let foreign_request = request.with_release_context(Some(foreign_release));
+    let mut provider = MeasuredProvider {
+        configuration: configured_baseline::configuration(request, &material)?,
+        material,
+        observation: None,
+    };
+    for (observation, expected) in [
+        (None, AuthorityError::EvaluatorUnavailable),
+        (
+            Some(EvaluatorObservation::from_operator(request, other_artifact)),
+            AuthorityError::EvaluatorMismatch,
+        ),
+        (
+            Some(EvaluatorObservation::from_operator(request, other_version)),
+            AuthorityError::EvaluatorMismatch,
+        ),
+        (
+            Some(EvaluatorObservation::from_operator(
+                request,
+                other_configuration,
+            )),
+            AuthorityError::EvaluatorMismatch,
+        ),
+        (
+            Some(EvaluatorObservation::from_operator(
+                foreign_request,
+                measured.clone(),
+            )),
+            AuthorityError::EvaluatorMismatch,
+        ),
+    ] {
+        provider.observation = observation;
+        assert!(matches!(
+            prepare_protected_obligations(graph, request.mode, &input, Some(&provider), Some(release)),
+            Err(ProtectedPreparationError::Authority(error)) if error == expected
+        ));
+    }
+
+    provider.observation = Some(EvaluatorObservation::from_operator(
+        request,
+        measured.clone(),
+    ));
+    let preparation =
+        prepare_protected_obligations(graph, request.mode, &input, Some(&provider), Some(release))?;
+    let receipt = preparation
+        .evaluator_receipt()
+        .ok_or("missing evaluator receipt")?;
+    assert_eq!(receipt.identity(), &measured);
+    assert_eq!(receipt.request(), request);
+    assert_eq!(
+        receipt.authority(),
+        provider.configuration.baseline().authority
+    );
+    assert_eq!(
+        receipt.digest(),
+        Sha256Digest::hash_content(receipt.bytes())
+    );
+    let other_provider = MeasuredProvider {
+        observation: Some(EvaluatorObservation::from_operator(
+            foreign_request,
+            measured,
+        )),
+        configuration: provider.configuration.clone(),
+        material: provider.material.clone(),
+    };
+    let changed = prepare_protected_obligations(
+        graph,
+        request.mode,
+        &input,
+        Some(&other_provider),
+        Some(foreign_release),
+    )?;
+    check_receipt_contexts(graph, &preparation, &changed, time)
+}
+
+fn check_receipt_contexts(
+    graph: &eqm_engine::FinalizedWorkspaceGraph,
+    first: &eqm_application::PreparedObligations<'_>,
+    second: &eqm_application::PreparedObligations<'_>,
+    time: UtcInstant,
+) -> Result<(), Box<dyn Error>> {
+    use eqm_application::trust::{
+        VerificationBindingDigestError, protected_verification_binding_digest,
+    };
+    use eqm_application::{prepare_expected_selections, prepare_obligation_identities};
+    use eqm_domain::{
+        EvidenceScopeSubject, EvidenceSubject, SemanticEvidenceDigest, Sha256Digest, TargetId,
+    };
+    use eqm_engine::{ScopeSubject, VerificationBinding, VerificationObject};
+
+    let receipt = first
+        .evaluator_receipt()
+        .ok_or("missing evaluator receipt")?;
+    let other_receipt = second
+        .evaluator_receipt()
+        .ok_or("missing evaluator receipt")?;
+    assert_ne!(receipt.digest(), other_receipt.digest());
+    let first_ids =
+        prepare_obligation_identities(graph, &prepare_expected_selections(graph, first, None)?)?;
+    let second_ids =
+        prepare_obligation_identities(graph, &prepare_expected_selections(graph, second, None)?)?;
+    let android = TargetId::new("android")?;
+    let (key, identity) = first_ids
+        .identities()
+        .iter()
+        .find(|(key, _)| key.subject == ScopeSubject::Target(android.clone()))
+        .ok_or("test target obligation")?;
+    let mut other_key = key.clone();
+    other_key.release_context = other_receipt.request().release_context();
+    let other_identity = second_ids
+        .identities()
+        .get(&other_key)
+        .ok_or("second release obligation")?;
+    let evidence =
+        VerificationObject::Evidence(SemanticEvidenceDigest::hash_content(b"test evidence"));
+    let binding = VerificationBinding {
+        object: evidence,
+        obligation: identity.digest(),
+        subject: EvidenceSubject::new(
+            "https://example.com/protected-fixture".parse()?,
+            Sha256Digest::hash_content(b"test repository"),
+            EvidenceScopeSubject::Target(android),
+            "a".repeat(40).parse()?,
+            None,
+            None,
+            Sha256Digest::hash_content(b"test target configuration"),
+        ),
+        grouped_subjects: None,
+        trust_configuration: receipt.trust_configuration(),
+        evaluated_at: time,
+    };
+    let first_binding = protected_verification_binding_digest(&binding, first, &first_ids, key)?;
+    assert_eq!(
+        protected_verification_binding_digest(&binding, second, &second_ids, &other_key),
+        Err(VerificationBindingDigestError::EvaluatorContext)
+    );
+    assert_eq!(
+        protected_verification_binding_digest(&binding, second, &first_ids, key),
+        Err(VerificationBindingDigestError::EvaluatorContext)
+    );
+    let other_binding = VerificationBinding {
+        obligation: other_identity.digest(),
+        ..binding
+    };
+    assert_ne!(
+        first_binding,
+        protected_verification_binding_digest(&other_binding, second, &second_ids, &other_key)?
+    );
+    Ok(())
 }
 
 #[test]

@@ -9,7 +9,7 @@
 //! command, reselects a latest revision, reloads files, reads the clock, or
 //! executes a runner. Host verification stays a separate capability port.
 
-use crate::authority::{AppliedAuthorityTransition, VerifiedBaseline};
+use crate::authority::{AppliedAuthorityTransition, ProtectedEvaluatorReceipt, VerifiedBaseline};
 use crate::{AuthorityError, AuthorityProvider, AuthorityRequest, PreparedExpectedSelections};
 use eqm_domain::{
     DimensionId, PolicyId, ProfileId, RequirementScenarioBindings, Revision, Sha256Digest,
@@ -120,14 +120,15 @@ pub fn prepare_protected_obligations<'a>(
         ))?
         .load_authority(&request)
         .map_err(ProtectedPreparationError::Authority)?;
+    let verified = authority
+        .verify(request)
+        .map_err(ProtectedPreparationError::Authority)?;
     let VerifiedBaseline {
         mut prepared,
         expected,
         material,
         transition,
-    } = authority
-        .verify(request)
-        .map_err(ProtectedPreparationError::Authority)?;
+    } = verified.baseline;
     if candidate.graph() != material.graph.graph() {
         return Err(ProtectedPreparationError::CandidateMismatch);
     }
@@ -145,7 +146,7 @@ pub fn prepare_protected_obligations<'a>(
     }
     prepared.protected_expected_selections = Some(expected);
     prepared.applied_transition = transition;
-    prepared.protected_authority_verified = true;
+    prepared.evaluator_receipt = Some(verified.evaluator);
     Ok(prepared)
 }
 
@@ -156,7 +157,7 @@ pub fn prepare_protected_obligations<'a>(
 /// A caller cannot assert protected graph-provider provenance:
 /// ```compile_fail
 /// fn forge(mut prepared: eqm_application::PreparedObligations<'_>) {
-///     prepared.protected_authority_verified = true;
+///     prepared.evaluator_receipt = None;
 /// }
 /// ```
 pub struct PreparedObligations<'a> {
@@ -164,7 +165,7 @@ pub struct PreparedObligations<'a> {
     applicability: ApplicabilityContext,
     derivation: ObligationDerivation,
     universe: RequiredUniverse,
-    pub(crate) protected_authority_verified: bool,
+    evaluator_receipt: Option<ProtectedEvaluatorReceipt>,
     pub(crate) protected_expected_selections: Option<PreparedExpectedSelections>,
     applied_transition: Option<AppliedAuthorityTransition>,
 }
@@ -174,6 +175,12 @@ impl<'a> PreparedObligations<'a> {
     #[must_use]
     pub const fn applied_transition(&self) -> Option<&AppliedAuthorityTransition> {
         self.applied_transition.as_ref()
+    }
+
+    /// Returns checked evaluator provenance for a protected invocation.
+    #[must_use]
+    pub const fn evaluator_receipt(&self) -> Option<&ProtectedEvaluatorReceipt> {
+        self.evaluator_receipt.as_ref()
     }
 
     /// Returns the exact selected policy and profiles.
@@ -828,7 +835,7 @@ pub fn prepare_obligations_with_scope_bindings<'a>(
     )
     .map_err(ObligationPreparationError::Obligations)?;
     Ok(PreparedObligations {
-        protected_authority_verified: false,
+        evaluator_receipt: None,
         protected_expected_selections: None,
         applied_transition: None,
         selection,

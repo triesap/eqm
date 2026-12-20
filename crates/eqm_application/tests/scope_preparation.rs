@@ -128,7 +128,8 @@ impl AuthorityProvider for ScopeAuthority {
             expected_selections: Default::default(),
         };
         let configuration = configured_baseline::configuration(*request, &material)?;
-        Ok(ProtectedAuthority::new(configuration, material))
+        Ok(ProtectedAuthority::new(configuration, material)
+            .with_evaluator_observation(configured_baseline::observation(*request)?))
     }
 }
 
