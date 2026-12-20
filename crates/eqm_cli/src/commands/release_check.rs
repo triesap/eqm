@@ -1069,6 +1069,28 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    struct FixtureVerifier(
+        eqm_application::authority::AuthorityProgram,
+        std::cell::RefCell<Option<eqm_application::AdapterVerification>>,
+    );
+
+    impl eqm_application::EvidenceVerifier for FixtureVerifier {
+        fn program(&self) -> &eqm_application::authority::AuthorityProgram {
+            &self.0
+        }
+
+        fn verify(
+            &self,
+            _: &eqm_application::VerificationRequest<'_>,
+        ) -> Result<eqm_application::AdapterVerification, eqm_application::VerificationError>
+        {
+            self.1
+                .borrow()
+                .clone()
+                .ok_or(eqm_application::VerificationError::Unavailable)
+        }
+    }
+
     // This explicit test-only provider represents independently approved graph
     // authority. This fixture provides no current verification reports.
     struct SyntheticReleaseAuthority {
@@ -1077,6 +1099,7 @@ pub(crate) mod tests {
         selection: eqm_application::PolicySelectionRequest,
         configuration: eqm_application::authority::ProtectedAuthorityConfiguration,
         evaluator_override: Option<eqm_application::authority::EvaluatorIdentity>,
+        verifier: Option<std::rc::Rc<FixtureVerifier>>,
         selections: eqm_engine::ExpectedSelectionMap,
         reports: BTreeMap<VerificationBinding, eqm_application::VerificationReport>,
         runtime_expectations: Vec<RuntimeFactDto>,
@@ -1135,6 +1158,7 @@ pub(crate) mod tests {
             selection,
             configuration,
             evaluator_override: None,
+            verifier: None,
             selections: BTreeMap::new(),
             reports: BTreeMap::new(),
             runtime_expectations: Vec::new(),
@@ -1158,7 +1182,7 @@ pub(crate) mod tests {
                 ),
                 None => configured_baseline::observation(*request)?,
             };
-            Ok(eqm_application::ProtectedAuthority::new(
+            let authority = eqm_application::ProtectedAuthority::new(
                 self.configuration.clone(),
                 eqm_application::authority::BaselineMaterial {
                     graph: &self.graph,
@@ -1167,7 +1191,11 @@ pub(crate) mod tests {
                     expected_selections: self.selections.clone(),
                 },
             )
-            .with_evaluator_observation(observation))
+            .with_evaluator_observation(observation);
+            Ok(match &self.verifier {
+                Some(verifier) => authority.with_verifier(verifier.as_ref()),
+                None => authority,
+            })
         }
     }
 
@@ -1632,25 +1660,12 @@ key = "/signup"
             VerificationEligibility, verification_subject_digest,
         };
         use eqm_application::{
-            AdapterVerification, EvidenceVerifier, VerificationCoordinates, VerificationError,
-            VerificationMaterial, VerificationMaterialRole, VerificationOriginals,
-            VerificationPolicy, VerificationRequest, verify_protected_input,
+            AdapterVerification, VerificationCoordinates, VerificationMaterial,
+            VerificationMaterialRole, VerificationOriginals, VerificationPolicy,
+            VerificationRequest, verify_protected_input,
         };
         use eqm_domain::{ExpectedSelectionManifest, ExpectedSelectionSource, SelectionCountUnit};
         use eqm_engine::{EvaluationMode, VerificationCheck, VerificationDimension};
-
-        struct FixtureVerifier(AuthorityProgram, AdapterVerification);
-        impl EvidenceVerifier for FixtureVerifier {
-            fn program(&self) -> &AuthorityProgram {
-                &self.0
-            }
-            fn verify(
-                &self,
-                _: &VerificationRequest<'_>,
-            ) -> Result<AdapterVerification, VerificationError> {
-                Ok(self.1.clone())
-            }
-        }
 
         let target = TargetId::new("web")?;
         let invocation = release_invocation("pass")?;
@@ -1835,6 +1850,14 @@ key = "/signup"
             configured_baseline::evaluator_identity()?,
             trust_configuration,
         )?;
+        let verifier = std::rc::Rc::new(FixtureVerifier(
+            AuthorityProgram {
+                identity: policy.verifier.clone(),
+                artifact: Sha256Digest::hash_content(b"test-verifier"),
+            },
+            std::cell::RefCell::new(None),
+        ));
+        authority.verifier = Some(verifier.clone());
         let prepared = eqm_application::prepare_protected_obligations(
             session.finalized(),
             EvaluationMode::Release,
@@ -1896,34 +1919,31 @@ key = "/signup"
                     .iter()
                     .map(|(digest, value)| (*digest, value.role))
                     .collect();
-                let verifier = FixtureVerifier(
-                    AuthorityProgram {
-                        identity: policy.verifier.clone(),
-                        artifact: Sha256Digest::hash_content(b"test-verifier"),
-                    },
-                    AdapterVerification {
-                        request: request.identity(),
-                        checks: VerificationDimension::ALL
-                            .into_iter()
-                            .map(|dimension| (dimension, VerificationCheck::Passed))
-                            .collect(),
-                        authenticated_signing_times: BTreeSet::from([now]),
-                        signer: Some(grant.signer.clone()),
-                        signer_identity_kind: Some(grant.identity_kind),
-                        issuer: Some(grant.issuer.clone()),
-                        signer_authorization: Some(grant.digest()?),
-                        builder: Some(policy.builder.clone()),
-                        builder_parameters: policy.builder_parameters.clone(),
-                        producer: Some(policy.producer.clone()),
-                        subject: Some(subject.clone()),
-                        grouped_subject: None,
-                        selection: Some(*selection),
-                        material: Some(material),
-                        effective_trust: Some(TrustLevel::SignedCi),
-                        source_content: None,
-                    },
+                verifier.1.replace(Some(AdapterVerification {
+                    request: request.identity(),
+                    checks: VerificationDimension::ALL
+                        .into_iter()
+                        .map(|dimension| (dimension, VerificationCheck::Passed))
+                        .collect(),
+                    authenticated_signing_times: BTreeSet::from([now]),
+                    signer: Some(grant.signer.clone()),
+                    signer_identity_kind: Some(grant.identity_kind),
+                    issuer: Some(grant.issuer.clone()),
+                    signer_authorization: Some(grant.digest()?),
+                    builder: Some(policy.builder.clone()),
+                    builder_parameters: policy.builder_parameters.clone(),
+                    producer: Some(policy.producer.clone()),
+                    subject: Some(subject.clone()),
+                    grouped_subject: None,
+                    selection: Some(*selection),
+                    material: Some(material),
+                    effective_trust: Some(TrustLevel::SignedCi),
+                    source_content: None,
+                }));
+                reports.insert(
+                    object,
+                    verify_protected_input(&request, verifier.as_ref(), now)?,
                 );
-                reports.insert(object, verify_protected_input(&request, &verifier, now)?);
                 Ok(())
             };
             let binding = |object| VerificationBinding {

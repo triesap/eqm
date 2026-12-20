@@ -19,7 +19,7 @@ use eqm_engine::{
     AuthorityOrigin, EvaluationMode, PolicyProfileRequest, PolicyRef, ProfileRequest,
     SelectionError,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell, RefMut};
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -73,6 +73,7 @@ struct MeasuredProvider<'a> {
     configuration: eqm_application::authority::ProtectedAuthorityConfiguration,
     material: eqm_application::authority::BaselineMaterial<'a>,
     observation: Option<eqm_application::authority::EvaluatorObservation>,
+    verifier: Option<&'a dyn eqm_application::EvidenceVerifier>,
 }
 
 impl AuthorityProvider for MeasuredProvider<'_> {
@@ -84,6 +85,10 @@ impl AuthorityProvider for MeasuredProvider<'_> {
             self.configuration.clone(),
             self.material.clone(),
         );
+        let authority = match self.verifier {
+            Some(verifier) => authority.with_verifier(verifier),
+            None => authority,
+        };
         Ok(match &self.observation {
             Some(observation) => authority.with_evaluator_observation(observation.clone()),
             None => authority,
@@ -158,6 +163,7 @@ fn protected_waiver_approval_binds_the_current_declaration_and_execution_scope()
                 configuration,
                 material,
                 observation: Some(configured_baseline::observation(request)?),
+                verifier: None,
             },
             successor: predecessor_only.then_some(base),
         };
@@ -419,6 +425,7 @@ fn identical_candidate_cannot_replace_the_measured_evaluator_or_reuse_its_receip
         configuration: configured_baseline::configuration(request, &material)?,
         material,
         observation: None,
+        verifier: None,
     };
     for (observation, expected) in [
         (None, AuthorityError::EvaluatorUnavailable),
@@ -478,6 +485,7 @@ fn identical_candidate_cannot_replace_the_measured_evaluator_or_reuse_its_receip
         )),
         configuration: provider.configuration.clone(),
         material: provider.material.clone(),
+        verifier: None,
     };
     let changed = prepare_protected_obligations(
         graph,
@@ -566,20 +574,40 @@ fn check_receipt_contexts(
 }
 
 struct VerificationFixtureAdapter {
-    program: eqm_application::authority::AuthorityProgram,
-    result: eqm_application::AdapterVerification,
+    sigstore: eqm_application::trust::SigstoreEvidenceVerifier,
+    result: RefCell<Option<eqm_application::AdapterVerification>>,
+}
+
+impl VerificationFixtureAdapter {
+    fn new(program: eqm_application::authority::AuthorityProgram) -> Self {
+        Self {
+            sigstore: eqm_application::trust::SigstoreEvidenceVerifier::new(program),
+            result: RefCell::new(None),
+        }
+    }
+
+    fn fixture_result(
+        &self,
+    ) -> Result<RefMut<'_, eqm_application::AdapterVerification>, eqm_application::VerificationError>
+    {
+        RefMut::filter_map(self.result.borrow_mut(), Option::as_mut)
+            .map_err(|_| eqm_application::VerificationError::Unavailable)
+    }
 }
 
 impl eqm_application::EvidenceVerifier for VerificationFixtureAdapter {
     fn program(&self) -> &eqm_application::authority::AuthorityProgram {
-        &self.program
+        self.sigstore.program()
     }
 
     fn verify(
         &self,
-        _: &eqm_application::VerificationRequest<'_>,
+        request: &eqm_application::VerificationRequest<'_>,
     ) -> Result<eqm_application::AdapterVerification, eqm_application::VerificationError> {
-        Ok(self.result.clone())
+        match self.result.borrow().as_ref() {
+            Some(result) => Ok(result.clone()),
+            None => self.sigstore.verify(request),
+        }
     }
 }
 
@@ -606,8 +634,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
 
     use eqm_application::trust::{
         MaterialValidity, SignerAuthorization, SignerIdentityKind, SignerPurpose,
-        SigstoreEvidenceVerifier, VerificationEligibility, verification_subject_digest,
-        verify_historical_input,
+        VerificationEligibility, verification_subject_digest, verify_historical_input,
     };
     use sigstore_verify::trust_root::SIGSTORE_STAGING_TRUSTED_ROOT;
 
@@ -785,6 +812,11 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     let (_, typed_release) = eqm_protocol::ReleaseRecordDto::decode(&record_original)?;
     let authority_request =
         AuthorityRequest::new(EvaluationMode::Release).with_release_context(Some(release_context));
+    let program = AuthorityProgram {
+        identity: policy.verifier.clone(),
+        artifact: Sha256Digest::hash_content(b"test-verifier"),
+    };
+    let adapter = VerificationFixtureAdapter::new(program.clone());
     let provider = MeasuredProvider {
         configuration: configured_baseline::configuration_with_pins(
             authority_request,
@@ -794,6 +826,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         )?,
         material,
         observation: Some(configured_baseline::observation(authority_request)?),
+        verifier: Some(&adapter),
     };
     let prepared = prepare_protected_obligations(
         graph,
@@ -869,12 +902,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         effective_trust: Some(TrustLevel::SignedCi),
         source_content: None,
     };
-    let program = AuthorityProgram {
-        identity: policy.verifier.clone(),
-        artifact: Sha256Digest::hash_content(b"test-verifier"),
-    };
-    let sigstore = SigstoreEvidenceVerifier::new(program.clone());
-    let actual = verify_protected_input(&request, &sigstore, time)?;
+    let actual = verify_protected_input(&request, &adapter, time)?;
     assert_eq!(actual.request(), request.identity());
     assert_eq!(actual.assessment().status(), VerificationStatus::Unknown);
     assert!(
@@ -929,11 +957,11 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         .with_signer_authorization(&grant)
     };
     assert!(matches!(
-        verify_protected_input(&archived_request()?, &sigstore, time),
+        verify_protected_input(&archived_request()?, &adapter, time),
         Err(VerificationError::EvaluationTimeMismatch)
     ));
-    let archived = verify_historical_input(archived_request()?, &sigstore)?;
-    let replayed = verify_historical_input(archived_request()?, &sigstore)?;
+    let archived = verify_historical_input(archived_request()?, &adapter)?;
+    let replayed = verify_historical_input(archived_request()?, &adapter)?;
     assert_ne!(archived.request(), archived_request()?.identity());
     assert_eq!(archived.request(), replayed.request());
     assert_eq!(archived.evaluated_at(), archived_at);
@@ -957,7 +985,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     let pending_material = VerificationRequest::new(missing_revocation, coordinates, &policy)?
         .with_signer_authorization(&grant)?;
     assert!(
-        verify_protected_input(&pending_material, &sigstore, time)?
+        verify_protected_input(&pending_material, &adapter, time)?
             .assessment()
             .reasons()
             .contains(&VerificationReason::MissingDimension(
@@ -979,7 +1007,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         &policy,
     )?
     .with_signer_authorization(&grant)?;
-    let expired = verify_protected_input(&expired, &sigstore, validity.expires_at)?;
+    let expired = verify_protected_input(&expired, &adapter, validity.expires_at)?;
     for check in [
         VerificationDimension::Material,
         VerificationDimension::Revocation,
@@ -994,7 +1022,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     let without_grant = VerificationRequest::new(originals(), coordinates, &policy)?;
     assert_ne!(without_grant.identity(), request.identity());
     assert!(
-        verify_protected_input(&without_grant, &sigstore, time)?
+        verify_protected_input(&without_grant, &adapter, time)?
             .assessment()
             .reasons()
             .contains(&VerificationReason::MissingDimension(
@@ -1026,7 +1054,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         &policy,
     )?
     .with_signer_authorization(&grant)?;
-    let unauthorized = verify_protected_input(&unauthorized_request, &sigstore, time)?;
+    let unauthorized = verify_protected_input(&unauthorized_request, &adapter, time)?;
     assert!(
         unauthorized
             .assessment()
@@ -1103,7 +1131,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             coordinates,
             &policy,
         )?;
-        let actual = verify_protected_input(&request, &sigstore, time)?;
+        let actual = verify_protected_input(&request, &adapter, time)?;
         assert_eq!(actual.assessment().status(), VerificationStatus::Unknown);
         assert!(
             actual
@@ -1131,7 +1159,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             VerificationMaterial { role, bytes },
         );
         let request = VerificationRequest::new(substituted, coordinates, &policy)?;
-        let actual = verify_protected_input(&request, &sigstore, time)?;
+        let actual = verify_protected_input(&request, &adapter, time)?;
         assert!(
             actual
                 .assessment()
@@ -1147,7 +1175,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         .retain(|_, item| item.role != VerificationMaterialRole::Bundle);
     let missing_bundle = VerificationRequest::new(missing_bundle, coordinates, &policy)?;
     assert!(
-        verify_protected_input(&missing_bundle, &sigstore, time)?
+        verify_protected_input(&missing_bundle, &adapter, time)?
             .assessment()
             .reasons()
             .contains(&VerificationReason::MissingDimension(
@@ -1185,10 +1213,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     .with_signer_authorization(&grant)?;
     let mut observed = observed;
     observed.request = request.identity();
-    let mut adapter = VerificationFixtureAdapter {
-        program: program.clone(),
-        result: observed.clone(),
-    };
+    adapter.result.replace(Some(observed.clone()));
     let report = verify_protected_input(&request, &adapter, time)?;
     assert_eq!(report.request(), request.identity());
     assert_eq!(
@@ -1200,9 +1225,9 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         all(target_os = "linux", target_arch = "x86_64")
     ))]
     check_retained_verification(&request, &report, &adapter, time)?;
-    let mut diagnostic = adapter.result.clone();
+    let mut diagnostic = adapter.fixture_result()?.clone();
     diagnostic.request = diagnostic_request.identity();
-    adapter.result = diagnostic;
+    adapter.result.replace(Some(diagnostic));
     assert_eq!(
         verify_protected_input(&diagnostic_request, &adapter, time)?.effective_trust(),
         None
@@ -1234,7 +1259,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             Sha256Digest::hash_content(b"unexpected target configuration"),
         ),
     ] {
-        adapter.result = observed.clone();
+        adapter.result.replace(Some(observed.clone()));
         let changed_subject = EvidenceSubject::new(
             subject.repository().clone(),
             subject.repository_id_digest(),
@@ -1244,7 +1269,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             artifact,
             config,
         );
-        adapter.result.subject = Some(changed_subject.clone());
+        adapter.fixture_result()?.subject = Some(changed_subject.clone());
         assert!(
             verify_protected_input(&request, &adapter, time)?
                 .assessment()
@@ -1269,8 +1294,8 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             Err(VerificationError::InvalidRequest)
         ));
     }
-    adapter.result = observed.clone();
-    adapter.result.subject = Some(unauthorized_repository.subject.clone());
+    adapter.result.replace(Some(observed.clone()));
+    adapter.fixture_result()?.subject = Some(unauthorized_repository.subject.clone());
     assert!(
         verify_protected_input(&request, &adapter, time)?
             .assessment()
@@ -1279,8 +1304,9 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 VerificationDimension::Subject
             ))
     );
-    adapter.result = observed.clone();
-    adapter.result.grouped_subject = Some(Sha256Digest::hash_content(b"unexpected subject group"));
+    adapter.result.replace(Some(observed.clone()));
+    adapter.fixture_result()?.grouped_subject =
+        Some(Sha256Digest::hash_content(b"unexpected subject group"));
     assert!(
         verify_protected_input(&request, &adapter, time)?
             .assessment()
@@ -1289,8 +1315,8 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 VerificationDimension::Subject
             ))
     );
-    adapter.result = observed.clone();
-    adapter.result.producer = Some("producer://ci/fixture/other_producer".parse()?);
+    adapter.result.replace(Some(observed.clone()));
+    adapter.fixture_result()?.producer = Some("producer://ci/fixture/other_producer".parse()?);
     assert!(
         verify_protected_input(&request, &adapter, time)?
             .assessment()
@@ -1299,22 +1325,22 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 VerificationDimension::Producer
             ))
     );
-    adapter.result = observed.clone();
+    adapter.result.replace(Some(observed.clone()));
     let mut extra_parameter = parameters.clone();
     extra_parameter.insert(
         SelectorText::new("unapproved_parameter")?,
         SelectorText::new("unexpected")?,
     );
-    adapter.result.builder_parameters = Some(extra_parameter);
-    adapter.result.selection = Some(ExpectedSelectionManifestDigest::hash_content(
+    adapter.fixture_result()?.builder_parameters = Some(extra_parameter);
+    adapter.fixture_result()?.selection = Some(ExpectedSelectionManifestDigest::hash_content(
         b"foreign selection",
     ));
     adapter
-        .result
+        .fixture_result()?
         .checks
         .remove(&VerificationDimension::Producer);
     adapter
-        .result
+        .fixture_result()?
         .checks
         .remove(&VerificationDimension::ExecutionContext);
     let refused = verify_protected_input(&request, &adapter, time)?;
@@ -1329,8 +1355,8 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 .contains(&VerificationReason::RejectedDimension(dimension))
         );
     }
-    adapter.result = observed.clone();
-    adapter.result.signer_identity_kind = Some(SignerIdentityKind::Uri);
+    adapter.result.replace(Some(observed.clone()));
+    adapter.fixture_result()?.signer_identity_kind = Some(SignerIdentityKind::Uri);
     assert!(
         verify_protected_input(&request, &adapter, time)?
             .assessment()
@@ -1339,8 +1365,8 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 VerificationDimension::SignerAuthority
             ))
     );
-    adapter.result = observed.clone();
-    adapter.result.authenticated_signing_times = BTreeSet::from([validity.expires_at]);
+    adapter.result.replace(Some(observed.clone()));
+    adapter.fixture_result()?.authenticated_signing_times = BTreeSet::from([validity.expires_at]);
     assert!(
         verify_protected_input(&request, &adapter, time)?
             .assessment()
@@ -1350,8 +1376,8 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             ))
     );
     for dimension in VerificationDimension::ALL {
-        adapter.result = observed.clone();
-        adapter.result.checks.remove(&dimension);
+        adapter.result.replace(Some(observed.clone()));
+        adapter.fixture_result()?.checks.remove(&dimension);
         let report = verify_protected_input(&request, &adapter, time)?;
         assert_eq!(report.assessment().status(), VerificationStatus::Unknown);
         assert!(
@@ -1361,16 +1387,16 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 .contains(&VerificationReason::MissingDimension(dimension))
         );
     }
-    adapter.result = observed.clone();
-    adapter.result.builder = Some("producer://ci/fixture/wrong_builder".parse()?);
+    adapter.result.replace(Some(observed.clone()));
+    adapter.fixture_result()?.builder = Some("producer://ci/fixture/wrong_builder".parse()?);
     assert_eq!(
         verify_protected_input(&request, &adapter, time)?
             .assessment()
             .status(),
         VerificationStatus::Rejected,
     );
-    adapter.result = observed.clone();
-    adapter.result.issuer = None;
+    adapter.result.replace(Some(observed.clone()));
+    adapter.fixture_result()?.issuer = None;
     assert_eq!(
         verify_protected_input(&request, &adapter, time)?
             .assessment()
@@ -1423,9 +1449,9 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         .ok_or("fixture trust roots")?
         .role = VerificationMaterialRole::Timestamp;
     let wrong_material = VerificationRequest::new(wrong_material, coordinates, &policy)?;
-    adapter.result = observed.clone();
-    adapter.result.request = wrong_material.identity();
-    adapter.result.material = Some(
+    adapter.result.replace(Some(observed.clone()));
+    adapter.fixture_result()?.request = wrong_material.identity();
+    adapter.fixture_result()?.material = Some(
         wrong_material
             .originals()
             .material
@@ -1441,14 +1467,38 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 VerificationDimension::Material
             ))
     );
-    adapter.program.artifact = Sha256Digest::hash_content(b"other adapter");
+    let unregistered = VerificationFixtureAdapter::new(program);
     assert!(matches!(
-        verify_protected_input(&request, &adapter, time),
+        verify_protected_input(&request, &unregistered, time),
         Err(VerificationError::MissingVerifier)
     ));
-    adapter.program = program;
-    adapter.result = observed;
-    adapter.result.request = Sha256Digest::hash_content(b"another request");
+    let without_adapter = MeasuredProvider {
+        configuration: provider.configuration.clone(),
+        material: provider.material.clone(),
+        observation: provider.observation.clone(),
+        verifier: None,
+    };
+    let without_adapter = prepare_protected_obligations(
+        graph,
+        authority_request.mode,
+        &input,
+        Some(&without_adapter),
+        Some(release_context),
+    )?;
+    let without_adapter_request = VerificationRequest::new(
+        originals(),
+        VerificationCoordinates {
+            preparation: &without_adapter,
+            ..coordinates
+        },
+        &policy,
+    )?;
+    assert!(matches!(
+        verify_protected_input(&without_adapter_request, &adapter, time),
+        Err(VerificationError::MissingVerifier)
+    ));
+    adapter.result.replace(Some(observed));
+    adapter.fixture_result()?.request = Sha256Digest::hash_content(b"another request");
     assert!(matches!(
         verify_protected_input(&request, &adapter, time),
         Err(VerificationError::ForeignResult)
@@ -1489,13 +1539,13 @@ fn check_retained_verification(
     assert_eq!(checked.assessment(), report.assessment());
     assert_eq!(checked.payload_digest(), report.payload_digest());
     assert_eq!(checked.effective_trust(), report.effective_trust());
-    let mut different = VerificationFixtureAdapter {
-        program: verifier.program.clone(),
-        result: verifier.result.clone(),
-    };
-    different.result.producer = Some("producer://ci/fixture/substituted".parse()?);
+    let mut different = verifier.fixture_result()?.clone();
+    different.producer = Some("producer://ci/fixture/substituted".parse()?);
+    let before = verifier.result.replace(Some(different));
+    let refused = index.replay_checked_verification(receipt, request, verifier, time);
+    verifier.result.replace(before);
     assert!(matches!(
-        index.replay_checked_verification(receipt, request, &different, time),
+        refused,
         Err(VerificationReceiptError::WrongContext)
     ));
     assert!(matches!(

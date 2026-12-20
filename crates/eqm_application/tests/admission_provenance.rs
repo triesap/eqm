@@ -1146,6 +1146,7 @@ struct ObservationSelectionAuthority<'a> {
     selections: eqm_engine::ExpectedSelectionMap,
     trust_configuration: Option<eqm_domain::TrustConfigurationDigest>,
     waiver_approvals: Vec<eqm_application::authority::ProtectedWaiverApproval>,
+    verifier: Option<&'a dyn eqm_application::EvidenceVerifier>,
 }
 impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
     fn load_authority(
@@ -1169,10 +1170,12 @@ impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
         }
         .with_waiver_approvals(self.waiver_approvals.clone())
         .map_err(|_| eqm_application::AuthorityError::Invalid)?;
-        Ok(
-            eqm_application::ProtectedAuthority::new(configuration, material)
-                .with_evaluator_observation(configured_baseline::observation(*request)?),
-        )
+        let authority = eqm_application::ProtectedAuthority::new(configuration, material)
+            .with_evaluator_observation(configured_baseline::observation(*request)?);
+        Ok(match self.verifier {
+            Some(verifier) => authority.with_verifier(verifier),
+            None => authority,
+        })
     }
 }
 
@@ -1226,7 +1229,10 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         VerificationStatus,
     };
 
-    struct FixtureVerifier(AuthorityProgram, AdapterVerification);
+    struct FixtureVerifier(
+        AuthorityProgram,
+        std::cell::RefCell<Option<AdapterVerification>>,
+    );
     impl EvidenceVerifier for FixtureVerifier {
         fn program(&self) -> &AuthorityProgram {
             &self.0
@@ -1236,7 +1242,10 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             &self,
             _: &VerificationRequest<'_>,
         ) -> Result<AdapterVerification, VerificationError> {
-            Ok(self.1.clone())
+            self.1
+                .borrow()
+                .clone()
+                .ok_or(VerificationError::Unavailable)
         }
     }
 
@@ -1399,6 +1408,13 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
     )?;
     let mut baseline_key = key.clone();
     baseline_key.release_context = None;
+    let verifier = FixtureVerifier(
+        AuthorityProgram {
+            identity: policy.verifier.clone(),
+            artifact: Sha256Digest::hash_content(b"test-verifier"),
+        },
+        std::cell::RefCell::new(None),
+    );
     let mut authority = ObservationSelectionAuthority {
         graph,
         scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
@@ -1406,6 +1422,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         selections: BTreeMap::from([(baseline_key, vec![frozen_selection.clone()])]),
         trust_configuration: Some(policy.digest()?),
         waiver_approvals: vec![],
+        verifier: Some(&verifier),
     };
     let evaluated_at = "2026-01-02T03:04:05Z".parse()?;
     let target = TargetId::new("android")?;
@@ -1619,45 +1636,40 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
     .with_signer_authorization(&runtime_grant)?;
     let selection_digest =
         eqm_manifest::canonicalize_expected_selection_v2(&frozen_selection)?.digest();
-    let fixture_verifier =
+    let set_observation =
         |request: &VerificationRequest<'_>, grant: &SignerAuthorization, producer| {
-            Ok::<_, VerificationError>(FixtureVerifier(
-                AuthorityProgram {
-                    identity: policy.verifier.clone(),
-                    artifact: Sha256Digest::hash_content(b"test-verifier"),
-                },
-                AdapterVerification {
-                    request: request.identity(),
-                    checks: VerificationDimension::ALL
-                        .into_iter()
-                        .map(|dimension| (dimension, VerificationCheck::Passed))
+            verifier.1.replace(Some(AdapterVerification {
+                request: request.identity(),
+                checks: VerificationDimension::ALL
+                    .into_iter()
+                    .map(|dimension| (dimension, VerificationCheck::Passed))
+                    .collect(),
+                authenticated_signing_times: BTreeSet::from([binding.evaluated_at]),
+                signer: Some(grant.signer.clone()),
+                signer_identity_kind: Some(grant.identity_kind),
+                issuer: Some(grant.issuer.clone()),
+                signer_authorization: Some(grant.digest()?),
+                builder: Some(policy.builder.clone()),
+                builder_parameters: policy.builder_parameters.clone(),
+                producer: Some(producer),
+                subject: Some(subject.clone()),
+                grouped_subject: None,
+                selection: Some(selection_digest),
+                material: Some(
+                    request
+                        .originals()
+                        .material
+                        .iter()
+                        .map(|(digest, original)| (*digest, original.role))
                         .collect(),
-                    authenticated_signing_times: BTreeSet::from([binding.evaluated_at]),
-                    signer: Some(grant.signer.clone()),
-                    signer_identity_kind: Some(grant.identity_kind),
-                    issuer: Some(grant.issuer.clone()),
-                    signer_authorization: Some(grant.digest()?),
-                    builder: Some(policy.builder.clone()),
-                    builder_parameters: policy.builder_parameters.clone(),
-                    producer: Some(producer),
-                    subject: Some(subject.clone()),
-                    grouped_subject: None,
-                    selection: Some(selection_digest),
-                    material: Some(
-                        request
-                            .originals()
-                            .material
-                            .iter()
-                            .map(|(digest, original)| (*digest, original.role))
-                            .collect(),
-                    ),
-                    effective_trust: Some(eqm_domain::TrustLevel::SignedCi),
-                    source_content: None,
-                },
-            ))
+                ),
+                effective_trust: Some(eqm_domain::TrustLevel::SignedCi),
+                source_content: None,
+            }));
+            Ok::<_, VerificationError>(())
         };
     let current = |request: &VerificationRequest<'_>, grant: &SignerAuthorization, producer| {
-        let verifier = fixture_verifier(request, grant, producer)?;
+        set_observation(request, grant, producer)?;
         verify_protected_input(request, &verifier, binding.evaluated_at)
     };
     let evidence_report = current(&first, &evidence_grant, policy.producer.clone())?;
@@ -1727,8 +1739,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             &policy,
         )?
         .with_signer_authorization(&evidence_grant)?;
-        let verifier =
-            fixture_verifier(&imported_request, &evidence_grant, policy.producer.clone())?;
+        set_observation(&imported_request, &evidence_grant, policy.producer.clone())?;
         let destination = tempfile::tempdir()?;
         let destination_root = destination.path().canonicalize()?;
         let destination_store = initialize_store_roots(StoreLocation::Development {
@@ -2179,6 +2190,7 @@ fn prepared_coordinates_with_selection(
         selections: BTreeMap::from([(baseline_key, vec![selected.clone()])]),
         trust_configuration: None,
         waiver_approvals: vec![],
+        verifier: None,
     };
     let prepared = if protected {
         eqm_application::prepare_protected_obligations(
@@ -4989,6 +5001,7 @@ fn actual_protected_policy_strengthening_rejects_prior_revision_evidence()
             selections: BTreeMap::from([(coordinate.clone(), vec![selection_manifest.clone()])]),
             trust_configuration: None,
             waiver_approvals: vec![],
+            verifier: None,
         };
         let obligations = prepare_protected_obligations(
             graph,

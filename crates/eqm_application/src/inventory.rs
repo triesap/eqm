@@ -40,46 +40,12 @@ pub struct InventoryPolicy {
 }
 
 /// Immutable exact input to the explicitly configured verification capability.
-pub struct InventoryVerificationRequest<'a> {
-    bytes: &'a [u8],
+struct InventoryVerificationRequest<'a> {
     raw_digest: Sha256Digest,
     inventory: &'a InventoryDto,
     expectation: &'a InventoryExpectation,
     policy: InventoryPolicy,
     evaluated_at: UtcInstant,
-}
-
-impl InventoryVerificationRequest<'_> {
-    /// Original bytes, including their original signed representation.
-    #[must_use]
-    pub const fn bytes(&self) -> &[u8] {
-        self.bytes
-    }
-    /// Independently computed identity of those exact bytes.
-    #[must_use]
-    pub const fn raw_digest(&self) -> Sha256Digest {
-        self.raw_digest
-    }
-    /// Locally validated claims; these are not a trust receipt.
-    #[must_use]
-    pub const fn inventory(&self) -> &InventoryDto {
-        self.inventory
-    }
-    /// Independently expected subject and adapter authority.
-    #[must_use]
-    pub const fn expectation(&self) -> &InventoryExpectation {
-        self.expectation
-    }
-    /// Exact configured age/skew/trust policy.
-    #[must_use]
-    pub const fn policy(&self) -> InventoryPolicy {
-        self.policy
-    }
-    /// Captured instant for current eligibility and revocation checks.
-    #[must_use]
-    pub const fn evaluated_at(&self) -> UtcInstant {
-        self.evaluated_at
-    }
 }
 
 /// Independent verification did not establish current inventory eligibility.
@@ -101,7 +67,7 @@ pub enum InventoryVerificationError {
 /// time and revocation material. Even a low minimum trust requires independent
 /// verification. Imported flags/receipts and parsed claims cannot implement it.
 /// Implementations never fetch, execute, sign or mutate during preparation.
-pub trait InventoryVerifier {
+trait InventoryVerifier {
     /// Establishes eligibility for this exact immutable request only.
     fn verify_current_inventory(
         &self,
@@ -116,18 +82,17 @@ impl InventoryVerifier for crate::VerificationReport {
     ) -> Result<(), InventoryVerificationError> {
         let facts = self.assessment();
         let binding = facts.binding();
-        let inventory = request.inventory();
+        let inventory = request.inventory;
         let digest = inventory
             .inventory_digest
             .parse()
             .map_err(|_| InventoryVerificationError::Rejected)?;
         if !self.has_bound_original()
             || binding.object != VerificationObject::Inventory(digest)
-            || binding.subject != request.expectation().subject
-            || binding.evaluated_at != request.evaluated_at()
-            || binding.trust_configuration.as_digest()
-                != request.policy().trust_configuration_digest
-            || self.payload_digest() != request.raw_digest()
+            || binding.subject != request.expectation.subject
+            || binding.evaluated_at != request.evaluated_at
+            || binding.trust_configuration.as_digest() != request.policy.trust_configuration_digest
+            || self.payload_digest() != request.raw_digest
         {
             return Err(InventoryVerificationError::Rejected);
         }
@@ -143,7 +108,7 @@ impl InventoryVerifier for crate::VerificationReport {
             VerificationStatus::MeetsMinimum
                 if self
                     .effective_trust()
-                    .is_some_and(|trust| trust >= request.policy().minimum_trust) =>
+                    .is_some_and(|trust| trust >= request.policy.minimum_trust) =>
             {
                 Ok(())
             }
@@ -265,9 +230,33 @@ impl PreparedInventoryFacts {
 }
 
 /// Prepares supporting claims without I/O, default policy, subject self-echo,
-/// clock capture or execution. Claims and configured verification are separate.
+/// clock capture or execution. Verified eligibility requires a checked report
+/// from the protected verifier for the exact original inventory.
+///
+/// A caller cannot provide a synthetic inventory verification callback.
+/// ```compile_fail
+/// use eqm_application::InventoryVerifier;
+/// ```
 #[must_use]
 pub fn prepare_inventory_facts(
+    observation: Option<&InventoryObservation>,
+    bytes: Option<&[u8]>,
+    expectation: Option<&InventoryExpectation>,
+    policy: Option<InventoryPolicy>,
+    evaluated_at: UtcInstant,
+    report: Option<&crate::VerificationReport>,
+) -> PreparedInventoryFacts {
+    prepare_inventory_facts_with_verifier(
+        observation,
+        bytes,
+        expectation,
+        policy,
+        evaluated_at,
+        report.map(|report| report as &dyn InventoryVerifier),
+    )
+}
+
+fn prepare_inventory_facts_with_verifier(
     observation: Option<&InventoryObservation>,
     bytes: Option<&[u8]>,
     expectation: Option<&InventoryExpectation>,
@@ -341,16 +330,9 @@ pub fn prepare_inventory_facts(
         reasons.insert(InventoryFactReason::MissingVerifier);
     }
     if reasons.is_empty()
-        && let (
-            Some(bytes),
-            Some(raw_digest),
-            Some(inventory),
-            Some(expectation),
-            Some(policy),
-            Some(verifier),
-        ) = (bytes, raw_digest, inventory, expectation, policy, verifier)
+        && let (Some(raw_digest), Some(inventory), Some(expectation), Some(policy), Some(verifier)) =
+            (raw_digest, inventory, expectation, policy, verifier)
         && let Err(error) = verifier.verify_current_inventory(&InventoryVerificationRequest {
-            bytes,
             raw_digest,
             inventory,
             expectation,
@@ -392,6 +374,7 @@ pub fn reconcile_prepared_inventory_exposure(
 
 #[cfg(test)]
 mod tests {
+    use super::prepare_inventory_facts_with_verifier as prepare_inventory_facts;
     use super::*;
     use eqm_domain::{AdapterDefinition, AdapterLimits, PositiveCount, Revision};
     use eqm_engine::{ConformanceFact, ExpectedExposure, ExposureComparison};
@@ -548,11 +531,10 @@ mod tests {
             request: &InventoryVerificationRequest<'_>,
         ) -> Result<(), InventoryVerificationError> {
             self.calls.set(self.calls.get() + 1);
-            if request.raw_digest() != self.raw_digest
-                || Sha256Digest::hash_content(request.bytes()) != self.raw_digest
-                || request.expectation() != &self.expected
-                || request.policy() != self.policy
-                || request.evaluated_at() != self.evaluated_at
+            if request.raw_digest != self.raw_digest
+                || request.expectation != &self.expected
+                || request.policy != self.policy
+                || request.evaluated_at != self.evaluated_at
             {
                 return Err(InventoryVerificationError::Rejected);
             }

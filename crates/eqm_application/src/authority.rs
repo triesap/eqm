@@ -15,7 +15,7 @@ pub use evaluator::{EvaluatorIdentity, EvaluatorObservation, ProtectedEvaluatorR
 pub use transition::{AppliedAuthorityTransition, ApprovedAuthorityTransition};
 pub use waiver::ProtectedWaiverApproval;
 
-use crate::{PreparedExpectedSelections, PreparedObligations};
+use crate::{EvidenceVerifier, PreparedExpectedSelections, PreparedObligations};
 use eqm_domain::{
     AuthorityDigest, ContractDigest, ExpectedSelectionManifestDigest, ObligationDigest,
     ParticipationDigest, PolicySelectionDigest, ProducerRef, RequirementScenarioBindingsDigest,
@@ -294,6 +294,7 @@ pub struct ProtectedAuthority<'a> {
     material: BaselineMaterial<'a>,
     transition: Option<ApprovedAuthorityTransition<'a>>,
     observation: Option<EvaluatorObservation>,
+    verifiers: Vec<&'a dyn EvidenceVerifier>,
 }
 
 pub(crate) struct VerifiedBaseline<'a> {
@@ -306,6 +307,7 @@ pub(crate) struct VerifiedBaseline<'a> {
 pub(crate) struct VerifiedEvaluation<'a> {
     pub(crate) baseline: VerifiedBaseline<'a>,
     pub(crate) evaluator: ProtectedEvaluatorReceipt,
+    pub(crate) verifiers: BTreeMap<ProducerRef, &'a dyn EvidenceVerifier>,
 }
 
 impl<'a> ProtectedAuthority<'a> {
@@ -320,6 +322,7 @@ impl<'a> ProtectedAuthority<'a> {
             material,
             transition: None,
             observation: None,
+            verifiers: Vec::new(),
         }
     }
 
@@ -337,6 +340,14 @@ impl<'a> ProtectedAuthority<'a> {
         self
     }
 
+    /// Supplies a verifier instance selected by the operator launcher for this response.
+    /// Candidate data and request callers cannot register a verifier.
+    #[must_use]
+    pub fn with_verifier(mut self, verifier: &'a dyn EvidenceVerifier) -> Self {
+        self.verifiers.push(verifier);
+        self
+    }
+
     pub(crate) fn verify(
         self,
         request: AuthorityRequest,
@@ -345,9 +356,11 @@ impl<'a> ProtectedAuthority<'a> {
         let Some(transition) = self.transition else {
             let evaluator =
                 ProtectedEvaluatorReceipt::check(request, &self.configuration, self.observation)?;
+            let verifiers = bind_verifiers(&self.configuration, self.verifiers)?;
             return Ok(VerifiedEvaluation {
                 baseline: current,
                 evaluator,
+                verifiers,
             });
         };
         if transition.predecessor != self.configuration
@@ -358,6 +371,7 @@ impl<'a> ProtectedAuthority<'a> {
         let mut successor = verify_baseline(request, &transition.successor, transition.material)?;
         let evaluator =
             ProtectedEvaluatorReceipt::check(request, &transition.successor, self.observation)?;
+        let verifiers = bind_verifiers(&transition.successor, self.verifiers)?;
         let issues =
             compare_protected_scope(current.expected.universe(), successor.expected.universe())
                 .map_err(|_| AuthorityError::Invalid)?;
@@ -370,8 +384,27 @@ impl<'a> ProtectedAuthority<'a> {
         Ok(VerifiedEvaluation {
             baseline: successor,
             evaluator,
+            verifiers,
         })
     }
+}
+
+fn bind_verifiers<'a>(
+    configuration: &ProtectedAuthorityConfiguration,
+    selected: Vec<&'a dyn EvidenceVerifier>,
+) -> Result<BTreeMap<ProducerRef, &'a dyn EvidenceVerifier>, AuthorityError> {
+    let mut bound = BTreeMap::new();
+    for verifier in selected {
+        let program = verifier.program();
+        if !configuration
+            .verifier(&program.identity)
+            .is_some_and(|(artifact, _)| *artifact == program.artifact)
+            || bound.insert(program.identity.clone(), verifier).is_some()
+        {
+            return Err(AuthorityError::Invalid);
+        }
+    }
+    Ok(bound)
 }
 
 fn verify_baseline<'a>(

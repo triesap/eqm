@@ -147,6 +147,7 @@ pub fn prepare_protected_obligations<'a>(
     prepared.protected_expected_selections = Some(expected);
     prepared.applied_transition = transition;
     prepared.evaluator_receipt = Some(verified.evaluator);
+    prepared.verifiers = verified.verifiers;
     Ok(prepared)
 }
 
@@ -168,6 +169,8 @@ pub struct PreparedObligations<'a> {
     evaluator_receipt: Option<ProtectedEvaluatorReceipt>,
     pub(crate) protected_expected_selections: Option<PreparedExpectedSelections>,
     applied_transition: Option<AppliedAuthorityTransition>,
+    pub(crate) verifiers:
+        std::collections::BTreeMap<eqm_domain::ProducerRef, &'a dyn crate::EvidenceVerifier>,
 }
 
 impl<'a> PreparedObligations<'a> {
@@ -838,6 +841,7 @@ pub fn prepare_obligations_with_scope_bindings<'a>(
         evaluator_receipt: None,
         protected_expected_selections: None,
         applied_transition: None,
+        verifiers: Default::default(),
         selection,
         applicability,
         derivation,

@@ -6,9 +6,9 @@ environment_inheritance	crates/eqm_runner/tests/security.rs	eqm_runner	test:secu
 output_flood	crates/eqm_runner/tests/security.rs	eqm_runner	test:security	timeout_cancellation_and_output_flood_are_terminal
 timeout	crates/eqm_runner/tests/security.rs	eqm_runner	test:security	timeout_cancellation_and_output_flood_are_terminal
 secret_redaction	crates/eqm_runner/tests/security.rs	eqm_runner	test:security	secret_bearing_invocations_retain_no_stream_bytes
-signature_tamper	crates/eqm_runner/src/ci.rs	eqm_runner	lib	ci::tests::trust_subject_and_signature_inputs_fail_closed
+signature_tamper	crates/eqm_application/tests/selection_preparation.rs	eqm_application	test:selection_preparation	protected_adapter_requires_explicit_dimensions_and_exact_originals
 replay	crates/eqm_application/tests/support/index_publication.rs	eqm_application	test:admission_provenance	index_publication::exact_replay_and_attempt_conflict_survive_reopen
-subject_substitution	crates/eqm_runner/src/ci.rs	eqm_runner	lib	ci::tests::trust_subject_and_signature_inputs_fail_closed
+subject_substitution	crates/eqm_runner/src/ci.rs	eqm_runner	lib	ci::tests::unexpected_subject_producer_or_signer_is_refused
 immutable_collision	crates/eqm_runner/src/persistence.rs	eqm_runner	lib	persistence::tests::write_is_atomic_idempotent_and_collision_safe
 symlink_destination_and_digest_mismatch	crates/eqm_runner/src/persistence.rs	eqm_runner	lib	persistence::tests::symlink_destination_and_digest_mismatch_fail_without_partial_write
 execution_authority	crates/eqm_cli/src/commands/mcp.rs	eqm	bin:eqm	commands::mcp::tests::verify_is_default_denied_and_explicit_authority_is_audited

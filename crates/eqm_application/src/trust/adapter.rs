@@ -531,8 +531,8 @@ pub struct AdapterVerification {
     pub source_content: Option<Sha256Digest>,
 }
 
-/// Privileged adapter selected by the operator. Only this port submits
-/// conclusions to the verification boundary.
+/// Verification adapter registered by the protected operator capability.
+/// Descriptive program identity alone does not admit an instance.
 pub trait EvidenceVerifier {
     /// Exact adapter identity and artifact independently selected by the host.
     fn program(&self) -> &AuthorityProgram;
@@ -931,10 +931,16 @@ fn assess_protected_input(
     request: &VerificationRequest<'_>,
     adapter: &dyn EvidenceVerifier,
 ) -> Result<VerificationReport, VerificationError> {
-    if adapter.program() != &request.verifier {
+    let configured = request
+        .coordinates
+        .preparation
+        .verifiers
+        .get(&request.verifier.identity)
+        .ok_or(VerificationError::MissingVerifier)?;
+    if !std::ptr::addr_eq(adapter, *configured) || configured.program() != &request.verifier {
         return Err(VerificationError::MissingVerifier);
     }
-    let observed = adapter.verify(request)?;
+    let observed = configured.verify(request)?;
     if observed.request != request.identity {
         return Err(VerificationError::ForeignResult);
     }

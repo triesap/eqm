@@ -1,4 +1,4 @@
-//! Exact trusted CI-delegated evidence import without local execution.
+//! Non-authorizing CI-delegated evidence preparation without local execution.
 
 use crate::persistence::{EvidenceWriteError, validate_evidence_result_bytes};
 use eqm_domain::{CiRunRef, ProducerRef, Sha256Digest, TrustLevel};
@@ -21,27 +21,6 @@ pub struct CiSignature {
     pub signature: Vec<u8>,
 }
 
-/// Successful verifier conclusion over exact input bytes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VerifiedCiSignature {
-    /// Verified signer identity.
-    pub key_id: Box<str>,
-    /// Digest of the exact verified bytes.
-    pub payload_digest: Sha256Digest,
-    /// Effective trust established independently of the payload claim.
-    pub effective_trust: TrustLevel,
-}
-
-/// External cryptographic verification boundary.
-pub trait CiSignatureVerifier {
-    /// Verifies one detached signature over exact result bytes.
-    fn verify(
-        &self,
-        payload: &[u8],
-        signature: &CiSignature,
-    ) -> Result<VerifiedCiSignature, CiImportError>;
-}
-
 /// Exact CI import authority supplied independently from result data.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CiImportAuthority {
@@ -57,29 +36,35 @@ pub struct CiImportAuthority {
     pub trusted_signers: BTreeSet<Box<str>>,
 }
 
-/// Validated delegated evidence and verified CI context.
+/// Validated delegated evidence and its unverified CI and signature metadata.
+///
+/// Prepared data does not contain a verified trust conclusion.
+/// ```compile_fail
+/// fn trust(candidate: &eqm_runner::CiDelegatedCandidate) -> eqm_domain::TrustLevel {
+///     candidate.signature.effective_trust
+/// }
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CiDelegatedImport {
+pub struct CiDelegatedCandidate {
     /// Closed validated evidence DTO.
     pub evidence: EvidenceResultDto,
     /// Canonical evidence payload digest.
     pub evidence_digest: Sha256Digest,
     /// Exact immutable CI run.
     pub ci_run: CiRunRef,
-    /// Independently verified signature conclusion.
-    pub signature: VerifiedCiSignature,
+    /// Detached signature claim, subject to protected verification.
+    pub signature: CiSignature,
+    /// Trust the protected caller must independently establish.
+    pub minimum_trust: TrustLevel,
 }
 
-/// Validates one delegated result without launching a process or writing state.
-///
-/// The CI run is provenance. The owning evidence store handles durable
-/// replay using the exact admitted subject and attempt.
-pub fn import_ci_delegated_result(
+/// Validates the declared CI result and expected ingress coordinates.
+/// Protected verification and durable admission belong to the consuming application.
+pub fn prepare_ci_delegated_result(
     bytes: &[u8],
     signature: &CiSignature,
     authority: &CiImportAuthority,
-    verifier: &impl CiSignatureVerifier,
-) -> Result<CiDelegatedImport, CiImportError> {
+) -> Result<CiDelegatedCandidate, CiImportError> {
     validate_signature_metadata(signature)?;
     let (evidence, evidence_digest) =
         validate_evidence_result_bytes(bytes).map_err(CiImportError::Evidence)?;
@@ -89,22 +74,15 @@ pub fn import_ci_delegated_result(
     if evidence.producer != authority.producer.as_str() {
         return Err(CiImportError::ProducerMismatch);
     }
-    let verified = verifier.verify(bytes, signature)?;
-    if verified.payload_digest != Sha256Digest::hash_content(bytes) {
-        return Err(CiImportError::SignaturePayloadMismatch);
-    }
-    if verified.key_id != signature.key_id || !authority.trusted_signers.contains(&verified.key_id)
-    {
+    if !authority.trusted_signers.contains(&signature.key_id) {
         return Err(CiImportError::UntrustedSigner);
     }
-    if verified.effective_trust < authority.minimum_trust {
-        return Err(CiImportError::InsufficientTrust);
-    }
-    Ok(CiDelegatedImport {
+    Ok(CiDelegatedCandidate {
         evidence,
         evidence_digest,
         ci_run: authority.ci_run.clone(),
-        signature: verified,
+        signature: signature.clone(),
+        minimum_trust: authority.minimum_trust,
     })
 }
 
@@ -135,14 +113,8 @@ pub enum CiImportError {
     SubjectMismatch,
     /// Producer differed from explicit CI authority.
     ProducerMismatch,
-    /// Cryptographic verification failed.
-    SignatureInvalid,
-    /// Verifier did not bind the exact result bytes.
-    SignaturePayloadMismatch,
-    /// Verified signer was not authorized.
+    /// Claimed signer is outside the expected ingress selection.
     UntrustedSigner,
-    /// Effective verified trust was below policy.
-    InsufficientTrust,
 }
 
 impl Display for CiImportError {
@@ -192,29 +164,6 @@ mod tests {
         Ok(serde_json::to_vec(&value)?)
     }
 
-    struct Verifier {
-        trust: TrustLevel,
-        wrong_payload: bool,
-    }
-
-    impl CiSignatureVerifier for Verifier {
-        fn verify(
-            &self,
-            payload: &[u8],
-            signature: &CiSignature,
-        ) -> Result<VerifiedCiSignature, CiImportError> {
-            Ok(VerifiedCiSignature {
-                key_id: signature.key_id.clone(),
-                payload_digest: if self.wrong_payload {
-                    Sha256Digest::hash_content(b"wrong")
-                } else {
-                    Sha256Digest::hash_content(payload)
-                },
-                effective_trust: self.trust,
-            })
-        }
-    }
-
     fn inputs(bytes: &[u8]) -> Result<(CiSignature, CiImportAuthority), Box<dyn Error>> {
         let dto = EvidenceResultDto::from_json(bytes)?;
         Ok((
@@ -237,23 +186,20 @@ mod tests {
     }
 
     #[test]
-    fn one_run_can_supply_many_independently_checked_results() -> Result<(), Box<dyn Error>> {
+    fn one_run_can_supply_many_unverified_candidates() -> Result<(), Box<dyn Error>> {
         let bytes = evidence("account.create")?;
         let (signature, authority) = inputs(&bytes)?;
-        let verifier = Verifier {
-            trust: TrustLevel::SignedCi,
-            wrong_payload: false,
-        };
-        let imported = import_ci_delegated_result(&bytes, &signature, &authority, &verifier)?;
+        let imported = prepare_ci_delegated_result(&bytes, &signature, &authority)?;
         assert_eq!(imported.ci_run, authority.ci_run);
+        assert_eq!(imported.minimum_trust, authority.minimum_trust);
+        assert_eq!(imported.signature, signature);
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &verifier)?,
+            prepare_ci_delegated_result(&bytes, &signature, &authority)?,
             imported
         );
         for unit in ["account.delete", "account.update", "account.recover"] {
             let next = evidence(unit)?;
-            let imported_next =
-                import_ci_delegated_result(&next, &signature, &authority, &verifier)?;
+            let imported_next = prepare_ci_delegated_result(&next, &signature, &authority)?;
             assert_eq!(imported_next.ci_run, imported.ci_run);
             assert_eq!(imported_next.evidence.unit, unit);
             assert_ne!(imported_next.evidence_digest, imported.evidence_digest);
@@ -262,64 +208,53 @@ mod tests {
     }
 
     #[test]
-    fn trust_subject_and_signature_inputs_fail_closed() -> Result<(), Box<dyn Error>> {
+    fn unexpected_subject_producer_or_signer_is_refused() -> Result<(), Box<dyn Error>> {
         let bytes = evidence("account.create")?;
         let (signature, mut authority) = inputs(&bytes)?;
-        let low = Verifier {
-            trust: TrustLevel::UntrustedLocal,
-            wrong_payload: false,
-        };
+        authority.trusted_signers.clear();
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &low),
-            Err(CiImportError::InsufficientTrust)
+            prepare_ci_delegated_result(&bytes, &signature, &authority),
+            Err(CiImportError::UntrustedSigner)
         );
-        let wrong = Verifier {
-            trust: TrustLevel::SignedCi,
-            wrong_payload: true,
-        };
+        authority.trusted_signers.insert(signature.key_id.clone());
+        let expected_producer = authority.producer.clone();
+        authority.producer = "producer://ci/actions/another-run".parse()?;
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &wrong),
-            Err(CiImportError::SignaturePayloadMismatch)
+            prepare_ci_delegated_result(&bytes, &signature, &authority),
+            Err(CiImportError::ProducerMismatch)
         );
+        authority.producer = expected_producer;
         authority.subject.scope = eqm_protocol::ScopeSubjectDto::Target {
             target: "ios".to_owned(),
         };
-        let valid = Verifier {
-            trust: TrustLevel::SignedCi,
-            wrong_payload: false,
-        };
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &valid),
+            prepare_ci_delegated_result(&bytes, &signature, &authority),
             Err(CiImportError::SubjectMismatch)
         );
         Ok(())
     }
 
     #[test]
-    fn unsupported_signature_profiles_fail_before_verifier() -> Result<(), Box<dyn Error>> {
+    fn unsupported_signature_profiles_fail_before_admission() -> Result<(), Box<dyn Error>> {
         let bytes = evidence("account.create")?;
         let (mut signature, authority) = inputs(&bytes)?;
-        let verifier = Verifier {
-            trust: TrustLevel::SignedCi,
-            wrong_payload: false,
-        };
 
         signature.algorithm = "rsa-pss".into();
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &verifier),
+            prepare_ci_delegated_result(&bytes, &signature, &authority),
             Err(CiImportError::InvalidSignatureMetadata)
         );
         signature.algorithm = ED25519_ALGORITHM.into();
         signature.key_id = "ci-key".into();
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &verifier),
+            prepare_ci_delegated_result(&bytes, &signature, &authority),
             Err(CiImportError::InvalidSignatureMetadata)
         );
         signature.key_id =
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
         signature.signature.pop();
         assert_eq!(
-            import_ci_delegated_result(&bytes, &signature, &authority, &verifier),
+            prepare_ci_delegated_result(&bytes, &signature, &authority),
             Err(CiImportError::InvalidSignatureMetadata)
         );
         Ok(())

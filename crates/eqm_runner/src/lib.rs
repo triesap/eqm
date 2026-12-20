@@ -22,8 +22,8 @@ pub use adapter::{
     AdapterExecutionAuthority, AdapterInvocationError, MAX_ADAPTER_EXECUTABLE_BYTES, invoke_adapter,
 };
 pub use ci::{
-    CiDelegatedImport, CiImportAuthority, CiImportError, CiSignature, CiSignatureVerifier,
-    VerifiedCiSignature, import_ci_delegated_result,
+    CiDelegatedCandidate, CiImportAuthority, CiImportError, CiSignature,
+    prepare_ci_delegated_result,
 };
 pub use container::{
     ContainerAuthority, ContainerError, ContainerPlan, prepare_container_execution,

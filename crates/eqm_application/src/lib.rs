@@ -81,8 +81,7 @@ pub use expected_selection::{
 };
 pub use inventory::{
     InventoryExpectation, InventoryFactReason, InventoryPolicy, InventoryVerificationError,
-    InventoryVerificationRequest, InventoryVerifier, PreparedInventoryFacts,
-    prepare_inventory_facts, reconcile_prepared_inventory_exposure,
+    PreparedInventoryFacts, prepare_inventory_facts, reconcile_prepared_inventory_exposure,
 };
 pub use obligation_identity::{
     ObligationIdentityError, PreparedObligationIdentities, prepare_obligation_identities,
