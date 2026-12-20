@@ -44,6 +44,14 @@ Prefer synthetic product data for conformance tests. Restrict sensitive attachme
 
 Replay uses original input/evaluator/trust/time identities to reproduce the historical decision. Current acceptance checks present authorized trust/freshness/revocation/deployment context. Do not rewrite history on key rotation or expiry, and do not treat historical acceptance as perpetual permission. Missing archived material or unsupported evaluator versions are explicit replay limitations.
 
+Historical replay selects the archived evidence coordinates, original
+material, and selected verification receipts. It requires independently
+prepared historical scope, trust configuration, and an evaluator that
+matches the recorded identity. Recheck selected receipts with the retained
+material at the recorded instant and reproduce the canonical decision. A
+missing original, changed receipt, unsupported evaluator, or different
+decision is an explicit replay failure.
+
 ## Incremental evaluation (R39–R43)
 
 Stage caches separately: parsing/canonical projections, prepared graph/obligations, verified inputs and time-sensitive decisions. Keys cover relevant subject/authority/profile/specification/binding/runner/adapter/trust/evaluator identities. Record validity boundaries for time-based inputs and invalidate on trust/configuration/authority changes. Do not use wall-clock buckets that permit stale success across a boundary.

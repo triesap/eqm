@@ -357,6 +357,67 @@ impl<'a> VerificationRequest<'a> {
         &self.originals
     }
 
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(crate) fn with_archived_originals<'b>(
+        &'b self,
+        retained: &'b [eqm_domain::RawEvidenceObject],
+    ) -> Result<VerificationRequest<'b>, VerificationError> {
+        let retained: BTreeMap<_, _> = retained
+            .iter()
+            .map(|original| (original.digest(), original.bytes()))
+            .collect();
+        let expected = super::provenance::originals(self);
+        if !retained
+            .keys()
+            .map(|digest| digest.as_digest())
+            .eq(expected.keys().copied())
+        {
+            return Err(VerificationError::ForeignResult);
+        }
+        let original = |bytes: &[u8]| {
+            retained
+                .get(&RawObjectDigest::hash_content(bytes))
+                .copied()
+                .filter(|retained| *retained == bytes)
+                .ok_or(VerificationError::ForeignResult)
+        };
+        let material = self
+            .originals
+            .material
+            .iter()
+            .map(|(digest, value)| {
+                Ok((
+                    *digest,
+                    VerificationMaterial {
+                        role: value.role,
+                        bytes: original(value.bytes)?,
+                    },
+                ))
+            })
+            .collect::<Result<_, VerificationError>>()?;
+        Ok(VerificationRequest {
+            originals: VerificationOriginals {
+                payload: original(self.originals.payload)?,
+                payload_digest: self.originals.payload_digest,
+                material,
+            },
+            admitted_evidence: self.admitted_evidence,
+            bound_original: self.bound_original,
+            signed_producer: self.signed_producer.clone(),
+            signed_subject: self.signed_subject,
+            reference_projection: self.reference_projection,
+            signer_authorization: self.signer_authorization,
+            coordinates: self.coordinates,
+            policy: self.policy,
+            verifier: self.verifier.clone(),
+            identity: self.identity,
+            minimum_trust: self.minimum_trust,
+        })
+    }
+
     /// Returns the admitted, domain-separated raw identity of an evidence object.
     #[must_use]
     pub const fn raw_evidence_identity(&self) -> Option<RawObjectDigest> {
@@ -916,6 +977,23 @@ impl HistoricalVerificationReport {
     pub const fn reasons(&self) -> &BTreeSet<eqm_engine::VerificationReason> {
         self.report.assessment().reasons()
     }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(crate) fn into_receipt_comparison(
+        mut self,
+        original: &VerificationRequest<'_>,
+    ) -> Result<VerificationReport, VerificationError> {
+        if self.request() != historical_request_identity(original.identity())? {
+            return Err(VerificationError::ForeignResult);
+        }
+        // Stored receipt bytes encode the original invocation identity.
+        // The replay adapter has already echoed the distinct historical one.
+        self.report.request = original.identity();
+        Ok(self.report)
+    }
 }
 
 /// Replays the protected checks at the request's archived time.
@@ -923,16 +1001,18 @@ pub fn verify_historical_input(
     mut request: VerificationRequest<'_>,
     adapter: &dyn EvidenceVerifier,
 ) -> Result<HistoricalVerificationReport, VerificationError> {
-    let historical = serde_json::to_vec(&(
-        "eqm:historical-verification-request:v1",
-        request.identity().to_string(),
-    ))
-    .map_err(|_| VerificationError::InvalidRequest)?;
-    request.identity = Sha256Digest::hash_content(&historical);
+    request.identity = historical_request_identity(request.identity())?;
     Ok(HistoricalVerificationReport {
         evaluated_at: request.binding().evaluated_at,
         report: assess_protected_input(&request, adapter)?,
     })
+}
+
+fn historical_request_identity(origin: Sha256Digest) -> Result<Sha256Digest, VerificationError> {
+    let historical =
+        serde_json::to_vec(&("eqm:historical-verification-request:v1", origin.to_string()))
+            .map_err(|_| VerificationError::InvalidRequest)?;
+    Ok(Sha256Digest::hash_content(&historical))
 }
 
 fn assess_protected_input(

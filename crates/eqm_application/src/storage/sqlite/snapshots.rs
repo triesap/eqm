@@ -224,7 +224,7 @@ pub(super) struct SnapshotRow {
     pub(super) raw: Sha256Digest,
     pub(super) byte_length: NonZeroUsize,
     pub(super) attempt: i64,
-    semantic: Sha256Digest,
+    pub(super) semantic: Sha256Digest,
 }
 
 impl SnapshotRow {
@@ -258,7 +258,6 @@ pub(super) fn read_snapshot_rows(
             row.get::<_, Option<i64>>(3)?,
         ))
     })?;
-    let mut generation = Vec::new();
     let mut recorded = Vec::new();
     for row in rows {
         let (attempt, raw, semantic, length) = row?;
@@ -280,10 +279,6 @@ pub(super) fn read_snapshot_rows(
             .and_then(NonZeroUsize::new)
             .filter(|length| length.get() <= MAX_RAW_EVIDENCE_BYTES)
             .ok_or(IndexPublicationError::MetadataConflict)?;
-        generation.extend_from_slice(&(attempt as u64).to_be_bytes());
-        generation.extend_from_slice(&raw);
-        generation.extend_from_slice(&semantic);
-        generation.extend_from_slice(&(length.get() as u64).to_be_bytes());
         recorded.push(SnapshotRow {
             attempt,
             raw: Sha256Digest::from_bytes(raw),
@@ -291,7 +286,18 @@ pub(super) fn read_snapshot_rows(
             byte_length: length,
         });
     }
-    Ok((Sha256Digest::hash_content(&generation), recorded))
+    Ok((snapshot_generation(&recorded), recorded))
+}
+
+pub(super) fn snapshot_generation(rows: &[SnapshotRow]) -> Sha256Digest {
+    let mut generation = Vec::new();
+    for row in rows {
+        generation.extend_from_slice(&(row.attempt as u64).to_be_bytes());
+        generation.extend_from_slice(row.raw.as_bytes());
+        generation.extend_from_slice(row.semantic.as_bytes());
+        generation.extend_from_slice(&(row.byte_length.get() as u64).to_be_bytes());
+    }
+    Sha256Digest::hash_content(&generation)
 }
 
 /// Device and inode identity of the three retained store directories.

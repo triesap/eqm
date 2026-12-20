@@ -9,6 +9,11 @@ mod participants;
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
+mod replay;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 mod snapshot;
 pub use participants::{
     AdmittedFacetRequest, AdmittedParticipantConformance, AdmittedParticipantError,
@@ -22,6 +27,14 @@ pub use participants::{
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use participants::{FrozenVerificationReports, prepare_frozen_participant_inputs};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use replay::{
+    HistoricalDecisionReceipt, HistoricalDecisionReplay, HistoricalReplayError,
+    HistoricalReplayRequest, recheck_historical_decision_receipt, replay_historical_decision,
+};
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")

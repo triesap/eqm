@@ -1239,6 +1239,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         AuthorityProgram,
         std::cell::RefCell<Option<AdapterVerification>>,
         std::cell::Cell<usize>,
+        std::cell::Cell<Option<(Sha256Digest, eqm_domain::UtcInstant, bool)>>,
     );
     impl EvidenceVerifier for FixtureVerifier {
         fn program(&self) -> &AuthorityProgram {
@@ -1247,13 +1248,27 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
 
         fn verify(
             &self,
-            _: &VerificationRequest<'_>,
+            request: &VerificationRequest<'_>,
         ) -> Result<AdapterVerification, VerificationError> {
             self.2.set(self.2.get() + 1);
-            self.1
+            let mut result = self
+                .1
                 .borrow()
                 .clone()
-                .ok_or(VerificationError::Unavailable)
+                .ok_or(VerificationError::Unavailable)?;
+            if let Some((original, time, disagreement)) = self.3.take() {
+                assert_ne!(request.identity(), original);
+                assert_eq!(request.binding().evaluated_at, time);
+                assert_eq!(result.request, original);
+                result.request = request.identity();
+                if disagreement {
+                    result.checks.insert(
+                        VerificationDimension::Signature,
+                        VerificationCheck::Rejected,
+                    );
+                }
+            }
+            Ok(result)
         }
     }
 
@@ -1423,6 +1438,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         },
         std::cell::RefCell::new(None),
         std::cell::Cell::new(0),
+        std::cell::Cell::new(None),
     );
     let mut authority = ObservationSelectionAuthority {
         graph,
@@ -2075,6 +2091,18 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             Some(&replacement_authority),
             Some(release_digest),
         )?;
+        let configure_historical = |request: &VerificationRequest<'_>, disagreement| {
+            let grant = request
+                .signer_authorization()
+                .ok_or(VerificationError::InvalidRequest)?;
+            set_observation(request, grant, request.policy().producer.clone())?;
+            verifier.3.set(Some((
+                request.identity(),
+                request.binding().evaluated_at,
+                disagreement,
+            )));
+            Ok(())
+        };
         frozen_inputs::check_capture(frozen_inputs::Fixture {
             graph,
             preparation: &prepared,
@@ -2101,6 +2129,8 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             },
             extended_checks: case == ProtectedAdmissionCase::RequiredInputs,
             verifier_calls: &verifier.2,
+            historical_verifier: &verifier,
+            configure_historical: &configure_historical,
             facet_expectations: &expected,
             facet_deliveries: &deliveries,
         })?;

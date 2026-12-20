@@ -1,5 +1,6 @@
 //! Explicit, object-first publication of exact decision manifests.
 
+use super::frozen::ArchivedEvidenceCoordinate;
 use super::publication::{check_current_database, record_raw_object};
 use super::{
     BusyBudget, IndexPublicationError, ReadOnlyEvidenceIndex, StoreEvidenceIndex, verify_schema,
@@ -12,7 +13,8 @@ use crate::storage::objects::{
 use crate::storage::retention::PublicationPin;
 use crate::storage::{InstallError, StageError, StoreRoots, install_staged_evidence_object};
 use eqm_domain::{
-    DigestDomain, MAX_RAW_EVIDENCE_BYTES, RawEvidenceObject, RawObjectDigest, Sha256Digest,
+    DigestDomain, EvidenceLineage, EvidenceLineageParts, MAX_RAW_EVIDENCE_BYTES, RawEvidenceObject,
+    RawObjectDigest, Sha256Digest, UtcInstant,
 };
 use eqm_protocol::canonical_member_bytes;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -76,6 +78,75 @@ impl ArchivedDecision {
     #[must_use]
     pub const fn inputs(&self) -> &RawEvidenceObject {
         &self.inputs
+    }
+
+    /// Returns the captured historical instant.
+    pub fn evaluated_at(&self) -> Result<UtcInstant, DecisionArchiveError> {
+        let record = self.input_record()?;
+        record["evaluated_at"]
+            .as_str()
+            .ok_or(DecisionArchiveError::Inconsistent)?
+            .parse()
+            .map_err(|_| DecisionArchiveError::Inconsistent)
+    }
+
+    /// Returns the captured historical trust configuration identity.
+    pub fn trust_configuration(&self) -> Result<Sha256Digest, DecisionArchiveError> {
+        let record = self.input_record()?;
+        record["trust_configuration"]
+            .as_str()
+            .ok_or(DecisionArchiveError::Inconsistent)?
+            .parse()
+            .map_err(|_| DecisionArchiveError::Inconsistent)
+    }
+
+    pub(crate) fn input_record(&self) -> Result<Value, DecisionArchiveError> {
+        serde_json::from_slice(self.inputs.bytes()).map_err(|_| DecisionArchiveError::Inconsistent)
+    }
+
+    pub(crate) fn matches_reproduced_inputs(
+        &self,
+        decision_bytes: &[u8],
+    ) -> Result<bool, DecisionArchiveError> {
+        Ok(input_manifest(decision_bytes)? == self.inputs.bytes())
+    }
+
+    pub(super) fn evidence_coordinates(
+        &self,
+    ) -> Result<Vec<ArchivedEvidenceCoordinate>, DecisionArchiveError> {
+        use DecisionArchiveError::Inconsistent;
+        let inputs = self.input_record()?;
+        inputs["inputs"]["evidence"]
+            .as_array()
+            .ok_or(Inconsistent)?
+            .iter()
+            .map(|entry| {
+                let raw = entry["raw"]
+                    .as_str()
+                    .ok_or(Inconsistent)?
+                    .parse()
+                    .map_err(|_| Inconsistent)?;
+                let semantic = entry["semantic"]
+                    .as_str()
+                    .ok_or(Inconsistent)?
+                    .parse()
+                    .map_err(|_| Inconsistent)?;
+                let lineage = &entry["lineage"];
+                let lineage = EvidenceLineage::from_parts(EvidenceLineageParts {
+                    plan: lineage["plan"].as_str().and_then(|id| id.parse().ok()),
+                    campaign: lineage["campaign"].as_str().and_then(|id| id.parse().ok()),
+                    run: lineage["run"].as_str().and_then(|id| id.parse().ok()),
+                    logical_case: lineage["case"].as_str().and_then(|id| id.parse().ok()),
+                    attempt: lineage["attempt"].as_str().and_then(|id| id.parse().ok()),
+                })
+                .map_err(|_| Inconsistent)?;
+                Ok(ArchivedEvidenceCoordinate {
+                    raw,
+                    semantic,
+                    lineage,
+                })
+            })
+            .collect()
     }
 }
 
@@ -184,9 +255,9 @@ fn backing_originals(manifest: &[u8]) -> Result<BTreeSet<Sha256Digest>, Decision
     Ok(originals)
 }
 
-type ArchiveRow = (DecisionArchiveReference, NonZeroUsize, NonZeroUsize);
+pub(super) type ArchiveRow = (DecisionArchiveReference, NonZeroUsize, NonZeroUsize);
 
-fn read_reference(
+pub(super) fn read_reference(
     connection: &Connection,
     decision: Sha256Digest,
 ) -> Result<Option<ArchiveRow>, DecisionArchiveError> {

@@ -1,15 +1,17 @@
 //! Coherent native preparation of immutable evaluation inputs.
 
+use super::decisions::read_reference;
 use super::publication::check_current_database;
 use super::receipts::{
     ReceiptKey, checked_receipt_length_at, material_length_at, material_references,
 };
-use super::snapshots::read_snapshot_rows;
+use super::snapshots::{SnapshotRow, read_snapshot_rows, snapshot_generation};
 use super::supporting::{load_supporting_original, supporting_length_at};
 use super::{
-    BusyBudget, IndexPublicationError, ReadOnlyEvidenceIndex, SnapshotError, SnapshotReference,
-    StoreEvidenceIndex, SupportingRecordError, SupportingRecordExpectation,
-    VerificationReceiptError, VerificationReceiptExpectation, verify_schema,
+    ArchivedDecision, BusyBudget, DecisionArchiveError, IndexPublicationError,
+    ReadOnlyEvidenceIndex, SnapshotError, SnapshotReference, StoreEvidenceIndex,
+    SupportingRecordError, SupportingRecordExpectation, VerificationReceiptError,
+    VerificationReceiptExpectation, verify_schema,
 };
 use crate::authority::ProtectedEvaluatorReceipt;
 use crate::storage::{
@@ -25,7 +27,7 @@ use eqm_engine::{
     CampaignPolicy, EvaluationMode, MAX_COMPLETE_COVERAGE_WORK, ObligationKey,
     ReferenceExpectation, ScopeSubject, TruthValue, VerificationBinding,
 };
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior, params};
 use rustix::fs::Stat;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
@@ -284,6 +286,8 @@ pub enum FreezeEvaluationError {
     Supporting(SupportingRecordError),
     /// A required receipt or supporting verification original was unavailable.
     Verification(VerificationReceiptError),
+    /// Historical inputs or their exact archive association were unavailable.
+    Archive(DecisionArchiveError),
 }
 
 impl Display for FreezeEvaluationError {
@@ -302,6 +306,7 @@ impl Display for FreezeEvaluationError {
             Self::Verification(error) => {
                 write!(formatter, "frozen input receipt original: {error}")
             }
+            Self::Archive(error) => write!(formatter, "frozen historical inputs: {error}"),
         }
     }
 }
@@ -596,6 +601,134 @@ fn capture_lineages(
         .collect()
 }
 
+pub(super) struct ArchivedEvidenceCoordinate {
+    pub(super) raw: Sha256Digest,
+    pub(super) semantic: Sha256Digest,
+    pub(super) lineage: EvidenceLineage,
+}
+
+fn exact_archive_rows(
+    connection: &Connection,
+    coordinates: &[ArchivedEvidenceCoordinate],
+    limit: usize,
+) -> Result<(Sha256Digest, Vec<SnapshotRow>), SnapshotError> {
+    if coordinates.len() > limit {
+        return Err(SnapshotError::TooManyReferences);
+    }
+    let mut lookup = connection.prepare(
+        "SELECT attempt.id, object.byte_length
+           FROM main.committed_evidence AS committed
+           JOIN main.execution_attempts AS attempt ON attempt.id = committed.attempt_id
+           JOIN main.evidence_originals AS original ON original.raw_digest = committed.raw_digest
+           JOIN main.raw_objects AS object ON object.digest = committed.raw_digest
+          WHERE committed.raw_digest = ?1 AND original.semantic_digest = ?2
+            AND attempt.plan = ?3 AND attempt.campaign = ?4 AND attempt.run = ?5
+            AND attempt.logical_case = ?6 AND attempt.attempt = ?7
+          LIMIT 2",
+    )?;
+    let mut result = Vec::with_capacity(coordinates.len());
+    let mut identities = BTreeSet::new();
+    for coordinate in coordinates {
+        let lineage = &coordinate.lineage;
+        let mut rows = lookup.query(params![
+            coordinate.raw.as_bytes(),
+            coordinate.semantic.as_bytes(),
+            lineage.plan().as_str(),
+            lineage.campaign().as_str(),
+            lineage.run().as_str(),
+            lineage.logical_case().as_str(),
+            lineage.attempt().as_str(),
+        ])?;
+        let row = rows
+            .next()?
+            .ok_or(IndexPublicationError::IncompleteReference)?;
+        let attempt: i64 = row.get(0)?;
+        let byte_length = usize::try_from(row.get::<_, i64>(1)?)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .filter(|value| value.get() <= MAX_RAW_EVIDENCE_BYTES)
+            .ok_or(IndexPublicationError::MetadataConflict)?;
+        if rows.next()?.is_some() || !identities.insert((attempt, coordinate.raw)) {
+            return Err(IndexPublicationError::MetadataConflict.into());
+        }
+        result.push(SnapshotRow {
+            raw: coordinate.raw,
+            byte_length,
+            attempt,
+            semantic: coordinate.semantic,
+        });
+    }
+    result.sort_unstable_by_key(|row| (row.attempt, row.raw));
+    Ok((snapshot_generation(&result), result))
+}
+
+fn validate_archive_selection(
+    archive: &ArchivedDecision,
+    request: &FreezeEvaluationRequest<'_>,
+) -> Result<(), FreezeEvaluationError> {
+    use FreezeEvaluationError::{Archive, ForeignContext};
+    if archive.evaluated_at().map_err(Archive)? != request.evaluated_at
+        || request.evaluator.is_some_and(|receipt| {
+            archive.trust_configuration().ok() != Some(receipt.trust_configuration().as_digest())
+        })
+    {
+        return Err(ForeignContext);
+    }
+    let record = archive.input_record().map_err(Archive)?;
+    let inputs = &record["inputs"];
+    let digests =
+        |value: &serde_json::Value| -> Result<BTreeSet<Sha256Digest>, FreezeEvaluationError> {
+            value
+                .as_array()
+                .ok_or(ForeignContext)?
+                .iter()
+                .map(|raw| {
+                    raw.as_str()
+                        .ok_or(ForeignContext)?
+                        .parse()
+                        .map_err(|_| ForeignContext)
+                })
+                .collect()
+        };
+    let supporting: BTreeSet<_> = request
+        .supporting
+        .iter()
+        .map(|input| input.raw.as_digest())
+        .collect();
+    if inputs["subjects"]["raw"].as_str() != Some(request.subjects.raw.to_string().as_str())
+        || digests(&inputs["supporting"])? != supporting
+    {
+        return Err(ForeignContext);
+    }
+    let receipts = inputs["verification"].as_array().ok_or(ForeignContext)?;
+    if receipts.len() != request.verification.len() {
+        return Err(ForeignContext);
+    }
+    let mut stored = BTreeMap::new();
+    for receipt in receipts {
+        let Some(raw) = receipt["raw"].as_str() else {
+            return Err(ForeignContext);
+        };
+        if stored.insert(raw, receipt).is_some() {
+            return Err(ForeignContext);
+        }
+    }
+    for receipt in request.verification {
+        let archived = stored
+            .remove(receipt.raw.to_string().as_str())
+            .ok_or(ForeignContext)?;
+        let binding = crate::trust::verification_binding_digest(receipt.expected.binding)
+            .map_err(|_| ForeignContext)?;
+        if archived["binding"].as_str() != Some(binding.to_string().as_str())
+            || archived["verifier"].as_str() != Some(receipt.expected.verifier.to_string().as_str())
+            || digests(&archived["material"])? != receipt.material
+        {
+            return Err(ForeignContext);
+        }
+    }
+    Ok(())
+}
+
 impl StoreEvidenceIndex<'_> {
     /// Captures the context and all selected originals against one short read
     /// transaction. Exact originals are already owned on return, so later
@@ -610,7 +743,7 @@ impl StoreEvidenceIndex<'_> {
             database: &self.database,
             connection: &mut self.index.connection,
         }
-        .capture(request)
+        .capture(request, None)
     }
 }
 
@@ -626,7 +759,36 @@ impl ReadOnlyEvidenceIndex<'_> {
             database: &self.database,
             connection: &mut self.connection,
         }
-        .capture(request)
+        .capture(request, None)
+    }
+
+    /// Loads only the exact committed originals selected by a previously
+    /// opened archive. Later deliveries never enter the replay cohort.
+    /// The caller provides the independently retained typed historical context.
+    pub fn freeze_archived_decision_inputs(
+        &mut self,
+        archive: &ArchivedDecision,
+        request: FreezeEvaluationRequest<'_>,
+    ) -> Result<FrozenEvaluationInputs, FreezeEvaluationError> {
+        use FreezeEvaluationError::{Archive, ForeignContext};
+        validate_context(&request)?;
+        validate_archive_selection(archive, &request)?;
+        let _deadline = self.deadline.start(BusyBudget::ceiling().duration());
+        check_current_database(self.store, &self.database, &self.connection)
+            .map_err(FreezeEvaluationError::Index)?;
+        let reference = read_reference(&self.connection, archive.reference().decision())
+            .map_err(Archive)?
+            .map(|row| row.0);
+        if reference != Some(archive.reference()) {
+            return Err(ForeignContext);
+        }
+        let coordinates = archive.evidence_coordinates().map_err(Archive)?;
+        EvaluationRead {
+            store: self.store,
+            database: &self.database,
+            connection: &mut self.connection,
+        }
+        .capture(request, Some(&coordinates))
     }
 }
 
@@ -640,6 +802,7 @@ impl EvaluationRead<'_> {
     fn capture(
         self,
         request: FreezeEvaluationRequest<'_>,
+        archived: Option<&[ArchivedEvidenceCoordinate]>,
     ) -> Result<FrozenEvaluationInputs, FreezeEvaluationError> {
         use FreezeEvaluationError as Error;
         validate_context(&request)?;
@@ -656,8 +819,11 @@ impl EvaluationRead<'_> {
             references: request.references.get(),
             bytes: request.bytes.get(),
         };
-        let (evidence_generation, rows) =
-            read_snapshot_rows(&transaction, budget.references).map_err(Error::Snapshot)?;
+        let (evidence_generation, rows) = match archived {
+            Some(coordinates) => exact_archive_rows(&transaction, coordinates, budget.references),
+            None => read_snapshot_rows(&transaction, budget.references),
+        }
+        .map_err(Error::Snapshot)?;
 
         let mut supporting_length = |input: &FrozenSupportingInput<'_>| {
             let length = supporting_length_at(

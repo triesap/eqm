@@ -53,6 +53,10 @@ impl<'a> DecisionSnapshot<'a> {
     pub(crate) const fn originals(&self) -> &BTreeMap<RawObjectDigest, NonZeroUsize> {
         &self.originals
     }
+
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
 }
 
 /// A decision snapshot could not be constructed without losing context.
@@ -368,12 +372,7 @@ pub fn evaluate_decision_snapshot<'a>(
         "kind": "eqm:v2:decision",
         "evaluated_at": CanonicalInstant::new(time),
         "trust_configuration": trust.to_string(),
-        "evaluator": {
-            "program": evaluator.program.identity.as_str(),
-            "artifact": evaluator.program.artifact.to_string(),
-            "version": evaluator.version.as_str(),
-            "configuration": evaluator.configuration.to_string(),
-        },
+        "evaluator": evaluator_projection(evaluator),
         "scope": scope,
         "inputs": inputs,
         "outcome": explanations::outcome(graph, captured, &result)?,
@@ -397,5 +396,14 @@ pub fn evaluate_decision_snapshot<'a>(
         bytes,
         originals: referenced_originals(captured)?,
         result,
+    })
+}
+
+pub(super) fn evaluator_projection(evaluator: &EvaluatorIdentity) -> Value {
+    json!({
+        "program": evaluator.program.identity.as_str(),
+        "artifact": evaluator.program.artifact.to_string(),
+        "version": evaluator.version.as_str(),
+        "configuration": evaluator.configuration.to_string(),
     })
 }

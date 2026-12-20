@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S138",
+ "next_step": "S139",
  "implementation": "in_progress",
- "local_verification": "S137 accepted. Native macOS arm64 explicit decision archives, crash/reopen, index recovery, full standard gate and independent review passed. 137 numbered steps accepted.",
+ "local_verification": "S138 accepted. Native macOS arm64 historical replay with exact retained originals and recorded evaluator, full standard gate and independent review passed. 138 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2845,7 +2845,7 @@
   {
    "id": "S137",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "8b9cdedf8b13334af7eff9eee0bcdf17252d3623",
    "report": "implementation/reports/S137.md",
    "verification": ["explicit approval and object-first transaction bind exact input and decision manifests with backing original retention", "abrupt exit, idempotent retry, bounded read-only reopening, exact rebuild and predecessor schema preservation", "native owning, standard, package structure and independent source and evidence gates passed"],
    "baseline_exceptions": [],
@@ -2853,11 +2853,12 @@
   },
   {
    "id": "S138",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S138.md",
+   "verification": ["exact archived cohort, supporting inputs and distinct historical selected receipt checks reproduce decision after new evidence, time and trust", "unsupported evaluator, different receipt and missing replay material produce explicit limitations", "native owning, standard, package structure and independent source and evidence gates passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S139",
@@ -3767,7 +3768,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S137 accepted. S138 pending.",
+ "planning_status": "DEV-037 product scope approved. S138 accepted. S139 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3874,10 +3875,10 @@
    "first_step": "S132",
    "last_step": "S143",
    "status": "in_progress",
-   "completed_steps": 6,
+   "completed_steps": 7,
    "total_steps": 12,
-   "accepted_steps": 6,
-   "next_step": "S138"
+   "accepted_steps": 7,
+   "next_step": "S139"
   },
   {
    "id": "EQM-P10",
@@ -4142,7 +4143,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S138",
+ "next_checkpoint": "S139",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5246,7 +5247,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S138",
+ "first_unfinished_original_step": "S139",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

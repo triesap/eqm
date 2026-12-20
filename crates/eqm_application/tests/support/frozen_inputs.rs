@@ -1,5 +1,7 @@
 use eqm_application::evaluation::{
-    FrozenVerificationReports, evaluate_decision_snapshot, prepare_frozen_participant_inputs,
+    FrozenVerificationReports, HistoricalReplayError, HistoricalReplayRequest,
+    evaluate_decision_snapshot, prepare_frozen_participant_inputs,
+    recheck_historical_decision_receipt, replay_historical_decision,
 };
 use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
@@ -14,8 +16,8 @@ use eqm_application::storage::{
 };
 use eqm_application::{
     AdmittedFacetRequest, AdmittedParticipantConformance, AdmittedParticipantError,
-    CompleteEvidenceDelivery, PreparedObligationIdentities, PreparedObligations,
-    VerificationReport, VerificationRequest,
+    CompleteEvidenceDelivery, EvidenceVerifier, PreparedObligationIdentities, PreparedObligations,
+    VerificationError, VerificationReport, VerificationRequest,
     evaluate_admitted_participant_conformance_with_verification,
     evaluate_frozen_participant_conformance,
 };
@@ -56,6 +58,9 @@ pub(super) struct Fixture<'a> {
     pub(super) expected_status: FacetStatus,
     pub(super) extended_checks: bool,
     pub(super) verifier_calls: &'a std::cell::Cell<usize>,
+    pub(super) historical_verifier: &'a dyn EvidenceVerifier,
+    pub(super) configure_historical:
+        &'a dyn Fn(&VerificationRequest<'_>, bool) -> Result<(), VerificationError>,
     pub(super) facet_expectations: &'a [CompleteCoverageExpectation],
     pub(super) facet_deliveries: &'a [CompleteEvidenceDelivery<'a>],
 }
@@ -933,12 +938,120 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert!(archived_inputs.get("outcome").is_none());
     assert_eq!(archived_inputs["scope"], record["scope"]);
     assert_eq!(archived_inputs["inputs"], record["inputs"]);
-    drop(reader);
-    let mut writer = StoreEvidenceIndex::open(&store)?;
+    let archived_request = || -> Result<_, Box<dyn Error>> {
+        let mut archived_request = request()?;
+        archived_request.verification = &full_verification;
+        Ok(archived_request)
+    };
+    let historical = reader.freeze_archived_decision_inputs(&opened, archived_request()?)?;
+    assert_eq!(historical.evidence().len(), 1);
+    assert_eq!(
+        historical.evidence()[0].original(),
+        frozen.evidence()[0].original()
+    );
+    let mut present_request = archived_request()?;
+    present_request.evaluated_at = "2026-08-01T05:00:00Z".parse()?;
+    assert_ne!(present_request.evaluated_at, opened.evaluated_at()?);
+    assert!(matches!(
+        reader.freeze_archived_decision_inputs(&opened, present_request),
+        Err(FreezeEvaluationError::ForeignContext)
+    ));
+    let present_trust = fixture
+        .replacement
+        .evaluator_receipt()
+        .ok_or("present evaluator")?
+        .trust_configuration();
+    assert_ne!(present_trust.as_digest(), opened.trust_configuration()?);
+    let archived_at = opened.evaluated_at()?;
+    let current_at = "2026-08-01T05:00:00Z".parse()?;
+    assert!(matches!(
+        eqm_application::verify_protected_input(
+            fixture.request,
+            fixture.historical_verifier,
+            current_at
+        ),
+        Err(VerificationError::EvaluationTimeMismatch)
+    ));
+    let recheck = |request, disagreement| {
+        (fixture.configure_historical)(request, disagreement)
+            .map_err(HistoricalReplayError::Verification)?;
+        recheck_historical_decision_receipt(
+            &opened,
+            &historical,
+            request,
+            fixture.historical_verifier,
+        )
+    };
+    let calls = fixture.verifier_calls.get();
+    let receipts = [
+        recheck(fixture.request, false)?,
+        recheck(release.0, false)?,
+        recheck(runtime_report.0, false)?,
+    ];
+    assert_eq!(fixture.verifier_calls.get(), calls + receipts.len());
+    let prepared_history = || HistoricalReplayRequest {
+        frozen: &historical,
+        facets: facets(),
+        trust_configuration: trust,
+        receipts: &receipts,
+    };
+    let evaluator = fixture
+        .preparation
+        .evaluator_receipt()
+        .ok_or("historic evaluator")?
+        .identity();
+    let mut incompatible = prepared_history();
+    incompatible.trust_configuration = present_trust;
+    assert!(matches!(
+        replay_historical_decision(&opened, fixture.graph, incompatible, evaluator),
+        Err(HistoricalReplayError::ForeignInputs)
+    ));
+    let replay = replay_historical_decision(&opened, fixture.graph, prepared_history(), evaluator)?;
+    assert_eq!(replay.evaluated_at(), archived_at);
+    assert_eq!(replay.decision(), original_snapshot.digest());
+    assert_eq!(replay.bytes(), original_snapshot.bytes());
+    let mut unsupported = evaluator.clone();
+    unsupported.version = eqm_domain::SelectorText::new("unavailable-archived-build")?;
+    assert!(matches!(
+        replay_historical_decision(&opened, fixture.graph, prepared_history(), &unsupported),
+        Err(HistoricalReplayError::UnsupportedEvaluator)
+    ));
+    assert!(matches!(
+        recheck(fixture.request, true),
+        Err(HistoricalReplayError::DifferentReceipt)
+    ));
+    let material = historical
+        .verification()
+        .iter()
+        .flat_map(|entry| entry.material())
+        .find(|value| value.digest() != installed_runtime.digest())
+        .ok_or("retained verification material")?;
+    for raw in [material.digest(), receipt] {
+        let object_path = repository.join(".eqm/store/objects").join(raw.to_string());
+        let held_object = repository.join("held-verification-original");
+        std::fs::rename(&object_path, &held_object)?;
+        let missing = reader.freeze_archived_decision_inputs(&opened, archived_request()?);
+        std::fs::rename(held_object, object_path)?;
+        assert!(matches!(
+            missing,
+            Err(FreezeEvaluationError::Verification(_))
+        ));
+    }
     let runtime_path = repository
         .join(".eqm/store/objects")
         .join(installed_runtime.digest().to_string());
     let held_runtime = repository.join("held-runtime-original");
+    std::fs::rename(&runtime_path, &held_runtime)?;
+    let missing_historical = reader.freeze_archived_decision_inputs(&opened, archived_request()?);
+    std::fs::rename(&held_runtime, &runtime_path)?;
+    assert!(matches!(
+        missing_historical,
+        Err(FreezeEvaluationError::Supporting(
+            SupportingRecordError::Object(_)
+        ))
+    ));
+    drop(reader);
+    let mut writer = StoreEvidenceIndex::open(&store)?;
     std::fs::rename(&runtime_path, &held_runtime)?;
     let missing = writer.freeze_evaluation_inputs(request()?);
     std::fs::rename(held_runtime, runtime_path)?;
