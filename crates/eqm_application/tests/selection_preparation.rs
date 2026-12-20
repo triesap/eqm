@@ -308,7 +308,9 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     };
     use std::collections::BTreeMap;
 
-    use eqm_application::trust::SigstoreEvidenceVerifier;
+    use eqm_application::trust::{
+        SignerAuthorization, SignerIdentityKind, SignerPurpose, SigstoreEvidenceVerifier,
+    };
     use sigstore_verify::trust_root::SIGSTORE_STAGING_TRUSTED_ROOT;
 
     let message = include_bytes!("fixtures/sigstore/staging-rekor-v2.txt");
@@ -317,11 +319,21 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     let raw_digest = Sha256Digest::hash_content(message);
     let root_digest =
         "sha256:44deb991d4bbf2150751ccee235d9810bce4434383c26d8898c1bcadbace6ed8".parse()?;
+    let grant = SignerAuthorization {
+        signer: SelectorText::new("jku@goto.fi")?,
+        identity_kind: SignerIdentityKind::Email,
+        issuer: SelectorText::new("https://github.com/login/oauth")?,
+        repository: "https://example.com/protected-fixture".parse()?,
+        repository_id: Sha256Digest::hash_content(b"test repository"),
+        scope: EvidenceScopeSubject::Target(TargetId::new("android")?),
+        grouped_manifest: None,
+        purpose: SignerPurpose::Release,
+    };
     let policy = VerificationPolicy {
         verifier: "producer://release/test_baseline/test-verifier".parse()?,
-        signer: SelectorText::new("jku@goto.fi")?,
-        issuer: SelectorText::new("https://github.com/login/oauth")?,
-        signer_authorization: Sha256Digest::hash_content(b"test signer grant"),
+        signer: grant.signer.clone(),
+        issuer: grant.issuer.clone(),
+        signer_authorization: grant.digest()?,
         builder: "producer://ci/fixture/builder".parse()?,
         producer: "producer://ci/fixture/producer".parse()?,
         required_material: BTreeMap::from([(root_digest, VerificationMaterialRole::TrustRoots)]),
@@ -397,8 +409,8 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         object: VerificationObject::Release(release_context),
         obligation: identity.digest(),
         subject: EvidenceSubject::new(
-            "https://example.com/protected-fixture".parse()?,
-            Sha256Digest::hash_content(b"test repository"),
+            grant.repository.clone(),
+            grant.repository_id,
             EvidenceScopeSubject::Target(target.clone()),
             "a".repeat(40).parse()?,
             None,
@@ -421,7 +433,8 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         payload_digest: raw_digest,
         material: material_originals(bundle, root, root_digest),
     };
-    let request = VerificationRequest::new(originals(), coordinates, &policy)?;
+    let request = VerificationRequest::new(originals(), coordinates, &policy)?
+        .with_signer_authorization(&grant)?;
     let observed = AdapterVerification {
         request: request.identity(),
         checks: VerificationDimension::ALL
@@ -429,6 +442,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             .map(|dimension| (dimension, VerificationCheck::Passed))
             .collect(),
         signer: Some(policy.signer.clone()),
+        signer_identity_kind: Some(SignerIdentityKind::Email),
         issuer: Some(policy.issuer.clone()),
         signer_authorization: Some(policy.signer_authorization),
         builder: Some(policy.builder.clone()),
@@ -451,22 +465,23 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     let actual = verify_protected_input(&request, &sigstore)?;
     assert_eq!(actual.request(), request.identity());
     assert_eq!(actual.assessment().status(), VerificationStatus::Unknown);
-    assert!(
-        !actual
-            .assessment()
-            .reasons()
-            .contains(&VerificationReason::MissingDimension(
-                VerificationDimension::Signature
-            ))
-    );
-    assert!(
-        !actual
-            .assessment()
-            .reasons()
-            .contains(&VerificationReason::RejectedDimension(
-                VerificationDimension::Signature
-            ))
-    );
+    for check in [
+        VerificationDimension::Signature,
+        VerificationDimension::Identity,
+        VerificationDimension::Issuer,
+        VerificationDimension::SignerAuthority,
+    ] {
+        assert!(
+            !actual
+                .assessment()
+                .reasons()
+                .contains(&VerificationReason::MissingDimension(check))
+                && !actual
+                    .assessment()
+                    .reasons()
+                    .contains(&VerificationReason::RejectedDimension(check))
+        );
+    }
     assert!(
         actual
             .assessment()
@@ -475,6 +490,62 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 VerificationDimension::Subject
             ))
     );
+    let without_grant = VerificationRequest::new(originals(), coordinates, &policy)?;
+    assert_ne!(without_grant.identity(), request.identity());
+    assert!(
+        verify_protected_input(&without_grant, &sigstore)?
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::MissingDimension(
+                VerificationDimension::SignerAuthority
+            ))
+    );
+    let unauthorized_purpose = VerificationBinding {
+        object: VerificationObject::Candidate(release_context),
+        ..binding.clone()
+    };
+    let unauthorized_repository = VerificationBinding {
+        subject: EvidenceSubject::new(
+            "https://example.com/another-fixture".parse()?,
+            grant.repository_id,
+            grant.scope.clone(),
+            binding.subject.source_commit().clone(),
+            None,
+            None,
+            configuration,
+        ),
+        ..binding.clone()
+    };
+    for outside_grant in [&unauthorized_purpose, &unauthorized_repository] {
+        let unauthorized_request = VerificationRequest::new(
+            originals(),
+            VerificationCoordinates {
+                binding: outside_grant,
+                ..coordinates
+            },
+            &policy,
+        )?
+        .with_signer_authorization(&grant)?;
+        let unauthorized = verify_protected_input(&unauthorized_request, &sigstore)?;
+        assert!(unauthorized.assessment().reasons().contains(
+            &VerificationReason::RejectedDimension(VerificationDimension::SignerAuthority)
+        ));
+        assert!(!unauthorized.assessment().reasons().contains(
+            &VerificationReason::RejectedDimension(VerificationDimension::Signature)
+        ));
+        assert!(!unauthorized.assessment().reasons().contains(
+            &VerificationReason::MissingDimension(VerificationDimension::Signature)
+        ));
+    }
+    let substituted_grant = SignerAuthorization {
+        purpose: SignerPurpose::Candidate,
+        ..grant.clone()
+    };
+    assert!(matches!(
+        VerificationRequest::new(originals(), coordinates, &policy)?
+            .with_signer_authorization(&substituted_grant),
+        Err(VerificationError::InvalidRequest)
+    ));
 
     let mut wrong_digest: serde_json::Value = serde_json::from_slice(bundle)?;
     wrong_digest["messageSignature"]["messageDigest"]["digest"] =
@@ -584,6 +655,15 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     assert_eq!(
         report.assessment().status(),
         VerificationStatus::MeetsMinimum
+    );
+    adapter.result.signer_identity_kind = Some(SignerIdentityKind::Uri);
+    assert!(
+        verify_protected_input(&request, &adapter)?
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::SignerAuthority
+            ))
     );
     for dimension in VerificationDimension::ALL {
         adapter.result = observed.clone();

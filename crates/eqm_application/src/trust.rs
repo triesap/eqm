@@ -5,12 +5,16 @@
 //! trust, and a stored receipt stays a claim until it is verified again.
 
 mod adapter;
+mod signer;
 mod sigstore;
 
 pub use adapter::{
     AdapterVerification, EvidenceVerifier, VerificationCoordinates, VerificationError,
     VerificationMaterial, VerificationMaterialRole, VerificationOriginals, VerificationPolicy,
     VerificationReport, VerificationRequest, verify_protected_input,
+};
+pub use signer::{
+    SignerAuthorization, SignerIdentityKind, SignerPurpose, grouped_signer_scope_digest,
 };
 pub use sigstore::{SigstoreBundleVerifier, SigstoreEvidenceVerifier, SigstoreVerificationError};
 
@@ -335,8 +339,42 @@ mod tests {
                 ..binding()?
             })
         };
+        let approved = grouped(vec![assignment.clone()], vec![actor.clone()])?;
+        let changed_assignment = SubjectAssignment::new(
+            assignment.occurrence().clone(),
+            assignment.repository().clone(),
+            "c".repeat(40).parse::<SourceCommit>()?,
+            assignment.source_content(),
+            assignment.target_configuration(),
+            assignment.provider_configuration(),
+            assignment.build_id().cloned(),
+            assignment.artifact_digest(),
+        )?;
+        let changed = grouped(vec![changed_assignment], vec![actor.clone()])?;
+        let approved_group = approved
+            .grouped_subjects
+            .as_deref()
+            .ok_or("approved group")?;
+        let changed_group = changed.grouped_subjects.as_deref().ok_or("changed group")?;
+        assert_eq!(approved_group.subjects.id(), changed_group.subjects.id());
+        assert_eq!(
+            approved_group.subjects.revision(),
+            changed_group.subjects.revision()
+        );
+        let grant = SignerAuthorization {
+            signer: SelectorText::new("fixture signer")?,
+            identity_kind: SignerIdentityKind::Email,
+            issuer: SelectorText::new("fixture issuer")?,
+            repository: approved.subject.repository().clone(),
+            repository_id: approved.subject.repository_id_digest(),
+            scope: approved.subject.scope().clone(),
+            grouped_manifest: Some(grouped_signer_scope_digest(approved_group)),
+            purpose: SignerPurpose::Evidence,
+        };
+        assert!(grant.permits(&approved));
+        assert!(!grant.permits(&changed));
         let digests = [
-            verification_binding_digest(&grouped(vec![assignment.clone()], vec![actor.clone()])?)?,
+            verification_binding_digest(&approved)?,
             verification_binding_digest(&grouped(
                 vec![assignment.clone(), other],
                 vec![actor.clone()],

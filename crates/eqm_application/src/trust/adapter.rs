@@ -1,6 +1,6 @@
 //! Protected, structured verification adapter boundary.
 
-use super::protected_verification_binding_digest;
+use super::{SignerAuthorization, SignerIdentityKind, protected_verification_binding_digest};
 use crate::authority::AuthorityProgram;
 use crate::{PreparedObligationIdentities, PreparedObligations};
 use eqm_domain::{
@@ -135,6 +135,7 @@ pub struct VerificationCoordinates<'a> {
 pub struct VerificationRequest<'a> {
     originals: VerificationOriginals<'a>,
     raw_evidence: Option<RawObjectDigest>,
+    signer_authorization: Option<&'a SignerAuthorization>,
     coordinates: VerificationCoordinates<'a>,
     policy: &'a VerificationPolicy,
     verifier: AuthorityProgram,
@@ -234,6 +235,7 @@ impl<'a> VerificationRequest<'a> {
         Ok(Self {
             originals,
             raw_evidence,
+            signer_authorization: None,
             coordinates,
             policy,
             verifier,
@@ -264,6 +266,37 @@ impl<'a> VerificationRequest<'a> {
     #[must_use]
     pub const fn policy(&self) -> &VerificationPolicy {
         self.policy
+    }
+
+    /// Attaches the exact authorization selected by the pinned operator policy.
+    pub fn with_signer_authorization(
+        mut self,
+        authorization: &'a SignerAuthorization,
+    ) -> Result<Self, VerificationError> {
+        let digest = authorization.digest()?;
+        if digest != self.policy.signer_authorization
+            || authorization.signer != self.policy.signer
+            || authorization.issuer != self.policy.issuer
+        {
+            return Err(VerificationError::InvalidRequest);
+        }
+        if self.signer_authorization.is_none() {
+            let bound = serde_json::to_vec(&(
+                "eqm:authorized-verification-request:v1",
+                self.identity.to_string(),
+                digest.to_string(),
+            ))
+            .map_err(|_| VerificationError::InvalidRequest)?;
+            self.identity = Sha256Digest::hash_content(&bound);
+        }
+        self.signer_authorization = Some(authorization);
+        Ok(self)
+    }
+
+    /// Returns the independently selected signer grant, when supplied.
+    #[must_use]
+    pub const fn signer_authorization(&self) -> Option<&SignerAuthorization> {
+        self.signer_authorization
     }
 
     /// Returns the exact request identity the adapter must echo.
@@ -307,6 +340,8 @@ pub struct AdapterVerification {
     pub checks: BTreeMap<VerificationDimension, VerificationCheck>,
     /// Authenticated signer identity, when verified.
     pub signer: Option<SelectorText>,
+    /// Authenticated signer identity kind, when verified.
+    pub signer_identity_kind: Option<SignerIdentityKind>,
     /// Authenticated issuer, when verified.
     pub issuer: Option<SelectorText>,
     /// Exact signer authorization used for the check.
@@ -431,17 +466,21 @@ pub fn verify_protected_input(
                 .copied()
                 .unwrap_or(VerificationCheck::Unknown);
             let observed_matches = match dimension {
-                Identity => observed
-                    .signer
-                    .as_ref()
-                    .map(|value| value == &policy.signer),
+                Identity => observed.signer.as_ref().and_then(|value| {
+                    let exact_value = value == &policy.signer;
+                    match request.signer_authorization() {
+                        Some(authorization) => observed
+                            .signer_identity_kind
+                            .map(|kind| exact_value && kind == authorization.identity_kind),
+                        None => Some(exact_value),
+                    }
+                }),
                 Issuer => observed
                     .issuer
                     .as_ref()
                     .map(|value| value == &policy.issuer),
-                SignerAuthority => observed
-                    .signer_authorization
-                    .map(|value| value == policy.signer_authorization),
+                SignerAuthority if !signature_present => None,
+                SignerAuthority => signer_authority_matches(request, &observed),
                 Producer => observed
                     .builder
                     .as_ref()
@@ -476,4 +515,31 @@ pub fn verify_protected_input(
         request: request.identity,
         assessment: assess_independent_verification(binding, Some(&facts), request.minimum_trust),
     })
+}
+
+fn signer_authority_matches(
+    request: &VerificationRequest<'_>,
+    observed: &AdapterVerification,
+) -> Option<bool> {
+    use VerificationDimension::{Identity, Issuer, Signature};
+
+    let authorization = request.signer_authorization()?;
+    let digest = observed.signer_authorization?;
+    let signer = observed.signer.as_ref()?;
+    let identity_kind = observed.signer_identity_kind?;
+    let issuer = observed.issuer.as_ref()?;
+    let dependencies = [Signature, Identity, Issuer].map(|check| observed.checks.get(&check));
+    if dependencies.contains(&Some(&VerificationCheck::Rejected)) {
+        return Some(false);
+    }
+    if dependencies != [Some(&VerificationCheck::Passed); 3] {
+        return None;
+    }
+    Some(
+        digest == request.policy().signer_authorization
+            && signer == &authorization.signer
+            && identity_kind == authorization.identity_kind
+            && issuer == &authorization.issuer
+            && authorization.permits(request.binding()),
+    )
 }
