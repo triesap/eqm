@@ -28,7 +28,7 @@ pub use container::{
 };
 pub use execution::{
     CancellationToken, ExecutionOutcome, ExecutionReport, LocalExecutionContext,
-    LocalExecutionError, execute_local_process,
+    LocalExecutionError, LockedLocalProgram, execute_local_process, execute_locked_local_process,
 };
 pub use inventory::{
     InventoryObservation, InventoryValidationError, validate_inventory_claim,

@@ -324,7 +324,10 @@ review. See the [S107 report](reports/S107.md).
 S108 qualified the unsupported Windows disposition under DEV-036 and the shared
 capability denial. See the [S108 report](reports/S108.md).
 
-There are 108 numbered local acceptances. S109–S211 remain (103 steps). The owner approved the two real product
+S109 qualified the independently approved container and locked native
+capabilities and fail-closed dispatch. See the [S109 report](reports/S109.md).
+
+There are 109 numbered local acceptances. S110–S211 remain (102 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

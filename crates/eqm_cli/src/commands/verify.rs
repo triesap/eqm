@@ -6,7 +6,8 @@ use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use chrono::{DateTime, SecondsFormat, Utc};
 use eqm_application::acquisition::{
-    AcquisitionError, LocalPlanApproval, publish_acquisition_result,
+    AcquisitionBackend, AcquisitionError, LocalPlanApproval, dispatch_acquisition,
+    publish_acquisition_result,
 };
 use eqm_application::acquisition_preview::{
     AcquisitionPreviewInput, MAX_PREVIEW_INVOCATIONS, preview_invocation,
@@ -22,7 +23,7 @@ use eqm_protocol::{
 };
 use eqm_runner::{
     CancellationToken, InvocationBindings, LocalExecutionContext, MAX_RESULT_BYTES,
-    NormalizedTestResult, TestResultReadError, execute_local_process, read_test_result_for,
+    NormalizedTestResult, TestResultReadError, read_test_result_for,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -284,7 +285,14 @@ fn execute_authorized(
             cancellation: cancellation.clone(),
         };
         let normalized = (|| -> Result<_, Box<dyn Error>> {
-            let report = execute_local_process(&resolved, &bindings, &context)?;
+            let report = dispatch_acquisition(
+                &resolved,
+                &bindings,
+                AcquisitionBackend::Local {
+                    context: &context,
+                    locked_program: None,
+                },
+            )?;
             if report.outcome == eqm_runner::ExecutionOutcome::Cancelled {
                 return Ok(None);
             }
@@ -1536,8 +1544,17 @@ JSON
             cancellation: CancellationToken::default(),
         };
         assert!(matches!(
-            execute_local_process(&first, &bindings, &context),
-            Err(eqm_runner::LocalExecutionError::ProgramDigestMismatch)
+            dispatch_acquisition(
+                &first,
+                &bindings,
+                AcquisitionBackend::Local {
+                    context: &context,
+                    locked_program: None,
+                },
+            ),
+            Err(eqm_application::acquisition::BackendExecutionError::Local(
+                eqm_runner::LocalExecutionError::ProgramDigestMismatch
+            ))
         ));
         let (unchanged, _) = host.resolve(root, &target, &definition)?;
         assert_eq!(first.identity_v2(), unchanged.identity_v2());

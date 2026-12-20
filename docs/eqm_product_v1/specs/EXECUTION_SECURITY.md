@@ -83,6 +83,14 @@ without invoking a repository filesystem monitor or content filters. Missing
 objects fail locally with lazy fetch and Git transports disabled. These
 observations never authorize a clean source-tree claim.
 
+Application dispatch selects the backend declared in the resolved runner and
+requires its matching host capability. The local path requires a separate
+identity, digest and canonical executable on a read-only mount for a locked
+program. The container path requires an exact runtime configuration and a
+verified container plan. Its executor owns the resource bounds, cancellation and
+cleanup. Container environment and secret bindings remain unavailable in this
+path. Missing or mismatched capabilities fail before launch.
+
 ## Environment and secrets
 
 Clear ambient environment; provide an operator-authorized host PATH and explicitly declared inputs, not a hardcoded Unix PATH on all systems. Resolve secret references through an explicit provider. Redact retained outputs and structured errors with bounded behavior, but do not claim redaction stops a malicious authorized process exfiltrating secrets. Avoid giving untrusted workers secrets at all. Logging, plans, reports and test fixtures must not include production credentials.

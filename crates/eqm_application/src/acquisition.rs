@@ -6,15 +6,144 @@
 //! not authorized.
 
 use crate::host_execution::LocalHostPolicy;
-use eqm_domain::Sha256Digest;
+use eqm_domain::{RunnerBackend, RunnerLimits, Sha256Digest};
 use eqm_protocol::AcquisitionPreviewDto;
 use eqm_runner::{
-    CancellationToken, EvidenceWriteError, EvidenceWriteOutcome,
-    persist_evidence_result_cancellable,
+    CancellationToken, ContainerAuthority, ContainerError, ContainerPlan, EvidenceWriteError,
+    EvidenceWriteOutcome, ExecutionReport, InvocationBindings, LocalExecutionContext,
+    LocalExecutionError, LockedLocalProgram, ResolvedProgram, ResolvedRunner,
+    execute_local_process, execute_locked_local_process, persist_evidence_result_cancellable,
+    prepare_container_execution,
 };
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
+
+/// Independently qualified execution for an exact container runtime configuration.
+pub trait ContainerExecutor {
+    /// Identifies the effective, independently qualified runtime configuration.
+    fn configuration_digest(&self) -> Sha256Digest;
+
+    /// Runs the verified plan with its resource bounds and owns complete shutdown.
+    fn execute(
+        &self,
+        plan: &ContainerPlan,
+        limits: RunnerLimits,
+        cancellation: &CancellationToken,
+    ) -> Result<ExecutionReport, AcquisitionError>;
+}
+
+/// Operator-provided execution capability for one approved invocation.
+pub enum AcquisitionBackend<'a> {
+    /// Bounded local execution with an optional independent locked-program grant.
+    Local {
+        /// Reviewed local execution inputs.
+        context: &'a LocalExecutionContext,
+        /// Approved locked executable, when supported by the host.
+        locked_program: Option<&'a LockedLocalProgram>,
+    },
+    /// An independently qualified container runtime and its exact authority.
+    Container {
+        /// Image, guarantees and materialized source and output roots.
+        authority: &'a ContainerAuthority,
+        /// Configured host executor.
+        executor: &'a dyn ContainerExecutor,
+        /// Host-owned cancellation token.
+        cancellation: &'a CancellationToken,
+    },
+}
+
+/// Failure to dispatch or execute an approved invocation.
+#[derive(Debug)]
+pub enum BackendExecutionError {
+    /// The selected host has no matching execution capability.
+    Unavailable,
+    /// Container plan admission rejected the invocation.
+    ContainerPlan(ContainerError),
+    /// Local execution rejected or failed the invocation.
+    Local(LocalExecutionError),
+    /// The configured container executor failed the invocation.
+    Container(AcquisitionError),
+}
+
+impl Display for BackendExecutionError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("approved acquisition backend is unavailable"),
+            Self::ContainerPlan(error) => write!(f, "container admission failed: {error}"),
+            Self::Local(error) => write!(f, "local execution failed: {error}"),
+            Self::Container(error) => write!(f, "container execution failed: {error}"),
+        }
+    }
+}
+
+impl Error for BackendExecutionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Unavailable => None,
+            Self::ContainerPlan(error) => Some(error),
+            Self::Local(error) => Some(error),
+            Self::Container(error) => Some(error),
+        }
+    }
+}
+
+/// Dispatches an already approved runner using only the matching capability.
+pub fn dispatch_acquisition(
+    runner: &ResolvedRunner,
+    bindings: &InvocationBindings,
+    backend: AcquisitionBackend<'_>,
+) -> Result<ExecutionReport, BackendExecutionError> {
+    let definition = runner.definition();
+    match (definition.backend(), backend) {
+        (
+            RunnerBackend::Local,
+            AcquisitionBackend::Local {
+                context,
+                locked_program,
+            },
+        ) => {
+            if !crate::host_execution::supports_native_local(definition)
+                || !runner.approved_guarantees().is_empty()
+            {
+                return Err(BackendExecutionError::Unavailable);
+            }
+            match runner.program() {
+                ResolvedProgram::Repository { .. } => {
+                    execute_local_process(runner, bindings, context)
+                }
+                ResolvedProgram::Locked { .. } => execute_locked_local_process(
+                    runner,
+                    bindings,
+                    context,
+                    locked_program.ok_or(BackendExecutionError::Unavailable)?,
+                ),
+            }
+            .map_err(BackendExecutionError::Local)
+        }
+        (
+            RunnerBackend::Container,
+            AcquisitionBackend::Container {
+                authority,
+                executor,
+                cancellation,
+            },
+        ) => {
+            if executor.configuration_digest() != authority.runtime_configuration_digest
+                || !definition.environment().is_empty()
+                || !definition.secrets().is_empty()
+            {
+                return Err(BackendExecutionError::Unavailable);
+            }
+            let plan = prepare_container_execution(runner, bindings, authority)
+                .map_err(BackendExecutionError::ContainerPlan)?;
+            executor
+                .execute(&plan, definition.limits(), cancellation)
+                .map_err(BackendExecutionError::Container)
+        }
+        _ => Err(BackendExecutionError::Unavailable),
+    }
+}
 
 /// Publishes validated acquisition evidence under the invocation's lifecycle.
 /// Returns `None` if cancellation won before publication.

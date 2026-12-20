@@ -78,6 +78,38 @@ pub fn execute_local_process(
     bindings: &InvocationBindings,
     context: &LocalExecutionContext,
 ) -> Result<ExecutionReport, LocalExecutionError> {
+    execute_local(runner, bindings, context, None)
+}
+
+/// Independently selected bytes for one immutable local program.
+pub struct LockedLocalProgram {
+    /// Exact identity selected by the operator.
+    pub identity: eqm_domain::RepositoryIdentity,
+    /// Exact digest selected by the operator.
+    pub digest: Sha256Digest,
+    /// Canonical executable path on a read-only mount.
+    pub path: PathBuf,
+}
+
+/// Executes a local runner using an independently approved immutable executable.
+pub fn execute_locked_local_process(
+    runner: &ResolvedRunner,
+    bindings: &InvocationBindings,
+    context: &LocalExecutionContext,
+    program: &LockedLocalProgram,
+) -> Result<ExecutionReport, LocalExecutionError> {
+    if !matches!(runner.program(), ResolvedProgram::Locked { .. }) {
+        return Err(LocalExecutionError::ProgramUnavailable);
+    }
+    execute_local(runner, bindings, context, Some(program))
+}
+
+fn execute_local(
+    runner: &ResolvedRunner,
+    bindings: &InvocationBindings,
+    context: &LocalExecutionContext,
+    locked: Option<&LockedLocalProgram>,
+) -> Result<ExecutionReport, LocalExecutionError> {
     if runner.definition().backend() != RunnerBackend::Local {
         return Err(LocalExecutionError::WrongBackend);
     }
@@ -104,7 +136,12 @@ pub fn execute_local_process(
             }
             program
         }
-        ResolvedProgram::Locked { .. } => return Err(LocalExecutionError::ProgramUnavailable),
+        ResolvedProgram::Locked { resolved, digest } => {
+            let approved = locked
+                .filter(|value| &value.identity == resolved && &value.digest == digest)
+                .ok_or(LocalExecutionError::ProgramUnavailable)?;
+            immutable_program(approved)?
+        }
     };
     let cwd = match runner.definition().cwd() {
         WorkingDirectoryTemplate::TargetRoot => target_root,
@@ -181,6 +218,32 @@ pub fn execute_local_process(
         stderr: retain(&process.stderr),
         output_truncated: outcome == ExecutionOutcome::OutputLimitExceeded,
     })
+}
+
+fn immutable_program(approved: &LockedLocalProgram) -> Result<PathBuf, LocalExecutionError> {
+    use eqm_manifest::confined::{ConfinedFile, directory_mount_is_read_only};
+
+    let unavailable = LocalExecutionError::ProgramUnavailable;
+    let parent = approved.path.parent().ok_or(unavailable)?;
+    let name = approved.path.file_name().ok_or(unavailable)?;
+    if !approved.path.is_absolute()
+        || approved.path.canonicalize().ok().as_ref() != Some(&approved.path)
+        || !directory_mount_is_read_only(parent).map_err(|_| unavailable)?
+    {
+        return Err(unavailable);
+    }
+    let file = ConfinedFile::open(parent, Path::new(name)).map_err(|_| unavailable)?;
+    if !file.is_executable() || !file.mount_is_read_only().map_err(|_| unavailable)? {
+        return Err(unavailable);
+    }
+    let mut remaining = eqm_domain::MAX_RAW_EVIDENCE_BYTES;
+    let bytes = file
+        .read(eqm_domain::MAX_RAW_EVIDENCE_BYTES, &mut remaining)
+        .map_err(|_| unavailable)?;
+    if Sha256Digest::hash_content(&bytes) != approved.digest {
+        return Err(LocalExecutionError::ProgramDigestMismatch);
+    }
+    Ok(approved.path.clone())
 }
 
 fn confined_existing(path: &Path, root: &Path) -> Result<PathBuf, LocalExecutionError> {

@@ -116,6 +116,7 @@ fn prepare_container_plan(
         return Err(ContainerError::ImageNotAuthorized);
     }
     let mut guarantees = runner.definition().guarantees().clone();
+    guarantees.extend(runner.approved_guarantees().iter().copied());
     guarantees.extend([
         RunnerGuarantee::ReadOnlySource,
         RunnerGuarantee::IsolatedProcess,
