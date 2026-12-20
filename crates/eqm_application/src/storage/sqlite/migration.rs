@@ -255,6 +255,7 @@ mod tests {
             // material remain in the normal WAL recording path.
             writer.index.connection.execute_batch(
                 "BEGIN IMMEDIATE;
+                 DROP TABLE main.decision_archives;
                  DROP TABLE main.acquisition_terminals;
                  DROP TABLE main.acquisition_publications;
                  DROP TABLE main.acquisition_invocations;
@@ -296,6 +297,49 @@ mod tests {
             trust_configuration: TrustConfigurationDigest::hash_content(b"migration fixture trust"),
             evaluated_at: "2026-01-01T00:00:00Z".parse()?,
         })
+    }
+
+    #[test]
+    fn v7_migration_keeps_existing_history_and_admits_decision_archives()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = Fixture::new()?;
+        let writer = StoreEvidenceIndex::open(&fixture.store)?;
+        writer.index.connection.execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO main.acquisition_plans VALUES ('plan.fixture', zeroblob(32));
+             DROP TABLE main.decision_archives;
+             PRAGMA main.user_version = 7;
+             COMMIT;",
+        )?;
+        drop(writer);
+        assert!(matches!(
+            StoreEvidenceIndex::open(&fixture.store),
+            Err(IndexPublicationError::Schema(
+                IndexSchemaError::MigrationRequired(7)
+            ))
+        ));
+        let migration = prepare_index_migration(&fixture.store, 7, LIMITS)?;
+        let retained = fixture.directory.path().join("v7-recovery-point");
+        let mut backup = File::create_new(&retained)?;
+        backup.write_all(migration.recovery_point().bytes())?;
+        backup.sync_all()?;
+        drop(backup);
+        File::open(fixture.directory.path())?.sync_all()?;
+        migration.commit(RawObjectDigest::hash_content(&fs::read(&retained)?))?;
+        let writer = StoreEvidenceIndex::open(&fixture.store)?;
+        let plan: String = writer.index.connection.query_row(
+            "SELECT plan FROM main.acquisition_plans",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(plan, "plan.fixture");
+        let archives: i64 = writer.index.connection.query_row(
+            "SELECT count(*) FROM main.decision_archives",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(archives, 0);
+        Ok(())
     }
 
     #[test]

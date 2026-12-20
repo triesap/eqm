@@ -8,20 +8,26 @@ use super::participants::{
 };
 use crate::authority::EvaluatorIdentity;
 use crate::storage::sqlite::FrozenEvaluationInputs;
-use eqm_domain::{DigestDomain, EvidenceLineage, FactValue, Sha256Digest, UtcInstantV2};
+use eqm_domain::{
+    DigestDomain, EvidenceLineage, FactValue, RawEvidenceObject, RawObjectDigest, Sha256Digest,
+    UtcInstantV2,
+};
 use eqm_engine::{FinalizedWorkspaceGraph, ObligationKey, ReferenceExpectation};
 use eqm_protocol::{
     CanonicalInstant, CanonicalSet, CheckedSubjectManifestV2, ObligationQueryFiltersV2,
     ObligationViewV2Dto, ObligationsReportV2Dto, WireInt, canonical_member_bytes,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::num::NonZeroUsize;
 
 /// One immutable decision and its exact canonical record.
 pub struct DecisionSnapshot<'a> {
     digest: Sha256Digest,
     bytes: Vec<u8>,
+    originals: BTreeMap<RawObjectDigest, NonZeroUsize>,
     result: AdmittedParticipantConformance<'a>,
 }
 
@@ -42,6 +48,10 @@ impl<'a> DecisionSnapshot<'a> {
     #[must_use]
     pub const fn result(&self) -> &AdmittedParticipantConformance<'a> {
         &self.result
+    }
+
+    pub(crate) const fn originals(&self) -> &BTreeMap<RawObjectDigest, NonZeroUsize> {
+        &self.originals
     }
 }
 
@@ -252,6 +262,25 @@ fn input_projection(
     }))
 }
 
+fn referenced_originals(
+    captured: &FrozenEvaluationInputs,
+) -> Result<BTreeMap<RawObjectDigest, NonZeroUsize>, DecisionSnapshotError> {
+    let verification = captured
+        .verification()
+        .iter()
+        .flat_map(|record| std::iter::once(record.receipt()).chain(record.material()));
+    std::iter::once(captured.subjects())
+        .chain(captured.evidence().iter().map(|item| item.original()))
+        .chain(captured.supporting())
+        .chain(verification)
+        .map(|object: &RawEvidenceObject| {
+            let length =
+                NonZeroUsize::new(object.bytes().len()).ok_or(DecisionSnapshotError::Context)?;
+            Ok((object.digest(), length))
+        })
+        .collect()
+}
+
 fn scope_projection(
     graph: &FinalizedWorkspaceGraph,
     captured: &FrozenEvaluationInputs,
@@ -366,6 +395,7 @@ pub fn evaluate_decision_snapshot<'a>(
     Ok(DecisionSnapshot {
         digest,
         bytes,
+        originals: referenced_originals(captured)?,
         result,
     })
 }

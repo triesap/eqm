@@ -10,6 +10,13 @@ Handle concurrent directory initialization, duplicate installation, transaction 
 
 Store enough immutable manifests/receipts and metadata to rebuild indexes without minting trust or losing conflicts. Validate referenced objects when reopening/replaying. A missing or corrupt object produces a bounded explicit unavailable result, not fabricated history. Use short read snapshots for coherent decisions; avoid long-lived transactions across native test execution.
 
+Local decision publication requires approval of the exact semantic decision.
+Install the canonical decision and input manifests before committing their
+association and the original retention references together. Repeating an
+identical publication yields the same references. An interrupted publication
+may leave installed objects with no visible association. Archive inspection
+reads the original pair within an explicit byte budget.
+
 Native acquisition stores the approved plan digest, campaign, run, selection
 and known cases before dispatch. Each terminal receipt records the exact
 acquisition outcome. Publication intent retains the proposed result digest

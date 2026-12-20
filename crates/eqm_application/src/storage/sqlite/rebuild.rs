@@ -1,5 +1,6 @@
 //! Exact, bounded recovery manifests for the local discoverability index.
 
+use super::decisions::validate_decision_pair;
 use super::history::validate_recorded_history;
 use super::leases::EpochMark;
 use super::publication::check_current_database;
@@ -29,6 +30,8 @@ const FORMAT: &[u8] = b"EQM-INDEX-RECOVERY\0\x01";
 const FORMAT_INDEX_VERSION: i32 = EVIDENCE_INDEX_VERSION;
 const PRE_RECEIPT_FORMAT_INDEX_VERSION: i32 = 6;
 const PRE_RECEIPT_TABLE_COUNT: usize = 16;
+const PRE_DECISION_FORMAT_INDEX_VERSION: i32 = 7;
+const PRE_DECISION_TABLE_COUNT: usize = 19;
 
 /// Explicit bounds for one complete capture or reconstruction.
 #[derive(Clone, Copy, Debug)]
@@ -181,7 +184,9 @@ const EXECUTION_ATTEMPTS: usize = 3;
 const COMMITTED_EVIDENCE: usize = 4;
 const EVIDENCE_COORDINATES: usize = 13;
 const STORAGE_LEASES: usize = 14;
+const ARCHIVE_ORIGINALS: usize = 15;
 const ACQUISITION_TERMINALS: usize = 18;
+const DECISION_ARCHIVES: usize = 19;
 
 #[rustfmt::skip]
 const TABLES: &[Table] = &[
@@ -204,7 +209,17 @@ const TABLES: &[Table] = &[
     table!("acquisition_invocations", "plan,campaign,run,selection,expected_cases", "plan,campaign,run", "?,?,?,?,?", b"ttttb"),
     table!("acquisition_publications", "plan,campaign,run,evidence_digest", "plan,campaign,run", "?,?,?,?", b"tttb"),
     table!("acquisition_terminals", "plan,campaign,run,reason,evidence_digest", "plan,campaign,run", "?,?,?,?,?", b"tttib"),
+    table!("decision_archives", "decision,decision_raw,inputs_raw", "decision", "?,?,?", b"bbb"),
 ];
+
+fn format_tables(version: i32) -> RebuildResult<&'static [Table]> {
+    match version {
+        FORMAT_INDEX_VERSION => Ok(TABLES),
+        PRE_DECISION_FORMAT_INDEX_VERSION => Ok(&TABLES[..PRE_DECISION_TABLE_COUNT]),
+        PRE_RECEIPT_FORMAT_INDEX_VERSION => Ok(&TABLES[..PRE_RECEIPT_TABLE_COUNT]),
+        _ => Err(IndexRebuildError::InvalidManifest),
+    }
+}
 
 fn take_entry(remaining: &mut usize) -> RebuildResult<()> {
     *remaining = remaining
@@ -318,11 +333,7 @@ fn visit_rows(
     if read_prefix(&mut bytes, FORMAT.len())? != FORMAT {
         return Err(IndexRebuildError::InvalidManifest);
     }
-    let tables = match i32::from_be_bytes(read_array(&mut bytes)?) {
-        FORMAT_INDEX_VERSION => TABLES,
-        PRE_RECEIPT_FORMAT_INDEX_VERSION => &TABLES[..PRE_RECEIPT_TABLE_COUNT],
-        _ => return Err(IndexRebuildError::InvalidManifest),
-    };
+    let tables = format_tables(i32::from_be_bytes(read_array(&mut bytes)?))?;
     let mut remaining = limits.rows.get();
     let mut fields = Vec::new();
     for (index, table) in tables.iter().enumerate() {
@@ -397,6 +408,8 @@ fn validate_originals(
     let mut raw = BTreeMap::new();
     let mut semantic = BTreeMap::new();
     let mut published = BTreeSet::new();
+    let mut decisions = BTreeMap::new();
+    let mut archive_links = BTreeMap::<_, BTreeSet<_>>::new();
     let mut remaining_bytes = limits.original_bytes.get();
     visit_rows(manifest, limits, |index, fields| {
         if index == RAW_OBJECTS {
@@ -424,6 +437,21 @@ fn validate_originals(
             }
         } else if index == ACQUISITION_TERMINALS && fields[3].as_i64()? == 1 {
             published.insert(stored_digest(fields[4])?);
+        } else if index == ARCHIVE_ORIGINALS {
+            archive_links
+                .entry(stored_digest(fields[0])?)
+                .or_default()
+                .insert(stored_digest(fields[1])?);
+        } else if index == DECISION_ARCHIVES {
+            let decision = stored_digest(fields[0])?;
+            let raw_digest = stored_digest(fields[1])?;
+            let inputs = stored_digest(fields[2])?;
+            if !raw.contains_key(&raw_digest)
+                || !raw.contains_key(&inputs)
+                || decisions.insert(raw_digest, (decision, inputs)).is_some()
+            {
+                return Err(IndexRebuildError::InvalidManifest);
+            }
         }
         Ok(())
     })?;
@@ -437,6 +465,16 @@ fn validate_originals(
                     error: Some(error),
                 }
             })?;
+        if let Some(&(decision, inputs)) = decisions.get(&digest) {
+            let backing = validate_decision_pair(decision, original.bytes(), inputs)
+                .map_err(|_| invalid_original(digest))?;
+            let links = archive_links
+                .get(&decision)
+                .ok_or(IndexRebuildError::InvalidManifest)?;
+            if !backing.is_subset(links) {
+                return Err(IndexRebuildError::InvalidManifest);
+            }
+        }
         if let Some(expected) = semantic.get(&digest) {
             let checked = CheckedEvidenceResultV2::from_bytes(original.bytes())
                 .map_err(|_| invalid_original(digest))?;
@@ -713,19 +751,15 @@ impl StoreEvidenceIndex<'_> {
             }
         }
         replay_rows(&transaction, manifest, limits)?;
-        // Verify the exact original encoding, including retained version-six manifests.
+        // Verify the exact original encoding, including retained older formats.
         let version = i32::from_be_bytes(read_array(&mut &manifest[FORMAT.len()..])?);
-        let canonical = if version == PRE_RECEIPT_FORMAT_INDEX_VERSION {
-            encode_projection(
-                &transaction,
-                EVIDENCE_INDEX_VERSION,
-                version,
-                &TABLES[..PRE_RECEIPT_TABLE_COUNT],
-                limits,
-            )?
-        } else {
-            encode(&transaction, limits)?
-        };
+        let canonical = encode_projection(
+            &transaction,
+            EVIDENCE_INDEX_VERSION,
+            version,
+            format_tables(version)?,
+            limits,
+        )?;
         if canonical != manifest {
             return Err(IndexRebuildError::InvalidManifest);
         }
@@ -771,25 +805,34 @@ mod tests {
              INSERT INTO main.campaign_runs VALUES ('plan.fixture', 'campaign.fixture', 'run');
              INSERT INTO main.worker_receipts VALUES ('plan.fixture', 'campaign.fixture', 'run', 2);",
         )?;
-        let bytes = encode_projection(
-            &original.connection,
-            6,
-            6,
-            &TABLES[..PRE_RECEIPT_TABLE_COUNT],
-            limits(),
-        )?;
-        let directory = tempfile::tempdir()?;
-        let root = directory.path().canonicalize()?;
-        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
-        let mut writer = StoreEvidenceIndex::open(&store)?;
-        writer.rebuild_from_manifest(&bytes, RawObjectDigest::hash_content(&bytes), limits())?;
-        let history = writer.campaign_history(&PlanId::new("plan.fixture")?)?;
-        let run = &history[0].runs()[0];
-        assert_eq!(
-            run.state(),
-            super::super::RunState::Terminal(crate::AcquisitionOutcome::Failed)
-        );
-        assert!(run.invocation().is_none());
+        for version in [
+            PRE_RECEIPT_FORMAT_INDEX_VERSION,
+            PRE_DECISION_FORMAT_INDEX_VERSION,
+        ] {
+            let bytes = encode_projection(
+                &original.connection,
+                version,
+                version,
+                format_tables(version)?,
+                limits(),
+            )?;
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+            let mut writer = StoreEvidenceIndex::open(&store)?;
+            writer.rebuild_from_manifest(
+                &bytes,
+                RawObjectDigest::hash_content(&bytes),
+                limits(),
+            )?;
+            let history = writer.campaign_history(&PlanId::new("plan.fixture")?)?;
+            let run = &history[0].runs()[0];
+            assert_eq!(
+                run.state(),
+                super::super::RunState::Terminal(crate::AcquisitionOutcome::Failed)
+            );
+            assert!(run.invocation().is_none());
+        }
         Ok(())
     }
 

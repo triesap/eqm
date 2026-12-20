@@ -663,8 +663,20 @@ fn retained_recovery_point_rebuilds_a_deleted_fixture_index() -> Result<(), Box<
 
     // The final archive row must resolve even when every prior insert works.
     let mut invalid_reference = bytes.clone();
-    // The archive relation and three empty acquisition relations end in zero.
-    let archive_raw_offset = invalid_reference.len() - 36;
+    let archive_row = [
+        &32_u32.to_be_bytes()[..],
+        archive.as_bytes(),
+        &32_u32.to_be_bytes()[..],
+        material_digest.as_bytes(),
+    ]
+    .concat();
+    let mut matches = bytes
+        .windows(archive_row.len())
+        .enumerate()
+        .filter(|(_, row)| *row == archive_row);
+    let (offset, _) = matches.next().ok_or("encoded archive row")?;
+    assert!(matches.next().is_none());
+    let archive_raw_offset = offset + archive_row.len() - 32;
     let archive_raw = &mut invalid_reference[archive_raw_offset..][..32];
     assert_eq!(archive_raw, material_digest.as_bytes());
     archive_raw.fill(0);
@@ -766,6 +778,7 @@ fn v5_evidence_coordinates_match_after_migration_and_restore() -> Result<(), Box
     let fixture_database = Connection::open(index_path(&root))?;
     fixture_database.execute_batch(
         "BEGIN IMMEDIATE;
+         DROP TABLE main.decision_archives;
          DROP TABLE main.acquisition_terminals;
          DROP TABLE main.acquisition_publications;
          DROP TABLE main.acquisition_invocations;

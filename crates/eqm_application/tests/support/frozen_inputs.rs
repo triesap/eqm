@@ -5,9 +5,10 @@ use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
     open_read_only_store,
     sqlite::{
-        FreezeEvaluationError, FreezeEvaluationRequest, FrozenEvaluationInputs,
-        FrozenSupportingInput, FrozenVerificationInput, ReadOnlyEvidenceIndex, StoreEvidenceIndex,
-        SupportingRecordError, SupportingRecordExpectation,
+        DecisionArchiveError, FreezeEvaluationError, FreezeEvaluationRequest,
+        FrozenEvaluationInputs, FrozenSupportingInput, FrozenVerificationInput,
+        ReadOnlyEvidenceIndex, StoreEvidenceIndex, SupportingRecordError,
+        SupportingRecordExpectation,
     },
     stage_evidence_object,
 };
@@ -880,6 +881,22 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         frozen.verification()[0].receipt(),
         later.verification()[0].receipt()
     );
+    assert!(matches!(
+        writer.archive_decision(retry_snapshot.digest(), &original_snapshot),
+        Err(DecisionArchiveError::Approval)
+    ));
+    let archived = writer.archive_decision(original_snapshot.digest(), &original_snapshot)?;
+    assert_eq!(archived.decision(), original_snapshot.digest());
+    assert_eq!(
+        archived.decision_original(),
+        eqm_domain::RawObjectDigest::hash_content(original_snapshot.bytes()).as_digest()
+    );
+    assert_eq!(
+        writer.archive_decision(original_snapshot.digest(), &original_snapshot)?,
+        archived
+    );
+    assert!(writer.is_archive_protected(frozen.subjects().digest().as_digest())?);
+    assert!(writer.is_archive_protected(receipt.as_digest())?);
     drop(writer);
     let read_only = open_read_only_store(StoreLocation::Development {
         repository: &repository,
@@ -893,6 +910,29 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         inspected.verification()[0].receipt(),
         later.verification()[0].receipt()
     );
+    let budget = NonZeroUsize::new(2 * eqm_domain::MAX_RAW_EVIDENCE_BYTES).ok_or("read budget")?;
+    assert!(
+        reader
+            .read_decision_archive(retry_snapshot.digest(), budget)?
+            .is_none()
+    );
+    assert!(matches!(
+        reader.read_decision_archive(original_snapshot.digest(), NonZeroUsize::MIN),
+        Err(DecisionArchiveError::Limit)
+    ));
+    let opened = reader
+        .read_decision_archive(original_snapshot.digest(), budget)?
+        .ok_or("archived decision")?;
+    assert_eq!(opened.reference(), archived);
+    assert_eq!(opened.decision().bytes(), original_snapshot.bytes());
+    assert_eq!(
+        opened.inputs().digest().as_digest(),
+        archived.input_original()
+    );
+    let archived_inputs: serde_json::Value = serde_json::from_slice(opened.inputs().bytes())?;
+    assert!(archived_inputs.get("outcome").is_none());
+    assert_eq!(archived_inputs["scope"], record["scope"]);
+    assert_eq!(archived_inputs["inputs"], record["inputs"]);
     drop(reader);
     let mut writer = StoreEvidenceIndex::open(&store)?;
     let runtime_path = repository

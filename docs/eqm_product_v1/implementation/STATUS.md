@@ -413,7 +413,10 @@ full frozen references, and structured reasons. See the [S135 report](reports/S1
 S136 qualified non-creating store inspection, indexed read-only queries,
 and coherent read-only input capture. See the [S136 report](reports/S136.md).
 
-There are 136 numbered local acceptances. S137–S211 remain (75 steps). The owner approved the two real product
+S137 qualified explicit local decision archives, crash-safe and idempotent
+publication, and recovery of the exact manifests. See the [S137 report](reports/S137.md).
+
+There are 137 numbered local acceptances. S138–S211 remain (74 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

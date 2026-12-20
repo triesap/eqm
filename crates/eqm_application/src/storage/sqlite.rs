@@ -93,6 +93,16 @@ pub use frozen::{
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
+mod decisions;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use decisions::{ArchivedDecision, DecisionArchiveError, DecisionArchiveReference};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 mod recovery;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
@@ -158,7 +168,7 @@ pub use migration::{IndexMigrationError, PreparedIndexMigration, prepare_index_m
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"EQM1");
 
 /// The current local index version, independent of evidence and result schemas.
-pub const EVIDENCE_INDEX_VERSION: i32 = 7;
+pub const EVIDENCE_INDEX_VERSION: i32 = 8;
 
 // Keep each statement exact. Reopen checks it against SQLite's stored shape,
 // including constraints, before handing the connection to index operations.
@@ -217,6 +227,9 @@ const V1_TABLES: [(&str, &str); 5] = [
 /// later operation.
 macro_rules! append_only_history {
     ($table:literal, $key:literal) => {
+        append_only_history!($table, $key, "recorded campaign history is immutable")
+    };
+    ($table:literal, $key:literal, $reason:literal) => {
         (
             (
                 "trigger",
@@ -226,7 +239,9 @@ macro_rules! append_only_history {
                     $table,
                     "_rejects_replacement\nBEFORE INSERT ON ",
                     $table,
-                    "\nBEGIN\n    SELECT RAISE(ABORT, 'recorded campaign history is immutable')\n    WHERE EXISTS (SELECT 1 FROM ",
+                    "\nBEGIN\n    SELECT RAISE(ABORT, '",
+                    $reason,
+                    "')\n    WHERE EXISTS (SELECT 1 FROM ",
                     $table,
                     " WHERE ",
                     $key,
@@ -241,7 +256,9 @@ macro_rules! append_only_history {
                     $table,
                     "_rejects_update\nBEFORE UPDATE ON ",
                     $table,
-                    "\nBEGIN\n    SELECT RAISE(ABORT, 'recorded campaign history is immutable');\nEND"
+                    "\nBEGIN\n    SELECT RAISE(ABORT, '",
+                    $reason,
+                    "');\nEND"
                 ),
             ),
             (
@@ -252,7 +269,9 @@ macro_rules! append_only_history {
                     $table,
                     "_rejects_delete\nBEFORE DELETE ON ",
                     $table,
-                    "\nBEGIN\n    SELECT RAISE(ABORT, 'recorded campaign history is immutable');\nEND"
+                    "\nBEGIN\n    SELECT RAISE(ABORT, '",
+                    $reason,
+                    "');\nEND"
                 ),
             ),
         )
@@ -672,6 +691,29 @@ ON execution_attempts (subject, id)",
             );
             objects.extend([key.0, key.1, key.2]);
             Some(objects)
+        }
+        8 => {
+            let key = append_only_history!(
+                "decision_archives",
+                "decision = NEW.decision",
+                "recorded decision archives are immutable"
+            );
+            Some(vec![
+                (
+                    "table",
+                    "decision_archives",
+                    "CREATE TABLE decision_archives (
+    decision BLOB PRIMARY KEY CHECK (length(decision) = 32),
+    decision_raw BLOB NOT NULL,
+    inputs_raw BLOB NOT NULL,
+    FOREIGN KEY (decision, decision_raw) REFERENCES archive_originals (archive_digest, raw_digest),
+    FOREIGN KEY (decision, inputs_raw) REFERENCES archive_originals (archive_digest, raw_digest)
+) STRICT, WITHOUT ROWID",
+                ),
+                key.0,
+                key.1,
+                key.2,
+            ])
         }
         _ => None,
     }
