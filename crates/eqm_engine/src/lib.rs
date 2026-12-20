@@ -92,7 +92,7 @@ pub use matrix::{
 };
 pub use monotonicity::{
     MonotonicChange, MonotonicityError, ProtectedPolicyInput, ProtectedRequirement,
-    enforce_monotonic_policy,
+    ProtectedScopeIssue, compare_protected_scope, enforce_monotonic_policy,
 };
 pub use obligations::{
     Obligation, ObligationDerivation, ObligationError, ObligationKey, ObligationStrength,

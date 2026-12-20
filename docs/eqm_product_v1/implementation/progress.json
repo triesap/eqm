@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S118",
+ "next_step": "S119",
  "implementation": "in_progress",
- "local_verification": "S117 accepted. Native macOS arm64 pinned baseline loading and release ingress, full standard gate and independent review passed. 117 numbered steps accepted.",
+ "local_verification": "S118 accepted. Native macOS arm64 protected scope and transition qualification, full standard gate and independent review passed. 118 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2665,7 +2665,7 @@
   {
    "id": "S117",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "c226cbcca3816d6952cad4ce3d72ef9383849b93",
    "report": "implementation/reports/S117.md",
    "verification": ["exact baseline and evidence association controls passed, including separate consuming release contexts", "CLI refused a candidate-matched provider with a mismatched operator pin before evidence ingress", "owning suites, full workspace standard gate and independent source and evidence review passed"],
    "baseline_exceptions": [],
@@ -2673,11 +2673,12 @@
   },
   {
    "id": "S118",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S118.md",
+   "verification": ["four native protected scope and transition controls passed", "existing runner deadline and cancellation test passed in isolation and in the final standard rerun", "owning suites, full standard gate and independent source and evidence review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S119",
@@ -3747,7 +3748,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S117 accepted. S118 pending.",
+ "planning_status": "DEV-037 product scope approved. S118 accepted. S119 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3845,10 +3846,10 @@
    "first_step": "S116",
    "last_step": "S131",
    "status": "in_progress",
-   "completed_steps": 2,
+   "completed_steps": 3,
    "total_steps": 16,
-   "accepted_steps": 2,
-   "next_step": "S118"
+   "accepted_steps": 3,
+   "next_step": "S119"
   },
   {
    "id": "EQM-P09",
@@ -4121,7 +4122,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S118",
+ "next_checkpoint": "S119",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5225,7 +5226,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S118",
+ "first_unfinished_original_step": "S119",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

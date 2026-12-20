@@ -9,6 +9,7 @@
 //! command, reselects a latest revision, reloads files, reads the clock, or
 //! executes a runner. Host verification stays a separate capability port.
 
+use crate::authority::{AppliedAuthorityTransition, VerifiedBaseline};
 use crate::{AuthorityError, AuthorityProvider, AuthorityRequest, PreparedExpectedSelections};
 use eqm_domain::{
     DimensionId, PolicyId, ProfileId, RequirementScenarioBindings, Revision, Sha256Digest,
@@ -119,7 +120,12 @@ pub fn prepare_protected_obligations<'a>(
         ))?
         .load_authority(&request)
         .map_err(ProtectedPreparationError::Authority)?;
-    let (mut prepared, expected, material) = authority
+    let VerifiedBaseline {
+        mut prepared,
+        expected,
+        material,
+        transition,
+    } = authority
         .verify(request)
         .map_err(ProtectedPreparationError::Authority)?;
     if candidate.graph() != material.graph.graph() {
@@ -138,6 +144,7 @@ pub fn prepare_protected_obligations<'a>(
         return Err(ProtectedPreparationError::CandidateSelectionMismatch);
     }
     prepared.protected_expected_selections = Some(expected);
+    prepared.applied_transition = transition;
     prepared.protected_authority_verified = true;
     Ok(prepared)
 }
@@ -159,9 +166,16 @@ pub struct PreparedObligations<'a> {
     universe: RequiredUniverse,
     pub(crate) protected_authority_verified: bool,
     pub(crate) protected_expected_selections: Option<PreparedExpectedSelections>,
+    applied_transition: Option<AppliedAuthorityTransition>,
 }
 
 impl<'a> PreparedObligations<'a> {
+    /// Returns the independently approved transition and its retained scope issues.
+    #[must_use]
+    pub const fn applied_transition(&self) -> Option<&AppliedAuthorityTransition> {
+        self.applied_transition.as_ref()
+    }
+
     /// Returns the exact selected policy and profiles.
     #[must_use]
     pub const fn selection(&self) -> &SelectedPolicyProfiles<'a> {
@@ -816,6 +830,7 @@ pub fn prepare_obligations_with_scope_bindings<'a>(
     Ok(PreparedObligations {
         protected_authority_verified: false,
         protected_expected_selections: None,
+        applied_transition: None,
         selection,
         applicability,
         derivation,

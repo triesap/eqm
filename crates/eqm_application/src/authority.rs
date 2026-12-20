@@ -6,8 +6,10 @@
 //! the capability receives an explicit error.
 
 mod baseline;
+mod transition;
 
 pub use baseline::{BaselineMaterial, project_baseline_expectations};
+pub use transition::{AppliedAuthorityTransition, ApprovedAuthorityTransition};
 
 use crate::{PreparedExpectedSelections, PreparedObligations};
 use eqm_domain::{
@@ -15,7 +17,7 @@ use eqm_domain::{
     PolicySelectionDigest, ProducerRef, RequirementScenarioBindingsDigest, Sha256Digest,
     TrustConfigurationDigest,
 };
-use eqm_engine::{AuthorityOrigin, EvaluationMode, VerificationDimension};
+use eqm_engine::{AuthorityOrigin, EvaluationMode, VerificationDimension, compare_protected_scope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -248,6 +250,14 @@ impl ProtectedAuthorityConfiguration {
 pub struct ProtectedAuthority<'a> {
     configuration: ProtectedAuthorityConfiguration,
     material: BaselineMaterial<'a>,
+    transition: Option<ApprovedAuthorityTransition<'a>>,
+}
+
+pub(crate) struct VerifiedBaseline<'a> {
+    pub(crate) prepared: PreparedObligations<'a>,
+    pub(crate) expected: PreparedExpectedSelections,
+    pub(crate) material: BaselineMaterial<'a>,
+    pub(crate) transition: Option<AppliedAuthorityTransition>,
 }
 
 impl<'a> ProtectedAuthority<'a> {
@@ -260,35 +270,68 @@ impl<'a> ProtectedAuthority<'a> {
         Self {
             configuration,
             material,
+            transition: None,
         }
+    }
+
+    /// Adds a transition supplied by the same protected operator capability.
+    #[must_use]
+    pub fn with_transition(mut self, transition: ApprovedAuthorityTransition<'a>) -> Self {
+        self.transition = Some(transition);
+        self
     }
 
     pub(crate) fn verify(
         self,
         request: AuthorityRequest,
-    ) -> Result<
-        (
-            PreparedObligations<'a>,
-            PreparedExpectedSelections,
-            BaselineMaterial<'a>,
-        ),
-        AuthorityError,
-    > {
-        if !self.configuration.matches_request(request) {
+    ) -> Result<VerifiedBaseline<'a>, AuthorityError> {
+        let current = verify_baseline(request, &self.configuration, self.material)?;
+        let Some(transition) = self.transition else {
+            return Ok(current);
+        };
+        if transition.predecessor != self.configuration
+            || transition.successor == self.configuration
+        {
             return Err(AuthorityError::Invalid);
         }
-        let (prepared, expected, projection) =
-            baseline::prepare_baseline(request, self.configuration.origin(), &self.material)?;
-        if &projection != self.configuration.baseline() {
-            return Err(AuthorityError::Invalid);
-        }
-        if request.release_context().is_some() {
-            let (prepared, expected) =
-                baseline::prepare_material(request, self.configuration.origin(), &self.material)?;
-            return Ok((prepared, expected, self.material));
-        }
-        Ok((prepared, expected, self.material))
+        let mut successor = verify_baseline(request, &transition.successor, transition.material)?;
+        let issues =
+            compare_protected_scope(current.expected.universe(), successor.expected.universe())
+                .map_err(|_| AuthorityError::Invalid)?;
+        successor.transition = Some(AppliedAuthorityTransition {
+            revision: transition.revision,
+            predecessor: self.configuration,
+            successor: transition.successor,
+            issues,
+        });
+        Ok(successor)
     }
+}
+
+fn verify_baseline<'a>(
+    request: AuthorityRequest,
+    configuration: &ProtectedAuthorityConfiguration,
+    material: BaselineMaterial<'a>,
+) -> Result<VerifiedBaseline<'a>, AuthorityError> {
+    if !configuration.matches_request(request) {
+        return Err(AuthorityError::Invalid);
+    }
+    let (prepared, expected, projection) =
+        baseline::prepare_baseline(request, configuration.origin(), &material)?;
+    if &projection != configuration.baseline() {
+        return Err(AuthorityError::Invalid);
+    }
+    let (prepared, expected) = if request.release_context().is_some() {
+        baseline::prepare_material(request, configuration.origin(), &material)?
+    } else {
+        (prepared, expected)
+    };
+    Ok(VerifiedBaseline {
+        prepared,
+        expected,
+        material,
+        transition: None,
+    })
 }
 
 /// Narrow provider of protected, already-finalized graph authority.
