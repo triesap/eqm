@@ -1,6 +1,6 @@
 //! Operator-pinned signer authorization for exact evidence scopes.
 
-use super::{VerificationError, grouped_members, member};
+use super::{VerificationError, grouped_members, member, text};
 use eqm_domain::{EvidenceScopeSubject, RepositoryIdentity, SelectorText, Sha256Digest};
 use eqm_engine::{CoverageSubjectManifest, VerificationBinding, VerificationObject};
 
@@ -20,6 +20,15 @@ pub enum SignerIdentityKind {
     Email,
     /// Exact workload URI SAN.
     Uri,
+}
+
+impl SignerIdentityKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::Uri => "uri",
+        }
+    }
 }
 
 /// The kind of protected object this signer may attest.
@@ -81,6 +90,17 @@ pub struct SignerAuthorization {
 }
 
 impl SignerAuthorization {
+    /// Identifies the exact issuer and certificate identity independently of grant scope.
+    #[must_use]
+    pub fn credential_digest(&self) -> Sha256Digest {
+        let mut bytes = Vec::new();
+        member(&mut bytes, 0, b"eqm:signer-credential:v1");
+        text(&mut bytes, 1, self.identity_kind.as_str());
+        text(&mut bytes, 2, self.signer.as_str());
+        text(&mut bytes, 3, self.issuer.as_str());
+        Sha256Digest::hash_content(&bytes)
+    }
+
     /// Computes the canonical authorization digest pinned by the operator.
     pub fn digest(&self) -> Result<Sha256Digest, VerificationError> {
         let (scope_kind, members) = match &self.scope {
@@ -92,14 +112,10 @@ impl SignerAuthorization {
             ),
             EvidenceScopeSubject::TargetSet(_) => return Err(VerificationError::InvalidRequest),
         };
-        let kind = match self.identity_kind {
-            SignerIdentityKind::Email => "email",
-            SignerIdentityKind::Uri => "uri",
-        };
         let bytes = serde_json::to_vec(&(
             "eqm:signer-authorization:v1",
             self.signer.as_str(),
-            kind,
+            self.identity_kind.as_str(),
             self.issuer.as_str(),
             self.repository.as_str(),
             self.repository_id.to_string(),

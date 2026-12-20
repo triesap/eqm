@@ -1209,6 +1209,7 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
             original.result().subject(),
             None,
         )?]),
+        eligibility: None,
         producer: "producer://ci/fixture/producer".parse()?,
         required_material: BTreeMap::from([(
             Sha256Digest::hash_content(b"fixture trust root"),

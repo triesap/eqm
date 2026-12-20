@@ -1,17 +1,18 @@
 //! Offline Sigstore certificate-backed bundle backend.
 
+use super::eligibility::revocation_matches;
 use super::{
     AdapterVerification, EvidenceVerifier, SignerIdentityKind, VerificationError,
     VerificationMaterialRole, VerificationRequest,
 };
 use crate::authority::AuthorityProgram;
-use eqm_domain::{MAX_RAW_EVIDENCE_BYTES, SelectorText, Sha256Digest};
+use eqm_domain::{MAX_RAW_EVIDENCE_BYTES, SelectorText, Sha256Digest, UtcInstant};
 use eqm_engine::{VerificationCheck, VerificationDimension};
 use sigstore_verify::crypto::FulcioCiClaims;
 use sigstore_verify::trust_root::TrustedRoot;
 use sigstore_verify::types::{Bundle, HashAlgorithm, SignatureContent};
 use sigstore_verify::{IdentityMatcher, SubjectAltName, VerificationPolicy, Verifier};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 
 /// Offline signature verification with an exact, separately pinned trust root.
@@ -121,6 +122,16 @@ impl SigstoreBundleVerifier {
                 .map_err(|_| SigstoreVerificationError::Identity)?,
             issuer: SelectorText::new(issuer).map_err(|_| SigstoreVerificationError::Issuer)?,
             kind,
+            authenticated_signing_times: result
+                .verified_timestamps()
+                .iter()
+                .map(|time| {
+                    let nanos = time.subsec_nanosecond();
+                    let seconds = time.as_second() - i64::from(nanos < 0);
+                    UtcInstant::from_unix_parts(seconds, nanos.rem_euclid(1_000_000_000) as u32)
+                })
+                .collect::<Result<_, _>>()
+                .map_err(|_| SigstoreVerificationError::Rejected)?,
             ci: result
                 .certificate()
                 .ok_or(SigstoreVerificationError::Rejected)?
@@ -134,6 +145,7 @@ struct VerifiedSigner {
     signer: SelectorText,
     issuer: SelectorText,
     kind: SignerIdentityKind,
+    authenticated_signing_times: BTreeSet<UtcInstant>,
     ci: FulcioCiClaims,
 }
 
@@ -191,10 +203,13 @@ impl EvidenceVerifier for SigstoreEvidenceVerifier {
         &self,
         request: &VerificationRequest<'_>,
     ) -> Result<AdapterVerification, VerificationError> {
-        use VerificationDimension::{Identity, Issuer, Signature, SignerAuthority};
+        use VerificationDimension::{
+            Identity, Issuer, Material, Revocation, Signature, SignerAuthority, TemporalEligibility,
+        };
         let mut observed = AdapterVerification {
             request: request.identity(),
             checks: BTreeMap::new(),
+            authenticated_signing_times: BTreeSet::new(),
             signer: None,
             signer_identity_kind: None,
             issuer: None,
@@ -211,6 +226,7 @@ impl EvidenceVerifier for SigstoreEvidenceVerifier {
         };
         match verify_selected_bundle(request) {
             Ok(signer) => {
+                observed.authenticated_signing_times = signer.authenticated_signing_times;
                 observed.signer = Some(signer.signer);
                 observed.signer_identity_kind = Some(signer.kind);
                 observed.issuer = Some(signer.issuer);
@@ -219,6 +235,39 @@ impl EvidenceVerifier for SigstoreEvidenceVerifier {
                     (Identity, VerificationCheck::Passed),
                     (Issuer, VerificationCheck::Passed),
                 ]);
+                if !observed.authenticated_signing_times.is_empty() {
+                    observed
+                        .checks
+                        .insert(TemporalEligibility, VerificationCheck::Passed);
+                }
+                if let Some(current) = revocation_matches(request) {
+                    let check = if current {
+                        VerificationCheck::Passed
+                    } else {
+                        VerificationCheck::Rejected
+                    };
+                    observed.checks.insert(Revocation, check);
+                    if current
+                        && request.originals().material.values().all(|original| {
+                            matches!(
+                                original.role,
+                                VerificationMaterialRole::TrustRoots
+                                    | VerificationMaterialRole::Bundle
+                                    | VerificationMaterialRole::Revocation
+                            )
+                        })
+                    {
+                        observed.material = Some(
+                            request
+                                .originals()
+                                .material
+                                .iter()
+                                .map(|(digest, original)| (*digest, original.role))
+                                .collect(),
+                        );
+                        observed.checks.insert(Material, VerificationCheck::Passed);
+                    }
+                }
                 if let Some(authorization) = request.signer_authorization() {
                     observed.signer_authorization = Some(authorization.digest()?);
                     let verdict = if authorization.permits(request.binding()) {

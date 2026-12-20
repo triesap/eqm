@@ -6,9 +6,10 @@
 //! not authorized.
 
 use crate::host_execution::LocalHostPolicy;
+use crate::trust::{VerificationMaterialRole, VerificationRequest};
 use eqm_domain::{
-    AdapterDefinition, CampaignId, EvidenceSelector, PlanId, RunId, RunnerBackend, RunnerLimits,
-    Sha256Digest,
+    AdapterDefinition, CampaignId, EvidenceSelector, MAX_RAW_EVIDENCE_BYTES, PlanId, RunId,
+    RunnerBackend, RunnerLimits, Sha256Digest,
 };
 use eqm_manifest::confined::{ConfinedFile, ConfinedReadError, MAX_INGRESS_BATCH_BYTES};
 use eqm_protocol::{AcquisitionPreviewDto, AdapterRequestDto, AdapterResponseDto};
@@ -25,6 +26,143 @@ use eqm_runner::{
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
+use std::time::Instant;
+
+/// Operator-selected time and cancellation limits for material acquisition.
+#[derive(Clone, Copy)]
+pub struct MaterialAcquisitionLimits<'a> {
+    /// Monotonic deadline for the complete retrieval.
+    pub deadline: Instant,
+    /// Operation cancellation passed into the authorized transport.
+    pub cancellation: &'a CancellationToken,
+}
+
+impl MaterialAcquisitionLimits<'_> {
+    /// Rejects work after cancellation or the deadline.
+    pub fn check(self) -> Result<(), MaterialAcquisitionError> {
+        if self.cancellation.is_cancelled() {
+            return Err(MaterialAcquisitionError::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(MaterialAcquisitionError::Deadline);
+        }
+        Ok(())
+    }
+}
+
+/// Independently authorized acquisition transport for pinned verification originals.
+pub trait VerificationMaterialSource {
+    /// Delivers bounded chunks using the operator's configured transport.
+    ///
+    /// The source must use the deadline and cancellation for its I/O and
+    /// finish or cancel all work before returning. The receiver may refuse a chunk.
+    fn stream(
+        &self,
+        digest: Sha256Digest,
+        role: VerificationMaterialRole,
+        limits: MaterialAcquisitionLimits<'_>,
+        receive: &mut dyn FnMut(&[u8]) -> Result<(), MaterialAcquisitionError>,
+    ) -> Result<(), MaterialAcquisitionError>;
+}
+
+/// Results from explicit, bounded verification-material acquisition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaterialAcquisitionError {
+    /// No source was authorized for this exact protected material.
+    Denied,
+    /// The selected source could not deliver the requested original.
+    Unavailable,
+    /// Required material exceeds the original or batch byte limit.
+    Budget,
+    /// The complete batch has no approved attempts left.
+    Attempts,
+    /// The acquisition deadline elapsed.
+    Deadline,
+    /// The acquisition was cancelled.
+    Cancelled,
+    /// Supplied bytes differ from the independently expected digest.
+    Digest,
+}
+
+impl Display for MaterialAcquisitionError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Denied => "verification material acquisition is unauthorized",
+            Self::Unavailable => "verification material original is unavailable",
+            Self::Budget => "verification material exceeded the byte budget",
+            Self::Attempts => "verification material exhausted its authorized attempts",
+            Self::Deadline => "verification material acquisition exceeded its deadline",
+            Self::Cancelled => "verification material acquisition was cancelled",
+            Self::Digest => "verification material differed from its protected digest",
+        })
+    }
+}
+
+impl Error for MaterialAcquisitionError {}
+
+/// Cumulative byte and attempt allowances for explicitly authorized material acquisition.
+pub struct MaterialAcquisitionBudget {
+    remaining: usize,
+    attempts: usize,
+}
+
+impl MaterialAcquisitionBudget {
+    /// Sets the authorized number of transport attempts within the ingress byte allowance.
+    #[must_use]
+    pub const fn new(attempts: usize) -> Self {
+        Self {
+            remaining: MAX_INGRESS_BATCH_BYTES,
+            attempts,
+        }
+    }
+
+    /// Acquires one configured original. The caller rebuilds the protected request with it.
+    pub fn acquire(
+        &mut self,
+        request: &VerificationRequest<'_>,
+        digest: Sha256Digest,
+        limits: MaterialAcquisitionLimits<'_>,
+        source: Option<&dyn VerificationMaterialSource>,
+    ) -> Result<Vec<u8>, MaterialAcquisitionError> {
+        let role = *request
+            .policy()
+            .required_material
+            .get(&digest)
+            .ok_or(MaterialAcquisitionError::Denied)?;
+        let source = source.ok_or(MaterialAcquisitionError::Denied)?;
+        let maximum = self.remaining.min(MAX_RAW_EVIDENCE_BYTES);
+        if maximum == 0 {
+            return Err(MaterialAcquisitionError::Budget);
+        }
+        limits.check()?;
+        self.attempts = self
+            .attempts
+            .checked_sub(1)
+            .ok_or(MaterialAcquisitionError::Attempts)?;
+        let mut bytes = Vec::new();
+        let mut exceeded = false;
+        let streamed = source.stream(digest, role, limits, &mut |chunk| {
+            limits.check()?;
+            exceeded |= chunk.len() > maximum - bytes.len();
+            if exceeded {
+                return Err(MaterialAcquisitionError::Budget);
+            }
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        });
+        self.remaining -= bytes.len();
+        limits.check()?;
+        if exceeded {
+            return Err(MaterialAcquisitionError::Budget);
+        }
+        streamed?;
+        if bytes.is_empty() || Sha256Digest::hash_content(&bytes) != digest {
+            return Err(MaterialAcquisitionError::Digest);
+        }
+        limits.check()?;
+        Ok(bytes)
+    }
+}
 
 /// Independently qualified execution for an exact container runtime configuration.
 pub trait ContainerExecutor {

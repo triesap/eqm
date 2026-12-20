@@ -299,20 +299,21 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         prepare_expected_selections, prepare_obligation_identities, verify_protected_input,
     };
     use eqm_domain::{
-        BindingId, EvidenceKind, EvidenceScopeSubject, EvidenceSpecId, EvidenceSubject,
-        ExpectedSelectionManifest, ExpectedSelectionManifestDigest, ExpectedSelectionSource, Facet,
-        LogicalCaseId, RequirementScenarioBindings, SelectionCountUnit, SelectorText, Sha256Digest,
-        TargetId, TrustLevel,
+        BindingId, DurationMillis, EvidenceKind, EvidenceScopeSubject, EvidenceSpecId,
+        EvidenceSubject, ExpectedSelectionManifest, ExpectedSelectionManifestDigest,
+        ExpectedSelectionSource, Facet, LogicalCaseId, RequirementScenarioBindings,
+        SelectionCountUnit, SelectorText, Sha256Digest, TargetId, TrustLevel,
     };
     use eqm_engine::{
         ScopeSubject, VerificationBinding, VerificationCheck, VerificationDimension,
         VerificationObject, VerificationReason, VerificationStatus,
     };
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use eqm_application::trust::{
-        SignerAuthorization, SignerIdentityKind, SignerPurpose, SigstoreEvidenceVerifier,
-        verification_subject_digest,
+        MaterialValidity, SignerAuthorization, SignerIdentityKind, SignerPurpose,
+        SigstoreEvidenceVerifier, VerificationEligibility, verification_subject_digest,
+        verify_historical_input,
     };
     use sigstore_verify::trust_root::SIGSTORE_STAGING_TRUSTED_ROOT;
 
@@ -320,7 +321,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     let bundle = include_bytes!("fixtures/sigstore/staging-rekor-v2.txt.sigstore.json");
     let root = SIGSTORE_STAGING_TRUSTED_ROOT.as_bytes();
     let raw_digest = Sha256Digest::hash_content(message);
-    let root_digest =
+    let root_digest: Sha256Digest =
         "sha256:44deb991d4bbf2150751ccee235d9810bce4434383c26d8898c1bcadbace6ed8".parse()?;
     let grant = SignerAuthorization {
         signer: SelectorText::new("jku@goto.fi")?,
@@ -332,6 +333,16 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         grouped_manifest: None,
         purpose: SignerPurpose::Release,
     };
+    let revocation = serde_json::to_vec(&serde_json::json!({
+        "trustRoot": root_digest.to_string(),
+        "signer": grant.credential_digest().to_string(),
+        "revoked": false,
+    }))?;
+    let revocation_digest = Sha256Digest::hash_content(&revocation);
+    let validity = MaterialValidity {
+        valid_from: "2025-01-01T00:00:00Z".parse()?,
+        expires_at: "2027-01-01T00:00:00Z".parse()?,
+    };
     let parameters = BTreeMap::from([(
         SelectorText::new("runner_environment")?,
         SelectorText::new("fixture-hosted")?,
@@ -340,6 +351,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         bundle_bytes: &'a [u8],
         root: &'a [u8],
         root_digest: Sha256Digest,
+        revocation: &'a [u8],
     ) -> BTreeMap<Sha256Digest, VerificationMaterial<'a>> {
         BTreeMap::from([
             (
@@ -354,6 +366,13 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 VerificationMaterial {
                     role: VerificationMaterialRole::TrustRoots,
                     bytes: root,
+                },
+            ),
+            (
+                Sha256Digest::hash_content(revocation),
+                VerificationMaterial {
+                    role: VerificationMaterialRole::Revocation,
+                    bytes: revocation,
                 },
             ),
         ])
@@ -389,8 +408,18 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         subjects: [verification_subject_digest(&expected_subject, None)?]
             .into_iter()
             .collect(),
+        eligibility: Some(VerificationEligibility {
+            maximum_signature_age: DurationMillis::new(3_600_000)?,
+            material_validity: BTreeMap::from([
+                (root_digest, validity),
+                (revocation_digest, validity),
+            ]),
+        }),
         producer: "producer://ci/fixture/producer".parse()?,
-        required_material: BTreeMap::from([(root_digest, VerificationMaterialRole::TrustRoots)]),
+        required_material: BTreeMap::from([
+            (root_digest, VerificationMaterialRole::TrustRoots),
+            (revocation_digest, VerificationMaterialRole::Revocation),
+        ]),
     };
     let draft = eqm_application::prepare_obligations_from_request(
         graph,
@@ -491,7 +520,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     let originals = || VerificationOriginals {
         payload: message,
         payload_digest: raw_digest,
-        material: material_originals(bundle, root, root_digest),
+        material: material_originals(bundle, root, root_digest, &revocation),
     };
     let request = VerificationRequest::new(originals(), coordinates, &policy)?
         .with_signer_authorization(&grant)?;
@@ -509,6 +538,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             .into_iter()
             .map(|dimension| (dimension, VerificationCheck::Passed))
             .collect(),
+        authenticated_signing_times: BTreeSet::from([time]),
         signer: Some(policy.signer.clone()),
         signer_identity_kind: Some(SignerIdentityKind::Email),
         issuer: Some(policy.issuer.clone()),
@@ -520,7 +550,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         grouped_subject: None,
         selection: Some(selection_digest),
         material: Some(
-            material_originals(bundle, root, root_digest)
+            material_originals(bundle, root, root_digest, &revocation)
                 .into_iter()
                 .map(|(digest, value)| (digest, value.role))
                 .collect(),
@@ -533,14 +563,24 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         artifact: Sha256Digest::hash_content(b"test-verifier"),
     };
     let sigstore = SigstoreEvidenceVerifier::new(program.clone());
-    let actual = verify_protected_input(&request, &sigstore)?;
+    let actual = verify_protected_input(&request, &sigstore, time)?;
     assert_eq!(actual.request(), request.identity());
     assert_eq!(actual.assessment().status(), VerificationStatus::Unknown);
+    assert!(
+        actual
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::TemporalEligibility
+            ))
+    );
     for check in [
         VerificationDimension::Signature,
         VerificationDimension::Identity,
         VerificationDimension::Issuer,
         VerificationDimension::SignerAuthority,
+        VerificationDimension::Revocation,
+        VerificationDimension::Material,
     ] {
         assert!(
             !actual
@@ -561,10 +601,89 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
                 VerificationDimension::Subject
             ))
     );
+    let archived_at = "2025-06-09T12:00:00Z".parse()?;
+    let archived_binding = VerificationBinding {
+        evaluated_at: archived_at,
+        ..binding.clone()
+    };
+    let archived_request = || {
+        VerificationRequest::new(
+            originals(),
+            VerificationCoordinates {
+                binding: &archived_binding,
+                ..coordinates
+            },
+            &policy,
+        )?
+        .with_signer_authorization(&grant)
+    };
+    assert!(matches!(
+        verify_protected_input(&archived_request()?, &sigstore, time),
+        Err(VerificationError::EvaluationTimeMismatch)
+    ));
+    let archived = verify_historical_input(archived_request()?, &sigstore)?;
+    let replayed = verify_historical_input(archived_request()?, &sigstore)?;
+    assert_ne!(archived.request(), archived_request()?.identity());
+    assert_eq!(archived.request(), replayed.request());
+    assert_eq!(archived.evaluated_at(), archived_at);
+    assert_eq!(archived.status(), replayed.status());
+    assert_eq!(archived.reasons(), replayed.reasons());
+    assert!(
+        !archived
+            .reasons()
+            .contains(&VerificationReason::MissingDimension(
+                VerificationDimension::TemporalEligibility
+            ))
+            && !archived
+                .reasons()
+                .contains(&VerificationReason::RejectedDimension(
+                    VerificationDimension::TemporalEligibility
+                ))
+    );
+
+    let mut missing_revocation = originals();
+    missing_revocation.material.remove(&revocation_digest);
+    let pending_material = VerificationRequest::new(missing_revocation, coordinates, &policy)?
+        .with_signer_authorization(&grant)?;
+    assert!(
+        verify_protected_input(&pending_material, &sigstore, time)?
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::MissingDimension(
+                VerificationDimension::Revocation
+            ))
+    );
+    check_material_acquisition(&pending_material, revocation_digest, &revocation)?;
+
+    let expired_binding = VerificationBinding {
+        evaluated_at: validity.expires_at,
+        ..binding.clone()
+    };
+    let expired = VerificationRequest::new(
+        originals(),
+        VerificationCoordinates {
+            binding: &expired_binding,
+            ..coordinates
+        },
+        &policy,
+    )?
+    .with_signer_authorization(&grant)?;
+    let expired = verify_protected_input(&expired, &sigstore, validity.expires_at)?;
+    for check in [
+        VerificationDimension::Material,
+        VerificationDimension::Revocation,
+    ] {
+        assert!(
+            expired
+                .assessment()
+                .reasons()
+                .contains(&VerificationReason::RejectedDimension(check))
+        );
+    }
     let without_grant = VerificationRequest::new(originals(), coordinates, &policy)?;
     assert_ne!(without_grant.identity(), request.identity());
     assert!(
-        verify_protected_input(&without_grant, &sigstore)?
+        verify_protected_input(&without_grant, &sigstore, time)?
             .assessment()
             .reasons()
             .contains(&VerificationReason::MissingDimension(
@@ -596,7 +715,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         &policy,
     )?
     .with_signer_authorization(&grant)?;
-    let unauthorized = verify_protected_input(&unauthorized_request, &sigstore)?;
+    let unauthorized = verify_protected_input(&unauthorized_request, &sigstore, time)?;
     assert!(
         unauthorized
             .assessment()
@@ -668,12 +787,12 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             VerificationOriginals {
                 payload,
                 payload_digest: Sha256Digest::hash_content(payload),
-                material: material_originals(&bundle, root, root_digest),
+                material: material_originals(&bundle, root, root_digest, &revocation),
             },
             coordinates,
             &policy,
         )?;
-        let actual = verify_protected_input(&request, &sigstore)?;
+        let actual = verify_protected_input(&request, &sigstore, time)?;
         assert_eq!(actual.assessment().status(), VerificationStatus::Unknown);
         assert!(
             actual
@@ -701,7 +820,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             VerificationMaterial { role, bytes },
         );
         let request = VerificationRequest::new(substituted, coordinates, &policy)?;
-        let actual = verify_protected_input(&request, &sigstore)?;
+        let actual = verify_protected_input(&request, &sigstore, time)?;
         assert!(
             actual
                 .assessment()
@@ -717,7 +836,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         .retain(|_, item| item.role != VerificationMaterialRole::Bundle);
     let missing_bundle = VerificationRequest::new(missing_bundle, coordinates, &policy)?;
     assert!(
-        verify_protected_input(&missing_bundle, &sigstore)?
+        verify_protected_input(&missing_bundle, &sigstore, time)?
             .assessment()
             .reasons()
             .contains(&VerificationReason::MissingDimension(
@@ -745,7 +864,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         program: program.clone(),
         result: observed.clone(),
     };
-    let report = verify_protected_input(&request, &adapter)?;
+    let report = verify_protected_input(&request, &adapter, time)?;
     assert_eq!(report.request(), request.identity());
     assert_eq!(
         report.assessment().status(),
@@ -785,7 +904,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         );
         adapter.result.subject = Some(changed_subject.clone());
         assert!(
-            verify_protected_input(&request, &adapter)?
+            verify_protected_input(&request, &adapter, time)?
                 .assessment()
                 .reasons()
                 .contains(&VerificationReason::RejectedDimension(
@@ -811,7 +930,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     adapter.result = observed.clone();
     adapter.result.subject = Some(unauthorized_repository.subject.clone());
     assert!(
-        verify_protected_input(&request, &adapter)?
+        verify_protected_input(&request, &adapter, time)?
             .assessment()
             .reasons()
             .contains(&VerificationReason::RejectedDimension(
@@ -821,7 +940,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     adapter.result = observed.clone();
     adapter.result.grouped_subject = Some(Sha256Digest::hash_content(b"unexpected subject group"));
     assert!(
-        verify_protected_input(&request, &adapter)?
+        verify_protected_input(&request, &adapter, time)?
             .assessment()
             .reasons()
             .contains(&VerificationReason::RejectedDimension(
@@ -831,7 +950,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     adapter.result = observed.clone();
     adapter.result.producer = Some("producer://ci/fixture/other_producer".parse()?);
     assert!(
-        verify_protected_input(&request, &adapter)?
+        verify_protected_input(&request, &adapter, time)?
             .assessment()
             .reasons()
             .contains(&VerificationReason::RejectedDimension(
@@ -856,7 +975,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         .result
         .checks
         .remove(&VerificationDimension::ExecutionContext);
-    let refused = verify_protected_input(&request, &adapter)?;
+    let refused = verify_protected_input(&request, &adapter, time)?;
     for dimension in [
         VerificationDimension::Producer,
         VerificationDimension::ExecutionContext,
@@ -871,17 +990,27 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     adapter.result = observed.clone();
     adapter.result.signer_identity_kind = Some(SignerIdentityKind::Uri);
     assert!(
-        verify_protected_input(&request, &adapter)?
+        verify_protected_input(&request, &adapter, time)?
             .assessment()
             .reasons()
             .contains(&VerificationReason::RejectedDimension(
                 VerificationDimension::SignerAuthority
             ))
     );
+    adapter.result = observed.clone();
+    adapter.result.authenticated_signing_times = BTreeSet::from([validity.expires_at]);
+    assert!(
+        verify_protected_input(&request, &adapter, time)?
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::TemporalEligibility
+            ))
+    );
     for dimension in VerificationDimension::ALL {
         adapter.result = observed.clone();
         adapter.result.checks.remove(&dimension);
-        let report = verify_protected_input(&request, &adapter)?;
+        let report = verify_protected_input(&request, &adapter, time)?;
         assert_eq!(report.assessment().status(), VerificationStatus::Unknown);
         assert!(
             report
@@ -893,7 +1022,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     adapter.result = observed.clone();
     adapter.result.builder = Some("producer://ci/fixture/wrong_builder".parse()?);
     assert_eq!(
-        verify_protected_input(&request, &adapter)?
+        verify_protected_input(&request, &adapter, time)?
             .assessment()
             .status(),
         VerificationStatus::Rejected,
@@ -901,7 +1030,7 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     adapter.result = observed.clone();
     adapter.result.issuer = None;
     assert_eq!(
-        verify_protected_input(&request, &adapter)?
+        verify_protected_input(&request, &adapter, time)?
             .assessment()
             .status(),
         VerificationStatus::Unknown,
@@ -963,25 +1092,153 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
             .collect(),
     );
     assert!(
-        verify_protected_input(&wrong_material, &adapter)?
+        verify_protected_input(&wrong_material, &adapter, time)?
             .assessment()
             .reasons()
-            .contains(&VerificationReason::MissingDimension(
+            .contains(&VerificationReason::RejectedDimension(
                 VerificationDimension::Material
             ))
     );
     adapter.program.artifact = Sha256Digest::hash_content(b"other adapter");
     assert!(matches!(
-        verify_protected_input(&request, &adapter),
+        verify_protected_input(&request, &adapter, time),
         Err(VerificationError::MissingVerifier)
     ));
     adapter.program = program;
     adapter.result = observed;
     adapter.result.request = Sha256Digest::hash_content(b"another request");
     assert!(matches!(
-        verify_protected_input(&request, &adapter),
+        verify_protected_input(&request, &adapter, time),
         Err(VerificationError::ForeignResult)
     ));
+    Ok(())
+}
+
+fn check_material_acquisition(
+    request: &eqm_application::VerificationRequest<'_>,
+    digest: eqm_domain::Sha256Digest,
+    bytes: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    use eqm_application::VerificationMaterialRole;
+    use eqm_application::acquisition::{
+        MaterialAcquisitionBudget, MaterialAcquisitionError, MaterialAcquisitionLimits,
+        VerificationMaterialSource,
+    };
+    use eqm_domain::Sha256Digest;
+    use eqm_runner::CancellationToken;
+    use std::time::{Duration, Instant};
+
+    struct MaterialSource<'a> {
+        requested: &'a Cell<usize>,
+        bytes: &'a [u8],
+        cancel_after_chunk: bool,
+    }
+    impl VerificationMaterialSource for MaterialSource<'_> {
+        fn stream(
+            &self,
+            _digest: Sha256Digest,
+            role: VerificationMaterialRole,
+            limits: MaterialAcquisitionLimits<'_>,
+            receive: &mut dyn FnMut(&[u8]) -> Result<(), MaterialAcquisitionError>,
+        ) -> Result<(), MaterialAcquisitionError> {
+            limits.check()?;
+            assert_eq!(role, VerificationMaterialRole::Revocation);
+            self.requested.set(self.requested.get() + 1);
+            receive(self.bytes)?;
+            if self.cancel_after_chunk {
+                limits.cancellation.cancel();
+            }
+            Ok(())
+        }
+    }
+    let requested = Cell::new(0);
+    let source = MaterialSource {
+        requested: &requested,
+        bytes,
+        cancel_after_chunk: false,
+    };
+    let cancellation = CancellationToken::default();
+    let limits = MaterialAcquisitionLimits {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancellation: &cancellation,
+    };
+    let mut budget = MaterialAcquisitionBudget::new(2);
+    assert_eq!(
+        budget.acquire(request, digest, limits, None),
+        Err(MaterialAcquisitionError::Denied)
+    );
+    assert_eq!(
+        budget.acquire(
+            request,
+            Sha256Digest::hash_content(b"foreign material"),
+            limits,
+            Some(&source)
+        ),
+        Err(MaterialAcquisitionError::Denied)
+    );
+    assert_eq!(requested.get(), 0);
+    let expired = MaterialAcquisitionLimits {
+        deadline: Instant::now(),
+        ..limits
+    };
+    assert_eq!(
+        budget.acquire(request, digest, expired, Some(&source)),
+        Err(MaterialAcquisitionError::Deadline)
+    );
+    let ended = CancellationToken::default();
+    ended.cancel();
+    let cancelled = MaterialAcquisitionLimits {
+        cancellation: &ended,
+        ..limits
+    };
+    assert_eq!(
+        budget.acquire(request, digest, cancelled, Some(&source)),
+        Err(MaterialAcquisitionError::Cancelled)
+    );
+    assert_eq!(requested.get(), 0);
+    assert_eq!(
+        budget.acquire(request, digest, limits, Some(&source))?,
+        bytes
+    );
+    let substituted = MaterialSource {
+        requested: &requested,
+        bytes: b"unrelated snapshot",
+        cancel_after_chunk: false,
+    };
+    assert_eq!(
+        budget.acquire(request, digest, limits, Some(&substituted)),
+        Err(MaterialAcquisitionError::Digest)
+    );
+    assert_eq!(requested.get(), 2);
+    assert_eq!(
+        budget.acquire(request, digest, limits, Some(&source)),
+        Err(MaterialAcquisitionError::Attempts)
+    );
+    let mut budget = MaterialAcquisitionBudget::new(1);
+    let empty = MaterialSource {
+        requested: &requested,
+        bytes: &[],
+        cancel_after_chunk: false,
+    };
+    assert_eq!(
+        budget.acquire(request, digest, limits, Some(&empty)),
+        Err(MaterialAcquisitionError::Digest)
+    );
+    assert_eq!(
+        budget.acquire(request, digest, limits, Some(&source)),
+        Err(MaterialAcquisitionError::Attempts)
+    );
+    assert_eq!(requested.get(), 3);
+    let mut budget = MaterialAcquisitionBudget::new(1);
+    let late_cancel = MaterialSource {
+        cancel_after_chunk: true,
+        ..source
+    };
+    assert_eq!(
+        budget.acquire(request, digest, limits, Some(&late_cancel)),
+        Err(MaterialAcquisitionError::Cancelled)
+    );
+    assert_eq!(requested.get(), 4);
     Ok(())
 }
 

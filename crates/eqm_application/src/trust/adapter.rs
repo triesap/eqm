@@ -1,7 +1,8 @@
 //! Protected, structured verification adapter boundary.
 
+use super::eligibility::{material_dates_match, revocation_matches, signing_time_matches};
 use super::{
-    SignerAuthorization, SignerIdentityKind, grouped_signer_scope_digest,
+    SignerAuthorization, SignerIdentityKind, VerificationEligibility, grouped_signer_scope_digest,
     protected_verification_binding_digest, verification_subject_digest,
 };
 use crate::authority::AuthorityProgram;
@@ -9,6 +10,7 @@ use crate::{PreparedObligationIdentities, PreparedObligations};
 use eqm_domain::{
     EvidenceSubject, ExpectedSelectionManifestDigest, MAX_RAW_EVIDENCE_BYTES, ProducerRef,
     RawObjectDigest, SelectorText, Sha256Digest, TargetId, TrustConfigurationDigest, TrustLevel,
+    UtcInstant,
 };
 use eqm_engine::{
     ObligationKey, VerificationAssessment, VerificationBinding, VerificationCheck,
@@ -92,6 +94,8 @@ pub struct VerificationPolicy {
     pub builder_parameters: Option<BTreeMap<SelectorText, SelectorText>>,
     /// Exact primary and grouped subject projections pinned by protected authority.
     pub subjects: BTreeSet<Sha256Digest>,
+    /// Protected limits for authenticated signing time and active trust material.
+    pub eligibility: Option<VerificationEligibility>,
     /// Exact expected producer.
     pub producer: ProducerRef,
     /// Independently pinned supporting material required for the checks.
@@ -120,7 +124,10 @@ impl VerificationPolicy {
                 .collect::<Vec<_>>(),
         ))
         .map_err(|_| VerificationError::InvalidRequest)?;
-        if self.builder_parameters.is_none() && self.subjects.is_empty() {
+        if self.builder_parameters.is_none()
+            && self.subjects.is_empty()
+            && self.eligibility.is_none()
+        {
             return Ok(TrustConfigurationDigest::hash_content(&bytes));
         }
         let builder_parameters = self.builder_parameters.as_ref().map(|parameters| {
@@ -139,7 +146,23 @@ impl VerificationPolicy {
                 .collect::<Vec<_>>(),
         ))
         .map_err(|_| VerificationError::InvalidRequest)?;
-        Ok(TrustConfigurationDigest::hash_content(&with_expectations))
+        let Some(eligibility) = &self.eligibility else {
+            return Ok(TrustConfigurationDigest::hash_content(&with_expectations));
+        };
+        if eligibility
+            .material_validity
+            .keys()
+            .any(|digest| !self.required_material.contains_key(digest))
+        {
+            return Err(VerificationError::InvalidRequest);
+        }
+        let policy = serde_json::to_vec(&(
+            "eqm:verification-eligibility-policy:v1",
+            Sha256Digest::hash_content(&with_expectations).to_string(),
+            eligibility.digest()?.to_string(),
+        ))
+        .map_err(|_| VerificationError::InvalidRequest)?;
+        Ok(TrustConfigurationDigest::hash_content(&policy))
     }
 }
 
@@ -388,6 +411,8 @@ pub struct AdapterVerification {
     pub request: Sha256Digest,
     /// Independent dimension checks. Omitted checks are unknown.
     pub checks: BTreeMap<VerificationDimension, VerificationCheck>,
+    /// Authenticated signing times vouched for by the selected verifier.
+    pub authenticated_signing_times: BTreeSet<UtcInstant>,
     /// Authenticated signer identity, when verified.
     pub signer: Option<SelectorText>,
     /// Authenticated signer identity kind, when verified.
@@ -463,6 +488,8 @@ pub enum VerificationError {
     InvalidRequest,
     /// The protected policy did not supply any independently expected subjects.
     MissingSubjectExpectation,
+    /// The request differs from the operation's captured current instant.
+    EvaluationTimeMismatch,
     /// No matching verifier was independently configured.
     MissingVerifier,
     /// Verification material was unavailable or ineligible.
@@ -478,6 +505,9 @@ impl Display for VerificationError {
             Self::MissingSubjectExpectation => {
                 "verification requires a protected subject expectation"
             }
+            Self::EvaluationTimeMismatch => {
+                "verification request differs from the current evaluation instant"
+            }
             Self::MissingVerifier => "evidence verifier is not configured for this request",
             Self::Unavailable => "verification material is unavailable",
             Self::ForeignResult => "verification adapter response belongs to another request",
@@ -487,8 +517,68 @@ impl Display for VerificationError {
 
 impl Error for VerificationError {}
 
-/// Runs the exact protected adapter and checks each conclusion before assessment.
+/// Verifies for current acceptance at the operation's independently captured instant.
 pub fn verify_protected_input(
+    request: &VerificationRequest<'_>,
+    adapter: &dyn EvidenceVerifier,
+    current_evaluation_time: UtcInstant,
+) -> Result<VerificationReport, VerificationError> {
+    if request.binding().evaluated_at != current_evaluation_time {
+        return Err(VerificationError::EvaluationTimeMismatch);
+    }
+    assess_protected_input(request, adapter)
+}
+
+/// Historical evidence for an archived invocation.
+pub struct HistoricalVerificationReport {
+    report: VerificationReport,
+    evaluated_at: UtcInstant,
+}
+
+impl HistoricalVerificationReport {
+    /// Returns the distinct historical invocation identity.
+    #[must_use]
+    pub const fn request(&self) -> Sha256Digest {
+        self.report.request()
+    }
+
+    /// Returns the archived evaluation time used to reproduce the result.
+    #[must_use]
+    pub const fn evaluated_at(&self) -> UtcInstant {
+        self.evaluated_at
+    }
+
+    /// Returns the verification outcome at the archived evaluation time.
+    #[must_use]
+    pub const fn status(&self) -> eqm_engine::VerificationStatus {
+        self.report.assessment().status()
+    }
+
+    /// Returns missing and rejected checks at the archived evaluation time.
+    #[must_use]
+    pub const fn reasons(&self) -> &BTreeSet<eqm_engine::VerificationReason> {
+        self.report.assessment().reasons()
+    }
+}
+
+/// Replays the protected checks at the request's archived time.
+pub fn verify_historical_input(
+    mut request: VerificationRequest<'_>,
+    adapter: &dyn EvidenceVerifier,
+) -> Result<HistoricalVerificationReport, VerificationError> {
+    let historical = serde_json::to_vec(&(
+        "eqm:historical-verification-request:v1",
+        request.identity().to_string(),
+    ))
+    .map_err(|_| VerificationError::InvalidRequest)?;
+    request.identity = Sha256Digest::hash_content(&historical);
+    Ok(HistoricalVerificationReport {
+        evaluated_at: request.binding().evaluated_at,
+        report: assess_protected_input(&request, adapter)?,
+    })
+}
+
+fn assess_protected_input(
     request: &VerificationRequest<'_>,
     adapter: &dyn EvidenceVerifier,
 ) -> Result<VerificationReport, VerificationError> {
@@ -567,10 +657,15 @@ pub fn verify_protected_input(
                 ExecutionContext => observed
                     .selection
                     .and_then(|digest| selection_matches(request, digest)),
-                Material if !material_complete => None,
-                Material => observed.material.as_ref().map(|value| value == &material),
+                Material => combine_matches([
+                    material_complete.then_some(true),
+                    observed.material.as_ref().map(|value| value == &material),
+                    material_dates_match(request),
+                ]),
+                TemporalEligibility => signing_time_matches(request, &observed),
+                Revocation => revocation_matches(request),
                 Signature if !signature_present => None,
-                Signature | TemporalEligibility | Revocation => Some(true),
+                Signature => Some(true),
             };
             let checked = match (declared, observed_matches) {
                 (VerificationCheck::Passed, None) => VerificationCheck::Unknown,

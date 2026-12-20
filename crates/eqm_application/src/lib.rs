@@ -107,9 +107,10 @@ pub use structure::{
     prepare_structural_observations,
 };
 pub use trust::{
-    AdapterVerification, EvidenceVerifier, VerificationCoordinates, VerificationError,
-    VerificationMaterial, VerificationMaterialRole, VerificationOriginals, VerificationPolicy,
-    VerificationReport, VerificationRequest, verify_protected_input,
+    AdapterVerification, EvidenceVerifier, HistoricalVerificationReport, MaterialValidity,
+    VerificationCoordinates, VerificationEligibility, VerificationError, VerificationMaterial,
+    VerificationMaterialRole, VerificationOriginals, VerificationPolicy, VerificationReport,
+    VerificationRequest, verify_historical_input, verify_protected_input,
 };
 
 /// A capability an application operation may require.

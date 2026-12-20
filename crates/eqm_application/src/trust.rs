@@ -5,14 +5,17 @@
 //! trust, and a stored receipt stays a claim until it is verified again.
 
 mod adapter;
+mod eligibility;
 mod signer;
 mod sigstore;
 
 pub use adapter::{
-    AdapterVerification, EvidenceVerifier, VerificationCoordinates, VerificationError,
-    VerificationMaterial, VerificationMaterialRole, VerificationOriginals, VerificationPolicy,
-    VerificationReport, VerificationRequest, verify_protected_input,
+    AdapterVerification, EvidenceVerifier, HistoricalVerificationReport, VerificationCoordinates,
+    VerificationError, VerificationMaterial, VerificationMaterialRole, VerificationOriginals,
+    VerificationPolicy, VerificationReport, VerificationRequest, verify_historical_input,
+    verify_protected_input,
 };
+pub use eligibility::{MaterialValidity, VerificationEligibility};
 pub use signer::{
     SignerAuthorization, SignerIdentityKind, SignerPurpose, grouped_signer_scope_digest,
 };
