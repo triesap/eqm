@@ -46,7 +46,7 @@ pub enum VerificationMaterialRole {
 }
 
 impl VerificationMaterialRole {
-    const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Signature => "signature",
             Self::Bundle => "bundle",
@@ -404,6 +404,24 @@ impl<'a> VerificationRequest<'a> {
     #[must_use]
     pub const fn policy(&self) -> &VerificationPolicy {
         self.policy
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(super) fn retained_context(
+        &self,
+    ) -> Result<(&AuthorityProgram, Sha256Digest), VerificationError> {
+        if !self.bound_original {
+            return Err(VerificationError::InvalidRequest);
+        }
+        let evaluator = self
+            .coordinates
+            .identities
+            .evaluator_receipt()
+            .ok_or(VerificationError::InvalidRequest)?;
+        Ok((&self.verifier, evaluator))
     }
 
     /// Attaches the exact authorization selected by the pinned operator policy.

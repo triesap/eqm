@@ -7,6 +7,11 @@
 mod adapter;
 mod eligibility;
 mod inputs;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) mod provenance;
 mod signer;
 mod sigstore;
 pub(crate) use adapter::checked_reference_objects;

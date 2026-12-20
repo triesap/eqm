@@ -1516,44 +1516,163 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
     .with_signer_authorization(&runtime_grant)?;
     let selection_digest =
         eqm_manifest::canonicalize_expected_selection_v2(&frozen_selection)?.digest();
-    let current = |request: &VerificationRequest<'_>, grant: &SignerAuthorization, producer| {
-        let verifier = FixtureVerifier(
-            AuthorityProgram {
-                identity: policy.verifier.clone(),
-                artifact: Sha256Digest::hash_content(b"test-verifier"),
-            },
-            AdapterVerification {
-                request: request.identity(),
-                checks: VerificationDimension::ALL
-                    .into_iter()
-                    .map(|dimension| (dimension, VerificationCheck::Passed))
-                    .collect(),
-                authenticated_signing_times: BTreeSet::from([binding.evaluated_at]),
-                signer: Some(grant.signer.clone()),
-                signer_identity_kind: Some(grant.identity_kind),
-                issuer: Some(grant.issuer.clone()),
-                signer_authorization: Some(grant.digest()?),
-                builder: Some(policy.builder.clone()),
-                builder_parameters: policy.builder_parameters.clone(),
-                producer: Some(producer),
-                subject: Some(subject.clone()),
-                grouped_subject: None,
-                selection: Some(selection_digest),
-                material: Some(
-                    request
-                        .originals()
-                        .material
-                        .iter()
-                        .map(|(digest, original)| (*digest, original.role))
+    let fixture_verifier =
+        |request: &VerificationRequest<'_>, grant: &SignerAuthorization, producer| {
+            Ok::<_, VerificationError>(FixtureVerifier(
+                AuthorityProgram {
+                    identity: policy.verifier.clone(),
+                    artifact: Sha256Digest::hash_content(b"test-verifier"),
+                },
+                AdapterVerification {
+                    request: request.identity(),
+                    checks: VerificationDimension::ALL
+                        .into_iter()
+                        .map(|dimension| (dimension, VerificationCheck::Passed))
                         .collect(),
-                ),
-                effective_trust: Some(eqm_domain::TrustLevel::SignedCi),
-                source_content: None,
-            },
-        );
+                    authenticated_signing_times: BTreeSet::from([binding.evaluated_at]),
+                    signer: Some(grant.signer.clone()),
+                    signer_identity_kind: Some(grant.identity_kind),
+                    issuer: Some(grant.issuer.clone()),
+                    signer_authorization: Some(grant.digest()?),
+                    builder: Some(policy.builder.clone()),
+                    builder_parameters: policy.builder_parameters.clone(),
+                    producer: Some(producer),
+                    subject: Some(subject.clone()),
+                    grouped_subject: None,
+                    selection: Some(selection_digest),
+                    material: Some(
+                        request
+                            .originals()
+                            .material
+                            .iter()
+                            .map(|(digest, original)| (*digest, original.role))
+                            .collect(),
+                    ),
+                    effective_trust: Some(eqm_domain::TrustLevel::SignedCi),
+                    source_content: None,
+                },
+            ))
+        };
+    let current = |request: &VerificationRequest<'_>, grant: &SignerAuthorization, producer| {
+        let verifier = fixture_verifier(request, grant, producer)?;
         verify_protected_input(request, &verifier, binding.evaluated_at)
     };
     let evidence_report = current(&first, &evidence_grant, policy.producer.clone())?;
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        use eqm_application::storage::sqlite::{StoreEvidenceIndex, VerificationReceiptError};
+        use eqm_application::storage::{StoreLocation, initialize_store_roots};
+        let directory = tempfile::tempdir()?;
+        let repository = directory.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development {
+            repository: &repository,
+        })?;
+        let mut index = StoreEvidenceIndex::open(&store)?;
+        let receipt = index.commit_checked_verification(&first, &evidence_report)?;
+        let read_object = |digest: eqm_domain::RawObjectDigest| {
+            fs::read(
+                repository
+                    .join(".eqm/store/objects")
+                    .join(digest.to_string()),
+            )
+        };
+        let receipt_original = read_object(receipt)?;
+        let header = b"eqm:checked-verification-receipt:v1\n";
+        let mut audit: serde_json::Value = serde_json::from_slice(
+            receipt_original
+                .strip_prefix(header)
+                .ok_or("checked receipt header")?,
+        )?;
+        assert_eq!(audit["object"]["kind"], "evidence_v2");
+        assert_eq!(
+            audit["object"]["digest"],
+            original.semantic_identity().to_string()
+        );
+        assert_eq!(
+            audit["retained_original"],
+            original.raw_identity().to_string()
+        );
+        assert!(matches!(
+            index.commit_checked_verification(&second, &evidence_report),
+            Err(VerificationReceiptError::Verification(
+                VerificationError::ForeignResult
+            ))
+        ));
+        let copied_original = read_object(original.raw_identity())?;
+        let copied_material = first
+            .originals()
+            .material
+            .iter()
+            .map(|(digest, input)| {
+                let bytes = read_object(eqm_domain::RawObjectDigest::hash_content(input.bytes))?;
+                Ok::<_, std::io::Error>((*digest, (input.role, bytes)))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let readmitted =
+            admit_evidence_bytes(&copied_original, &lineage()?, &execution()?, &context)?;
+        let imported_material = copied_material
+            .iter()
+            .map(|(digest, (role, bytes))| (*digest, VerificationMaterial { role: *role, bytes }))
+            .collect();
+        let imported_request = VerificationRequest::for_evidence(
+            &readmitted,
+            imported_material,
+            coordinates,
+            &policy,
+        )?
+        .with_signer_authorization(&evidence_grant)?;
+        let verifier =
+            fixture_verifier(&imported_request, &evidence_grant, policy.producer.clone())?;
+        let destination = tempfile::tempdir()?;
+        let destination_root = destination.path().canonicalize()?;
+        let destination_store = initialize_store_roots(StoreLocation::Development {
+            repository: &destination_root,
+        })?;
+        let mut destination_index = StoreEvidenceIndex::open(&destination_store)?;
+        audit["status"] = serde_json::Value::String("rejected".to_owned());
+        let mut altered_receipt = header.to_vec();
+        serde_json::to_writer(&mut altered_receipt, &audit)?;
+        assert!(matches!(
+            destination_index.import_checked_verification(
+                &altered_receipt,
+                &imported_request,
+                &verifier,
+                binding.evaluated_at
+            ),
+            Err(VerificationReceiptError::WrongContext)
+        ));
+        assert!(matches!(
+            destination_index.replay_checked_verification(
+                receipt,
+                &imported_request,
+                &verifier,
+                binding.evaluated_at
+            ),
+            Err(VerificationReceiptError::MissingReference)
+        ));
+        let (imported_digest, imported) = destination_index.import_checked_verification(
+            &receipt_original,
+            &imported_request,
+            &verifier,
+            binding.evaluated_at,
+        )?;
+        assert_eq!(imported_digest, receipt);
+        assert_eq!(imported.assessment(), evidence_report.assessment());
+        assert_eq!(
+            destination_index
+                .replay_checked_verification(
+                    imported_digest,
+                    &imported_request,
+                    &verifier,
+                    binding.evaluated_at,
+                )?
+                .assessment(),
+            evidence_report.assessment()
+        );
+    }
     let release_report = current(&release_request, &release_grant, policy.producer.clone())?;
     let runtime_report = current(&runtime_request, &runtime_grant, policy.producer.clone())?;
     let optional_report = current(

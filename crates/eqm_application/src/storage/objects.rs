@@ -266,6 +266,28 @@ fn stage_checked<'a>(
     write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
 ) -> Result<StagedEvidenceObject<'a>, StageError> {
     let original = read_checked(input, before, limit)?;
+    stage_original(store, &original, write)
+}
+
+pub(in crate::storage) fn stage_retained_bytes<'a>(
+    store: &'a StoreRoots,
+    bytes: &[u8],
+) -> Result<StagedEvidenceObject<'a>, StageError> {
+    if bytes.is_empty() {
+        return Err(StageError::Empty);
+    }
+    if bytes.len() > MAX_RAW_EVIDENCE_BYTES {
+        return Err(StageError::LimitExceeded);
+    }
+    let original = RawEvidenceObject::new(bytes.to_vec()).map_err(|_| StageError::LimitExceeded)?;
+    stage_original(store, &original, File::write_all)
+}
+
+fn stage_original<'a>(
+    store: &'a StoreRoots,
+    original: &RawEvidenceObject,
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> Result<StagedEvidenceObject<'a>, StageError> {
     let bytes = NonZeroUsize::new(original.bytes().len()).ok_or(StageError::Empty)?;
     let pin = PublicationPin::acquire(store).map_err(StageError::PublicationPin)?;
     let mut staging = StagingFile::create(store.staging())?;

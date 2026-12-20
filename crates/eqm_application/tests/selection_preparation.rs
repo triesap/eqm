@@ -901,6 +901,11 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         report.assessment().status(),
         VerificationStatus::MeetsMinimum
     );
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    check_retained_verification(&request, &report, &adapter, time)?;
     let mut diagnostic = adapter.result.clone();
     diagnostic.request = diagnostic_request.identity();
     adapter.result = diagnostic;
@@ -1154,6 +1159,98 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         verify_protected_input(&request, &adapter, time),
         Err(VerificationError::ForeignResult)
     ));
+    Ok(())
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn check_retained_verification(
+    request: &eqm_application::VerificationRequest<'_>,
+    report: &eqm_application::VerificationReport,
+    verifier: &VerificationFixtureAdapter,
+    time: UtcInstant,
+) -> Result<(), Box<dyn Error>> {
+    use eqm_application::storage::sqlite::{StoreEvidenceIndex, VerificationReceiptError};
+    use eqm_application::storage::{InstallError, StoreLocation, initialize_store_roots};
+    use eqm_domain::RawObjectDigest;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary = tempfile::tempdir()?;
+    let repository = temporary.path().canonicalize()?;
+    let store = initialize_store_roots(StoreLocation::Development {
+        repository: &repository,
+    })?;
+    let receipt = {
+        let mut index = StoreEvidenceIndex::open(&store)?;
+        let receipt = index.commit_checked_verification(request, report)?;
+        assert_eq!(index.commit_checked_verification(request, report)?, receipt);
+        receipt
+    };
+    let mut index = StoreEvidenceIndex::open(&store)?;
+    let checked = index.replay_checked_verification(receipt, request, verifier, time)?;
+    assert_eq!(checked.request(), report.request());
+    assert_eq!(checked.evaluator_receipt(), report.evaluator_receipt());
+    assert_eq!(checked.assessment(), report.assessment());
+    assert_eq!(checked.payload_digest(), report.payload_digest());
+    assert_eq!(checked.effective_trust(), report.effective_trust());
+    let mut different = VerificationFixtureAdapter {
+        program: verifier.program.clone(),
+        result: verifier.result.clone(),
+    };
+    different.result.producer = Some("producer://ci/fixture/substituted".parse()?);
+    assert!(matches!(
+        index.replay_checked_verification(receipt, request, &different, time),
+        Err(VerificationReceiptError::WrongContext)
+    ));
+    assert!(matches!(
+        index.replay_checked_verification(
+            receipt,
+            request,
+            verifier,
+            "2026-12-31T00:00:00Z".parse()?,
+        ),
+        Err(VerificationReceiptError::Verification(
+            eqm_application::VerificationError::EvaluationTimeMismatch
+        ))
+    ));
+    let material = request
+        .originals()
+        .material
+        .values()
+        .next()
+        .ok_or("fixture material")?;
+    for digest in [
+        receipt,
+        RawObjectDigest::hash_content(request.originals().payload),
+        RawObjectDigest::hash_content(material.bytes),
+    ] {
+        let path = repository
+            .join(".eqm/store/objects")
+            .join(digest.to_string());
+        let original = fs::read(&path)?;
+        assert_eq!(RawObjectDigest::hash_content(&original), digest);
+        let mut changed = original.clone();
+        changed[0] ^= 1;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::write(&path, changed)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+        let refused = index.replay_checked_verification(receipt, request, verifier, time);
+        assert!(matches!(
+            refused,
+            Err(VerificationReceiptError::Object(InstallError::Collision))
+        ));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::write(&path, original)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+        assert_eq!(
+            index
+                .replay_checked_verification(receipt, request, verifier, time)?
+                .assessment(),
+            report.assessment()
+        );
+    }
     Ok(())
 }
 
