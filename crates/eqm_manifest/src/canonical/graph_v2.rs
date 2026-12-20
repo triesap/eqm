@@ -313,7 +313,8 @@ fn environment_v2(
     Ok(projected)
 }
 
-fn waiver_v2(value: &Waiver) -> Result<Value, CanonicalizationError> {
+/// Projects the complete waiver definition used in the v2 graph identity.
+pub fn waiver_v2(value: &Waiver) -> Result<Value, CanonicalizationError> {
     Ok(object([
         ("id", json!(value.id().as_str())),
         ("revision", wire_uint(value.revision().get())),

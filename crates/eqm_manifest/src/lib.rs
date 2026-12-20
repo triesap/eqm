@@ -42,6 +42,7 @@ pub use canonical::{
     scope_bindings_v2 as project_scope_bindings_v2, semantic_graph_v2_schema_uri,
     surface as project_surface, target as project_target,
     target_configuration_v2 as project_target_configuration_v2, waiver as project_waiver,
+    waiver_v2 as project_waiver_v2,
 };
 pub use config::{ConfigError, WorkspaceConfig, select_workspace_config};
 pub use conversion::{

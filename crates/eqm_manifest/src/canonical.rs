@@ -27,7 +27,7 @@ pub use expected_selection_v2::{
 };
 pub use graph_v2::{
     CanonicalGraphV2, CanonicalProviderConfigurationV2, canonicalize_graph_v2,
-    canonicalize_provider_configuration_v2, graph_v2, semantic_graph_v2_schema_uri,
+    canonicalize_provider_configuration_v2, graph_v2, semantic_graph_v2_schema_uri, waiver_v2,
 };
 pub use obligation_v2::{
     CanonicalObligationV2, canonicalize_obligation_scope_v2, canonicalize_obligation_v2,

@@ -1,6 +1,7 @@
 //! Same-session preparation of independently declared expected selections.
 use crate::PreparedObligations;
-use eqm_domain::{ExpectedSelectionManifestDigest, Sha256Digest};
+use crate::authority::ProtectedWaiverApproval;
+use eqm_domain::{ExpectedSelectionManifestDigest, ObligationDigest, Sha256Digest};
 use eqm_engine::{
     EvaluationMode, ExpectedSelectionBindingError, ExpectedSelectionMap, FinalizedWorkspaceGraph,
     ObligationKey, RequiredUniverse, bind_expected_selections,
@@ -20,6 +21,7 @@ pub struct PreparedExpectedSelections {
     universe: RequiredUniverse,
     digests: BTreeMap<ObligationKey, Vec<ExpectedSelectionManifestDigest>>,
     evaluator_receipt: Option<Sha256Digest>,
+    waiver_approvals: BTreeMap<ObligationDigest, Vec<ProtectedWaiverApproval>>,
 }
 impl PreparedExpectedSelections {
     /// Exact universe with expectations bound into private context.
@@ -35,6 +37,12 @@ impl PreparedExpectedSelections {
 
     pub(crate) const fn evaluator_receipt(&self) -> Option<Sha256Digest> {
         self.evaluator_receipt
+    }
+
+    pub(crate) const fn waiver_approvals(
+        &self,
+    ) -> &BTreeMap<ObligationDigest, Vec<ProtectedWaiverApproval>> {
+        &self.waiver_approvals
     }
 }
 /// Preparation fails without using observed results as a fallback.
@@ -116,8 +124,22 @@ pub fn prepare_expected_selections(
         if claims.as_ref().is_some_and(|claims| claims != protected) {
             return Err(ExpectedSelectionPreparationError::CandidateMismatch);
         }
+        let receipt = prepared
+            .evaluator_receipt()
+            .ok_or(ExpectedSelectionPreparationError::ProtectedGraph)?;
         let mut selection = protected.clone();
-        selection.evaluator_receipt = prepared.evaluator_receipt().map(|receipt| receipt.digest());
+        selection.evaluator_receipt = Some(receipt.digest());
+        for approval in receipt.waiver_approvals() {
+            let declaration = approval.waiver();
+            let key = (declaration.id().clone(), declaration.revision());
+            if graph.graph().waivers().get(&key) == Some(declaration) {
+                selection
+                    .waiver_approvals
+                    .entry(approval.obligation())
+                    .or_default()
+                    .push(approval.clone());
+            }
+        }
         Ok(selection)
     }
 }
@@ -172,5 +194,6 @@ pub(crate) fn freeze_expected_selections(
         universe,
         digests,
         evaluator_receipt: None,
+        waiver_approvals: BTreeMap::new(),
     })
 }

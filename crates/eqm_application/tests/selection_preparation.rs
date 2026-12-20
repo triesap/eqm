@@ -92,6 +92,300 @@ impl AuthorityProvider for MeasuredProvider<'_> {
 }
 
 #[test]
+fn protected_waiver_approval_binds_the_current_declaration_and_execution_scope()
+-> Result<(), Box<dyn Error>> {
+    use eqm_application::authority::{
+        ApprovedAuthorityTransition, AuthorityConfigurationError, BaselineMaterial,
+        ProtectedAuthorityConfiguration, ProtectedWaiverApproval,
+    };
+    use eqm_application::{
+        PreparedObligationIdentities, PreparedSession, prepare_expected_selections,
+        prepare_obligation_identities,
+    };
+    use eqm_domain::{
+        EvidenceScopeSubject, EvidenceSubject, Facet, RequirementScenarioBindings, SelectorText,
+        Sha256Digest,
+    };
+    use eqm_engine::{
+        CoverageStatus, EvidenceOutcome, FacetEvaluationInput, FacetStatus, FreshnessStatus,
+        ScopeSubject, SupportingCheck, TrustEvaluation, TruthValue, WaiverCandidate, WaiverContext,
+        WaiverControls, WaiverEvaluation, WaiverFacetFacts, WaiverRequest, evaluate_facet_waivers,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct WaiverAuthority<'a> {
+        current: MeasuredProvider<'a>,
+        successor: Option<ProtectedAuthorityConfiguration>,
+    }
+    impl AuthorityProvider for WaiverAuthority<'_> {
+        fn load_authority(
+            &self,
+            request: &AuthorityRequest,
+        ) -> Result<eqm_application::ProtectedAuthority<'_>, AuthorityError> {
+            let current = self.current.load_authority(request)?;
+            Ok(match &self.successor {
+                Some(successor) => current.with_transition(ApprovedAuthorityTransition::new(
+                    Revision::new(2).map_err(|_| AuthorityError::Invalid)?,
+                    self.current.configuration.clone(),
+                    successor.clone(),
+                    self.current.material.clone(),
+                )),
+                None => current,
+            })
+        }
+    }
+
+    fn prepare_with_operator(
+        session: &PreparedSession,
+        release: Sha256Digest,
+        approvals: Vec<ProtectedWaiverApproval>,
+        predecessor_only: bool,
+    ) -> Result<PreparedObligationIdentities, Box<dyn Error>> {
+        let input = exact_selection()?;
+        let request =
+            AuthorityRequest::new(EvaluationMode::Release).with_release_context(Some(release));
+        let scopes = RequirementScenarioBindings::new(vec![])?;
+        let material = BaselineMaterial {
+            graph: session.finalized(),
+            scope_bindings: &scopes,
+            selection: input.clone(),
+            expected_selections: BTreeMap::new(),
+        };
+        let base = configured_baseline::configuration(request, &material)?;
+        let configuration = base.clone().with_waiver_approvals(approvals)?;
+        let provider = WaiverAuthority {
+            current: MeasuredProvider {
+                configuration,
+                material,
+                observation: Some(configured_baseline::observation(request)?),
+            },
+            successor: predecessor_only.then_some(base),
+        };
+        let prepared = prepare_protected_obligations(
+            session.finalized(),
+            EvaluationMode::Release,
+            &input,
+            Some(&provider),
+            Some(release),
+        )?;
+        let frozen = prepare_expected_selections(session.finalized(), &prepared, None)?;
+        Ok(prepare_obligation_identities(session.finalized(), &frozen)?)
+    }
+
+    let repository = example()?;
+    let now = "2026-08-15T12:00:00Z".parse()?;
+    let open = || prepare(&SessionRequest::new(None, now), repository.path());
+    let session = open()?;
+    let release = Sha256Digest::hash_content(b"operator selected release");
+    let authored = prepare_with_operator(&session, release, vec![], false)?;
+    let waiver = session
+        .finalized()
+        .graph()
+        .waivers()
+        .values()
+        .next()
+        .ok_or("fixture waiver")?;
+    let target = eqm_domain::TargetId::new("android")?;
+    let context_for = |stage: &PreparedSession,
+                       prepared: &PreparedObligationIdentities,
+                       commit: &str| {
+        let (coordinate, identity) = prepared
+            .identities()
+            .iter()
+            .find(|(key, _)| {
+                key.requirement == *waiver.scope().requirement()
+                    && key.facet == Facet::Behavior
+                    && key.subject == ScopeSubject::Target(target.clone())
+            })
+            .ok_or("fixture waiver coordinate")?;
+        let configuration = eqm_application::prepare_target_configuration(stage, &target)?.digest();
+        Ok::<_, Box<dyn Error>>(WaiverContext {
+            coordinate: coordinate.clone(),
+            identity: identity.digest(),
+            subject: EvidenceSubject::new(
+                "https://example.com/waiver-fixture".parse()?,
+                Sha256Digest::hash_content(b"fixture repository"),
+                EvidenceScopeSubject::Target(target.clone()),
+                commit.repeat(40).parse()?,
+                Some(SelectorText::new("20")?),
+                Some(Sha256Digest::hash_content(b"fixture artifact")),
+                configuration.as_digest(),
+            ),
+            target: target.clone(),
+            subjects: None,
+        })
+    };
+    let context = context_for(&session, &authored, "a")?;
+    assert!(authored.approved_waivers(&context, now).is_empty());
+    let approve = |context, time, approvers| {
+        ProtectedWaiverApproval::from_operator(
+            waiver.clone(),
+            context,
+            approvers,
+            time,
+            Sha256Digest::hash_content(b"independent fixture approval original"),
+        )
+    };
+    assert!(matches!(
+        approve(context.clone(), now, BTreeSet::new()),
+        Err(AuthorityConfigurationError::InvalidWaiverApproval)
+    ));
+    let issued = "2026-08-02T12:00:00Z".parse()?;
+    let approval = approve(context.clone(), issued, waiver.approvers().clone())?;
+    let other_subject = context_for(&session, &authored, "b")?;
+    let other_approval = approve(other_subject.clone(), issued, waiver.approvers().clone())?;
+    let protected = prepare_with_operator(
+        &session,
+        release,
+        vec![approval.clone(), other_approval],
+        false,
+    )?;
+    assert_ne!(protected.evaluator_receipt(), authored.evaluator_receipt());
+    let eligible = protected.approved_waivers(&context, now);
+    assert_eq!(eligible.len(), 1);
+    assert_eq!(eligible[0].context, &context);
+    assert_eq!(eligible[0].waiver, waiver);
+    let candidate = [WaiverCandidate {
+        waiver,
+        approval: eligible.first(),
+    }];
+    let mut facet = FacetEvaluationInput {
+        applicability: TruthValue::True,
+        context_valid: true,
+        coverage: CoverageStatus::Missing,
+        outcome: EvidenceOutcome::Missing,
+        freshness: FreshnessStatus::Fresh,
+        trust: TrustEvaluation::Sufficient,
+        structure: SupportingCheck::Passed,
+        exposure: SupportingCheck::NotRequired,
+        release: SupportingCheck::NotRequired,
+        waiver: WaiverEvaluation::NotApplied(BTreeMap::new()),
+    };
+    let satisfied_controls = BTreeSet::from([Facet::Behavior]);
+    let mut request = WaiverRequest {
+        universe: protected.universe(),
+        context: &context,
+        evaluated_on: now.calendar_date(),
+        controls: Some(WaiverControls {
+            context: &context,
+            satisfied: &satisfied_controls,
+        }),
+    };
+    let assess = |input: &FacetEvaluationInput, request: &WaiverRequest<'_>| {
+        evaluate_facet_waivers(
+            WaiverFacetFacts {
+                context: &context,
+                input,
+            },
+            request,
+            &candidate,
+        )
+    };
+    let waived = assess(&facet, &request);
+    assert_eq!(waived.status, FacetStatus::Waived);
+    assert_eq!(waived.contributing.as_ref(), Some(waiver.id()));
+    request.controls = None;
+    assert_eq!(assess(&facet, &request).status, FacetStatus::Missing);
+    request.controls = Some(WaiverControls {
+        context: &context,
+        satisfied: &satisfied_controls,
+    });
+    for outcome in [EvidenceOutcome::Unknown, EvidenceOutcome::Unstable] {
+        facet.outcome = outcome;
+        assert!(assess(&facet, &request).contributing.is_none());
+    }
+    for time in ["2026-08-02T11:59:59Z", "2026-08-31T00:00:00Z"] {
+        assert!(
+            protected
+                .approved_waivers(&context, time.parse()?)
+                .is_empty()
+        );
+    }
+    let mut wrong_policy = context.clone();
+    wrong_policy.coordinate.policy_revision = Revision::new(2)?;
+    let mut wrong_profile = context.clone();
+    let revised = example()?;
+    let revised_path = revised.path().join("eqm/profiles/audience.default.toml");
+    let revised_text = fs::read_to_string(&revised_path)?.replace("revision = 1", "revision = 2");
+    fs::write(revised_path, revised_text)?;
+    let revised_session = prepare(&SessionRequest::new(None, now), revised.path())?;
+    let profile = ProfileId::new("audience.default")?;
+    let revised_input = typed(
+        Some(PolicyReference::new(
+            PolicyId::new("consumer.critical_flow")?,
+            Some(Revision::new(1)?),
+        )),
+        vec![ProfileSelection::new(
+            profile.clone(),
+            Some(Revision::new(2)?),
+            vec![(
+                DimensionId::new("region")?,
+                Some(SymbolicValueId::new("us")?),
+            )],
+        )],
+    );
+    let revised_selection = eqm_application::prepare_obligations_from_request(
+        revised_session.finalized(),
+        EvaluationMode::Development,
+        &revised_input,
+        Some(release),
+    )?;
+    wrong_profile.coordinate.profiles = revised_selection.selection().profiles().clone();
+    assert_eq!(
+        wrong_profile.coordinate.profiles[&profile].values(),
+        context.coordinate.profiles[&profile].values()
+    );
+    assert_eq!(
+        wrong_profile.coordinate.profiles[&profile].revision(),
+        Revision::new(2)?
+    );
+    let mut wrong_release = context.clone();
+    wrong_release.coordinate.release_context = Some(Sha256Digest::hash_content(b"another release"));
+    let only_one = prepare_with_operator(&session, release, vec![approval.clone()], false)?;
+    for different in [other_subject, wrong_policy, wrong_profile, wrong_release] {
+        assert!(only_one.approved_waivers(&different, now).is_empty());
+    }
+    assert!(
+        prepare_with_operator(
+            &session,
+            release,
+            vec![approval.clone(), approval.clone()],
+            false
+        )
+        .is_err()
+    );
+    let transitioned = prepare_with_operator(&session, release, vec![approval.clone()], true)?;
+    assert!(transitioned.approved_waivers(&context, now).is_empty());
+    assert_ne!(
+        transitioned.evaluator_receipt(),
+        only_one.evaluator_receipt()
+    );
+
+    let path = repository
+        .path()
+        .join("eqm/waivers/android.signup_email.toml");
+    let original = fs::read_to_string(&path)?;
+    for changed in [
+        original.replace(
+            "facets = [\"behavior\"]",
+            "facets = [\"behavior\", \"accessibility\"]",
+        ),
+        original
+            .replace("2026-08-01", "2026-08-02")
+            .replace("2026-08-31", "2026-09-01"),
+    ] {
+        assert_ne!(changed, original);
+        fs::write(&path, changed)?;
+        let modified = open()?;
+        let pinned = prepare_with_operator(&modified, release, vec![approval.clone()], false)?;
+        let modified_context = context_for(&modified, &pinned, "a")?;
+        assert!(pinned.approved_waivers(&context, now).is_empty());
+        assert!(pinned.approved_waivers(&modified_context, now).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn identical_candidate_cannot_replace_the_measured_evaluator_or_reuse_its_receipt()
 -> Result<(), Box<dyn Error>> {
     use eqm_application::authority::{BaselineMaterial, EvaluatorObservation};

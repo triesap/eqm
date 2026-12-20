@@ -8,16 +8,18 @@
 mod baseline;
 mod evaluator;
 mod transition;
+mod waiver;
 
 pub use baseline::{BaselineMaterial, project_baseline_expectations};
 pub use evaluator::{EvaluatorIdentity, EvaluatorObservation, ProtectedEvaluatorReceipt};
 pub use transition::{AppliedAuthorityTransition, ApprovedAuthorityTransition};
+pub use waiver::ProtectedWaiverApproval;
 
 use crate::{PreparedExpectedSelections, PreparedObligations};
 use eqm_domain::{
-    AuthorityDigest, ContractDigest, ExpectedSelectionManifestDigest, ParticipationDigest,
-    PolicySelectionDigest, ProducerRef, RequirementScenarioBindingsDigest, Sha256Digest,
-    TrustConfigurationDigest,
+    AuthorityDigest, ContractDigest, ExpectedSelectionManifestDigest, ObligationDigest,
+    ParticipationDigest, PolicySelectionDigest, ProducerRef, RequirementScenarioBindingsDigest,
+    Sha256Digest, TrustConfigurationDigest, WaiverId,
 };
 use eqm_engine::{AuthorityOrigin, EvaluationMode, VerificationDimension, compare_protected_scope};
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,6 +136,8 @@ pub enum AuthorityConfigurationError {
     DuplicateIdentity,
     /// A verifier's declared dimensions omit or repeat a required check.
     InvalidDimensions,
+    /// A waiver approval lacks protected authority or duplicates an exact exception.
+    InvalidWaiverApproval,
 }
 
 impl Display for AuthorityConfigurationError {
@@ -142,6 +146,7 @@ impl Display for AuthorityConfigurationError {
             Self::InvalidOrigin => "protected evaluation requires an independently supplied origin",
             Self::MissingVerifier => "no verifier is configured for protected evaluation",
             Self::DuplicateIdentity => "protected authority repeats a program identity",
+            Self::InvalidWaiverApproval => "invalid or duplicate protected waiver approval",
             Self::InvalidDimensions => "verifier must declare each required check exactly once",
         })
     }
@@ -161,6 +166,7 @@ pub struct ProtectedAuthorityConfiguration {
     evaluator: EvaluatorIdentity,
     verifiers: BTreeMap<ProducerRef, (Sha256Digest, BTreeSet<VerificationDimension>)>,
     trust_configuration: TrustConfigurationDigest,
+    waiver_approvals: BTreeMap<(WaiverId, ObligationDigest, Sha256Digest), ProtectedWaiverApproval>,
 }
 
 impl ProtectedAuthorityConfiguration {
@@ -209,7 +215,33 @@ impl ProtectedAuthorityConfiguration {
             evaluator,
             verifiers: configured,
             trust_configuration,
+            waiver_approvals: BTreeMap::new(),
         })
+    }
+
+    /// Installs the complete independently approved exception set for this
+    /// protected configuration. An empty set grants no waiver authority.
+    pub fn with_waiver_approvals(
+        mut self,
+        approvals: Vec<ProtectedWaiverApproval>,
+    ) -> Result<Self, AuthorityConfigurationError> {
+        if !approvals.is_empty() && self.origin != AuthorityOrigin::ProtectedBaseline {
+            return Err(AuthorityConfigurationError::InvalidWaiverApproval);
+        }
+        let count = approvals.len();
+        let by_scope: BTreeMap<_, _> = approvals
+            .into_iter()
+            .map(|approval| (approval.key(), approval))
+            .collect();
+        if by_scope.len() != count {
+            return Err(AuthorityConfigurationError::InvalidWaiverApproval);
+        }
+        self.waiver_approvals = by_scope;
+        Ok(self)
+    }
+
+    pub(super) fn waiver_approvals(&self) -> impl Iterator<Item = &ProtectedWaiverApproval> {
+        self.waiver_approvals.values()
     }
 
     /// Returns whether this configuration was admitted for the exact request.

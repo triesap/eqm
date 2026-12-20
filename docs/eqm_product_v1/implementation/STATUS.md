@@ -384,7 +384,10 @@ eligibility. See the [S126 report](reports/S126.md).
 S127 qualified atomic retention and fresh revalidation of checked receipt
 provenance and exact originals. See the [S127 report](reports/S127.md).
 
-There are 127 numbered local acceptances. S128–S211 remain (84 steps). The owner approved the two real product
+S128 qualified exact protected waiver approvals and contributing-waiver
+reporting in admitted evaluation. See the [S128 report](reports/S128.md).
+
+There are 128 numbered local acceptances. S129–S211 remain (83 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

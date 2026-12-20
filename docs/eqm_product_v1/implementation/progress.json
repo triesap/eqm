@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S128",
+ "next_step": "S129",
  "implementation": "in_progress",
- "local_verification": "S127 accepted. Native macOS arm64 checked receipt retention, exact originals, fresh-store import and revalidation, full standard gate and independent review passed. 127 numbered steps accepted.",
+ "local_verification": "S128 accepted. Native macOS arm64 protected waiver scope and time, admitted contribution, freshness, full standard gate and independent review passed. 128 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2755,7 +2755,7 @@
   {
    "id": "S127",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "c93d32c5cd5f38c5afc65584f203a8292c0f3690",
    "report": "implementation/reports/S127.md",
    "verification": ["checked receipt and exact reference set retained atomically and idempotently; archive append rejected on the reserved format", "native reopen and new-store import revalidated original, material and evaluator context; altered receipt, payload and supporting bytes rejected", "native owning checks, standard workspace gate, package structure and independent source and evidence review passed"],
    "baseline_exceptions": [],
@@ -2763,11 +2763,12 @@
   },
   {
    "id": "S128",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S128.md",
+   "verification": ["exact current operator approval contributed in admitted evaluation; authored-only waiver and missing independent controls did not contribute", "widened, renewed, expired, premature, wrong policy/profile/release/subject and predecessor-only approvals were refused", "native owning checks, standard workspace gate, package structure and independent source and evidence review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S129",
@@ -3757,7 +3758,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S127 accepted. S128 pending.",
+ "planning_status": "DEV-037 product scope approved. S128 accepted. S129 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3855,10 +3856,10 @@
    "first_step": "S116",
    "last_step": "S131",
    "status": "in_progress",
-   "completed_steps": 12,
+   "completed_steps": 13,
    "total_steps": 16,
-   "accepted_steps": 12,
-   "next_step": "S128"
+   "accepted_steps": 13,
+   "next_step": "S129"
   },
   {
    "id": "EQM-P09",
@@ -4131,7 +4132,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S128",
+ "next_checkpoint": "S129",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5235,7 +5236,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S128",
+ "first_unfinished_original_step": "S129",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

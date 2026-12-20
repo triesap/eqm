@@ -1145,6 +1145,7 @@ struct ObservationSelectionAuthority<'a> {
     selection: eqm_application::PolicySelectionRequest,
     selections: eqm_engine::ExpectedSelectionMap,
     trust_configuration: Option<eqm_domain::TrustConfigurationDigest>,
+    waiver_approvals: Vec<eqm_application::authority::ProtectedWaiverApproval>,
 }
 impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
     fn load_authority(
@@ -1165,7 +1166,9 @@ impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
                 trust,
             )?,
             None => configured_baseline::configuration(*request, &material)?,
-        };
+        }
+        .with_waiver_approvals(self.waiver_approvals.clone())
+        .map_err(|_| eqm_application::AuthorityError::Invalid)?;
         Ok(
             eqm_application::ProtectedAuthority::new(configuration, material)
                 .with_evaluator_observation(configured_baseline::observation(*request)?),
@@ -1176,6 +1179,33 @@ impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
 #[test]
 fn protected_signature_request_binds_admitted_semantics_to_each_original()
 -> Result<(), Box<dyn Error>> {
+    exercise_protected_admission(ProtectedAdmissionCase::RequiredInputs)
+}
+
+#[test]
+fn admitted_failed_facet_uses_only_the_protected_waiver() -> Result<(), Box<dyn Error>> {
+    exercise_protected_admission(ProtectedAdmissionCase::ApprovedWaiver)
+}
+
+#[test]
+fn admitted_waiver_cannot_supply_its_own_compensating_controls() -> Result<(), Box<dyn Error>> {
+    exercise_protected_admission(ProtectedAdmissionCase::UnobservedControls)
+}
+
+#[test]
+fn admitted_waiver_without_operator_approval_does_not_contribute() -> Result<(), Box<dyn Error>> {
+    exercise_protected_admission(ProtectedAdmissionCase::UnapprovedWaiver)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProtectedAdmissionCase {
+    RequiredInputs,
+    ApprovedWaiver,
+    UnobservedControls,
+    UnapprovedWaiver,
+}
+
+fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<dyn Error>> {
     use eqm_application::authority::AuthorityProgram;
     use eqm_application::evaluation::AdmittedVerificationInputs;
     use eqm_application::trust::{
@@ -1211,9 +1241,36 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
     }
 
     let repository = example()?;
+    let waiver_case = case != ProtectedAdmissionCase::RequiredInputs;
+    if waiver_case {
+        let root = repository.path();
+        let waiver = root.join("eqm/waivers/android.signup_email.toml");
+        let mut authored = fs::read_to_string(&waiver)?
+            .replace("2026-08-01", "2026-01-01")
+            .replace("2026-08-31", "2026-01-30")
+            .replace("region = \"us\"", "region = \"eu\"");
+        if case != ProtectedAdmissionCase::UnobservedControls {
+            authored = authored.replace("controls = [\"behavior\"]", "controls = []");
+            let policy = root.join("eqm/policies/consumer.critical_flow.toml");
+            let without_controls = fs::read_to_string(&policy)?.replace(
+                "required_controls = [\"behavior\"]",
+                "required_controls = []",
+            );
+            fs::write(policy, without_controls)?;
+        }
+        fs::write(waiver, authored)?;
+    }
     let session = session_for(repository.path())?;
     let graph = session.finalized();
     let (mut record, mut context) = record_for_kind(&projections(&session)?, EvidenceKind::Test)?;
+    if waiver_case {
+        let EvidencePayloadV2Dto::Test { execution } = &mut record.payload else {
+            return Err("fixture executable evidence".into());
+        };
+        execution.attempts[0].outcome = "failed".to_owned();
+        execution.counts.passed = WireUint::new(0);
+        execution.counts.failed = WireUint::new(1);
+    }
     let scoped = &context.subject;
     context.subject = eqm_domain::EvidenceSubject::new(
         scoped.repository().clone(),
@@ -1342,13 +1399,60 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
     )?;
     let mut baseline_key = key.clone();
     baseline_key.release_context = None;
-    let authority = ObservationSelectionAuthority {
+    let mut authority = ObservationSelectionAuthority {
         graph,
         scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
         selection: selection.clone(),
         selections: BTreeMap::from([(baseline_key, vec![frozen_selection.clone()])]),
         trust_configuration: Some(policy.digest()?),
+        waiver_approvals: vec![],
     };
+    let evaluated_at = "2026-01-02T03:04:05Z".parse()?;
+    let target = TargetId::new("android")?;
+    let waiver = graph
+        .graph()
+        .waivers()
+        .values()
+        .next()
+        .ok_or("authored fixture waiver")?;
+    if matches!(
+        case,
+        ProtectedAdmissionCase::ApprovedWaiver | ProtectedAdmissionCase::UnobservedControls
+    ) {
+        let draft = prepare_protected_obligations(
+            graph,
+            EvaluationMode::Release,
+            &selection,
+            Some(&authority),
+            Some(release_digest),
+        )?;
+        let expected = prepare_expected_selections(graph, &draft, None)?;
+        let ids = prepare_obligation_identities(graph, &expected)?;
+        let waiver_context = eqm_engine::WaiverContext {
+            coordinate: key.clone(),
+            identity: ids
+                .identities()
+                .get(&key)
+                .ok_or("fixture waiver obligation")?
+                .digest(),
+            subject: original.result().subject().clone(),
+            target: target.clone(),
+            subjects: None,
+        };
+        assert!(
+            ids.approved_waivers(&waiver_context, evaluated_at)
+                .is_empty()
+        );
+        authority.waiver_approvals = vec![
+            eqm_application::authority::ProtectedWaiverApproval::from_operator(
+                waiver.clone(),
+                waiver_context,
+                waiver.approvers().clone(),
+                "2026-01-01T12:00:00Z".parse()?,
+                Sha256Digest::hash_content(b"protected operator approval fixture"),
+            )?,
+        ];
+    }
     let prepared = prepare_protected_obligations(
         graph,
         EvaluationMode::Release,
@@ -1358,7 +1462,6 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
     )?;
     let selected = prepare_expected_selections(graph, &prepared, None)?;
     let identities = prepare_obligation_identities(graph, &selected)?;
-    let target = TargetId::new("android")?;
     let identity = identities
         .identities()
         .get(&key)
@@ -1369,7 +1472,7 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
         subject: original.result().subject().clone(),
         grouped_subjects: None,
         trust_configuration: policy.digest()?,
-        evaluated_at: "2026-01-02T03:04:05Z".parse()?,
+        evaluated_at,
     };
     let coordinates = VerificationCoordinates {
         preparation: &prepared,
@@ -1890,7 +1993,7 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
             AdmittedVerificationInputs {
                 reports: &reports,
                 additional_required: &required,
-                future_skew: None,
+                future_skew: Some(eqm_domain::DurationMillis::new(1)?),
             },
         )?;
         let decision = &result.conformance().resolution().decisions()[&key];
@@ -1913,6 +2016,41 @@ fn protected_signature_request_binds_admitted_semantics_to_each_original()
         );
         if missing.is_some() {
             assert_ne!(decision.provisional(), eqm_engine::FacetStatus::Satisfied);
+        }
+        if case == ProtectedAdmissionCase::ApprovedWaiver && missing.is_none() {
+            assert_eq!(
+                decision.provisional(),
+                eqm_engine::FacetStatus::Failed,
+                "{decision:?}"
+            );
+            assert_eq!(
+                decision.status(),
+                eqm_engine::FacetStatus::Waived,
+                "{decision:?}"
+            );
+            assert_eq!(
+                decision
+                    .waiver()
+                    .and_then(|report| report.contributing.as_ref()),
+                Some(waiver.id())
+            );
+        } else if case == ProtectedAdmissionCase::UnobservedControls && missing.is_none() {
+            assert_eq!(decision.status(), eqm_engine::FacetStatus::Failed);
+            let assessment = decision.waiver().ok_or("waiver decision")?;
+            assert!(assessment.contributing.is_none());
+            assert!(
+                assessment.rejected[waiver.id()]
+                    .contains(&eqm_engine::WaiverInvalidReason::UnsatisfiedControls)
+            );
+        } else {
+            if case == ProtectedAdmissionCase::UnapprovedWaiver && missing.is_none() {
+                assert_eq!(decision.status(), eqm_engine::FacetStatus::Failed);
+            }
+            assert!(
+                decision
+                    .waiver()
+                    .is_none_or(|report| report.contributing.is_none())
+            );
         }
     }
     Ok(())
@@ -2040,6 +2178,7 @@ fn prepared_coordinates_with_selection(
         selection: request.clone(),
         selections: BTreeMap::from([(baseline_key, vec![selected.clone()])]),
         trust_configuration: None,
+        waiver_approvals: vec![],
     };
     let prepared = if protected {
         eqm_application::prepare_protected_obligations(
@@ -4849,6 +4988,7 @@ fn actual_protected_policy_strengthening_rejects_prior_revision_evidence()
             selection: request.clone(),
             selections: BTreeMap::from([(coordinate.clone(), vec![selection_manifest.clone()])]),
             trust_configuration: None,
+            waiver_approvals: vec![],
         };
         let obligations = prepare_protected_obligations(
             graph,

@@ -1,17 +1,19 @@
 //! Single-universe complete pre-evidence identity preparation for all adapters.
 use crate::PreparedExpectedSelections;
+use crate::authority::ProtectedWaiverApproval;
 use eqm_domain::{
     ContractDigest, ExpectedSelectionIdentityV2, ObligationIdentityInputV2, ObligationModeV2,
     ObligationOriginV2, ObligationScopeInputV2, ObligationStrengthInputV2, PolicySelectionDigest,
     PolicySelectionInputError, PolicySelectionInputV2, ProviderConfigurationDigest, ProviderId,
     ProviderScopeInputV2, ScenarioSubject, ScopeParticipationV2, SelectedDimensionStateV2,
     SelectedProfileInputV2, SemanticGraphV2Digest, Sha256Digest, TargetConfigurationDigest,
-    TargetId,
+    TargetId, UtcInstant,
 };
 use eqm_engine::{
     AuthorityOrigin, CompleteCoverageExpectation, CoverageExpectation, CoverageSubjectManifest,
     EvaluationMode, FinalizedWorkspaceGraph, ObligationKey, ProviderScope, RequiredUniverse,
-    ScopeSubject, TruthValue, VerificationBinding, exact_coverage_scope,
+    ScopeSubject, TruthValue, VerificationBinding, WaiverApproval, WaiverContext,
+    exact_coverage_scope,
 };
 use eqm_manifest::{
     CanonicalObligationV2, CanonicalizationError, canonicalize_contract_v2, canonicalize_graph_v2,
@@ -35,6 +37,7 @@ pub struct PreparedObligationIdentities {
     target_configurations: BTreeMap<TargetId, TargetConfigurationDigest>,
     provider_configurations: BTreeMap<ProviderId, ProviderConfigurationDigest>,
     evaluator_receipt: Option<Sha256Digest>,
+    waiver_approvals: BTreeMap<eqm_domain::ObligationDigest, Vec<ProtectedWaiverApproval>>,
 }
 impl PreparedObligationIdentities {
     pub(crate) fn matches_coverage_components(
@@ -141,6 +144,30 @@ impl PreparedObligationIdentities {
     #[must_use]
     pub const fn evaluator_receipt(&self) -> Option<Sha256Digest> {
         self.evaluator_receipt
+    }
+
+    /// Returns current operator approvals matching the exact prepared context.
+    /// Facet status and independently satisfied controls are evaluated separately.
+    #[must_use]
+    pub fn approved_waivers(
+        &self,
+        context: &WaiverContext,
+        evaluated_at: UtcInstant,
+    ) -> Vec<WaiverApproval<'_>> {
+        if self
+            .identities
+            .get(&context.coordinate)
+            .map(|identity| identity.digest())
+            != Some(context.identity)
+        {
+            return Vec::new();
+        }
+        self.waiver_approvals
+            .get(&context.identity)
+            .into_iter()
+            .flatten()
+            .filter_map(|approval| approval.admit(context, evaluated_at))
+            .collect()
     }
 }
 /// Fail-closed preparation errors, without graph/component or label fallbacks.
@@ -384,5 +411,6 @@ pub fn prepare_obligation_identities(
         target_configurations: known,
         provider_configurations,
         evaluator_receipt: expected.evaluator_receipt(),
+        waiver_approvals: expected.waiver_approvals().clone(),
     })
 }

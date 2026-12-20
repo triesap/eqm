@@ -17,7 +17,7 @@ use eqm_engine::{
     ObligationKey, PreciseParticipantFacet, ReferenceExpectation, ReferenceObjects,
     ReferenceSelectionError, ReferenceSelectionReport, SupportingCheck, TrustEvaluation,
     TruthValue, VerificationAssessment, VerificationBinding, VerificationFacts, VerificationObject,
-    WaiverContext, WaiverEvaluation, WaiverFacetFacts, assess_authorized_campaign,
+    WaiverCandidate, WaiverContext, WaiverEvaluation, WaiverFacetFacts, assess_authorized_campaign,
     assess_executable_selections, assess_manual_reviews, assess_reference_selections,
     evaluate_precise_participants, frozen_reference_verification, required_evidence_verification,
 };
@@ -250,7 +250,18 @@ fn interpret_facet<'a, 'v>(
                 history.constraints().observations().status()
             }),
         outcome: EvidenceOutcome::Unknown,
-        freshness: FreshnessStatus::Unknown,
+        // The engine checks matched observations against the explicit clock
+        // and policy age limit. An empty history cannot seed that check.
+        freshness: if campaign.history().is_some_and(|history| {
+            history
+                .histories()
+                .values()
+                .any(|case| case.attempts().values().any(|attempt| !attempt.is_empty()))
+        }) {
+            FreshnessStatus::Fresh
+        } else {
+            FreshnessStatus::Unknown
+        },
         trust: TrustEvaluation::Unknown,
         structure: SupportingCheck::NotRequired,
         exposure: SupportingCheck::NotRequired,
@@ -360,6 +371,25 @@ pub fn evaluate_admitted_participant_conformance_with_verification<'a>(
             Ok((key, facet))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let approvals: BTreeMap<_, Vec<_>> = interpreted
+        .iter()
+        .map(|(key, facet)| (key, prepared.approved_waivers(&facet.context, evaluated_at)))
+        .collect();
+    let waiver_candidates: BTreeMap<_, Vec<_>> = approvals
+        .iter()
+        .map(|(&key, grants)| {
+            (
+                key,
+                grants
+                    .iter()
+                    .map(|approval| WaiverCandidate {
+                        waiver: approval.waiver,
+                        approval: Some(approval),
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
     let facets = interpreted
         .iter()
         .map(|(key, prepared)| {
@@ -372,7 +402,7 @@ pub fn evaluate_admitted_participant_conformance_with_verification<'a>(
                     },
                     expected: &prepared.context,
                     controls: None,
-                    waivers: &[],
+                    waivers: waiver_candidates.get(key).map_or(&[], Vec::as_slice),
                     evidence: prepared.outcome.as_ref().map(OutcomeReport::evidence),
                     campaign: Some(&prepared.campaign),
                     verification: FacetVerification {

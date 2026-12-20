@@ -116,7 +116,7 @@ impl ProtectedEvaluatorReceipt {
         let authority = configuration.baseline().authority;
         let trust_configuration = configuration.trust_configuration();
         let identity = measured.identity;
-        let bytes = serde_json::to_vec(&(
+        let base_receipt = serde_json::to_vec(&(
             "eqm:protected-evaluator-receipt:v1",
             match request.mode {
                 EvaluationMode::Development => return Err(AuthorityError::Invalid),
@@ -137,6 +137,20 @@ impl ProtectedEvaluatorReceipt {
             trust_configuration.to_string(),
         ))
         .map_err(|_| AuthorityError::Invalid)?;
+        let approvals: Vec<_> = configuration
+            .waiver_approvals()
+            .map(|approval| approval.digest().to_string())
+            .collect();
+        let bytes = if approvals.is_empty() {
+            base_receipt
+        } else {
+            serde_json::to_vec(&(
+                "eqm:protected-evaluator-waiver-receipt:v1",
+                Sha256Digest::hash_content(&base_receipt).to_string(),
+                approvals,
+            ))
+            .map_err(|_| AuthorityError::Invalid)?
+        };
         Ok(Self {
             request,
             identity,
@@ -178,6 +192,10 @@ impl ProtectedEvaluatorReceipt {
                 identity: identity.clone(),
                 artifact: *artifact,
             })
+    }
+
+    pub(crate) fn waiver_approvals(&self) -> impl Iterator<Item = &super::ProtectedWaiverApproval> {
+        self.operator_configuration.waiver_approvals()
     }
 
     /// Returns exact versioned receipt bytes for later recording.
