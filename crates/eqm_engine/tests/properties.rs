@@ -536,6 +536,7 @@ fn a_real_empty_derivation_cannot_create_release_authorization() -> Result<(), B
         policy_digest: digest,
         profile_values_digest: digest,
         evidence_set_digest: digest,
+        decision_digest: digest,
         runtime_facts_digest: digest,
         trust_config_digest: digest,
         release_record_digest: digest,

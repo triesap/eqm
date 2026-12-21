@@ -2190,6 +2190,586 @@ fn evaluation_time() -> Result<UtcInstant, Box<dyn Error>> {
     Ok("2026-01-02T03:04:05Z".parse()?)
 }
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn provider_only_release_support_verifies_and_freezes_for_the_exact_depender()
+-> Result<(), Box<dyn Error>> {
+    use eqm_application::authority::{AuthorityProgram, BaselineMaterial};
+    use eqm_application::evaluation::{
+        FrozenVerificationReports, prepare_frozen_release_participant_inputs,
+    };
+    use eqm_application::storage::sqlite::{
+        FreezeEvaluationError, FreezeEvaluationRequest, FrozenSupportingInput,
+        FrozenVerificationInput, ReadOnlyEvidenceIndex, StoreEvidenceIndex,
+        SupportingRecordExpectation,
+    };
+    use eqm_application::storage::{
+        StoreLocation, initialize_store_roots, install_staged_evidence_object,
+        open_read_only_store, stage_evidence_object,
+    };
+    use eqm_application::trust::{
+        MaterialValidity, SignerAuthorization, SignerIdentityKind, SignerPurpose,
+        VerificationEligibility, grouped_signer_scope_digest, verification_subject_digest,
+    };
+    use eqm_application::{
+        AdapterVerification, VerificationCoordinates, VerificationError, VerificationMaterial,
+        VerificationMaterialRole, VerificationOriginals, VerificationPolicy, VerificationRequest,
+        prepare_expected_selections, prepare_obligation_identities, verify_protected_input,
+    };
+    use eqm_domain::*;
+    use eqm_engine::{
+        CoverageSubjectManifest, ReleaseSubject, ScopeSubject, VerificationBinding,
+        VerificationCheck, VerificationDimension, VerificationObject,
+    };
+    use eqm_protocol::{
+        CheckedSubjectManifestV2, ExpectedSubjectAxis, ExpectedSubjectConfiguration,
+        ExpectedSubjectContext, SubjectMatchMode, WireUint, match_subjects,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    let repository = example()?;
+    let root = repository.path();
+    let config = root.join("eqm.toml");
+    let workspace = fs::read_to_string(&config)?
+        .replace(
+            "[targets.android]",
+            "[targets.android]\ndepends_on = [\"ios\"]",
+        )
+        .replace(
+            "[targets.ios]",
+            "[targets.ios]\nproviders = [\"provider.fixture\"]",
+        );
+    fs::write(
+        config,
+        format!(
+            "{workspace}\n[targets.web]\nroot = \"apps/web\"\nplatform = \"web\"\nframework = \"fixture\"\nowners = [\"owner://team/web\"]\n"
+        ),
+    )?;
+    fs::create_dir_all(root.join("apps/web"))?;
+    let contracts = root.join("eqm/contracts");
+    let requirement = contracts.join("auth.signup.identifier.toml");
+    fs::write(
+        &requirement,
+        fs::read_to_string(&requirement)?.replace("each_target", "end_to_end"),
+    )?;
+    let provider_id = ProviderId::new("provider.fixture")?;
+    fs::write(
+        contracts.join("provider.fixture.toml"),
+        format!(
+            "schema = \"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/manifest/provider.schema.json\"\nid = \"{provider_id}\"\nconfiguration_digest = \"{}\"\nowners = [\"owner://team/providers\"]\n",
+            Sha256Digest::hash_content(b"provider configuration"),
+        ),
+    )?;
+    fs::write(
+        contracts.join("scenario.provider_only.toml"),
+        r#"schema = "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/manifest/scenario.schema.json"
+id = "scenario.provider_only"
+revision = 1
+[[participants]]
+id = "mailer"
+role = "provider"
+[participants.subject]
+provider = "provider.fixture"
+"#,
+    )?;
+    let time = evaluation_time()?;
+    let session = prepare(&SessionRequest::new(None, time), root)?;
+    let graph = session.finalized();
+    let target = TargetId::new("android")?;
+    let wrong_target = TargetId::new("web")?;
+    let target_config = |target| {
+        Ok::<_, Box<dyn Error>>(
+            eqm_manifest::canonicalize_target_configuration_v2(
+                graph
+                    .graph()
+                    .targets()
+                    .get(target)
+                    .ok_or("configured target")?,
+            )?
+            .digest(),
+        )
+    };
+    let configuration = target_config(&target)?;
+    let wrong_configuration = target_config(&wrong_target)?;
+    let provider_configuration = eqm_manifest::canonicalize_provider_configuration_v2(
+        graph
+            .graph()
+            .providers()
+            .get(&provider_id)
+            .ok_or("configured provider")?,
+    )?
+    .digest();
+    let scenario = graph
+        .graph()
+        .scenarios()
+        .values()
+        .next()
+        .ok_or("provider-only scenario")?;
+    let requirement = FullRequirementId::new("account.create.signup.identifier#email_default")?;
+    let scopes = RequirementScenarioBindings::new(vec![(
+        requirement.clone(),
+        ScenarioRef::new(scenario.id().clone(), scenario.revision()),
+    )])?;
+    let repository_id: RepositoryIdentity = "https://example.com/provider-only-fixture".parse()?;
+    let commit: SourceCommit = "a".repeat(40).parse()?;
+    let build = SelectorText::new("42")?;
+    let artifact = Sha256Digest::hash_content(b"fixture artifact");
+    let source = Sha256Digest::hash_content(b"fixture source");
+    let repository_digest = Sha256Digest::hash_content(repository_id.as_str().as_bytes());
+    let subject_for = |target: &TargetId, config: TargetConfigurationDigest| {
+        EvidenceSubject::new(
+            repository_id.clone(),
+            repository_digest,
+            EvidenceScopeSubject::Target(target.clone()),
+            commit.clone(),
+            Some(build.clone()),
+            Some(artifact),
+            config.as_digest(),
+        )
+    };
+    let subject = subject_for(&target, configuration);
+    let unassigned = subject_for(&wrong_target, wrong_configuration);
+    let foreign_config = subject_for(&target, wrong_configuration);
+    let occurrence = OccurrenceId::new("mailer")?;
+    let provider_axis = ExpectedSubjectAxis {
+        repository: repository_id.clone(),
+        source_commit: commit.clone(),
+        source_content_digest: Some(source),
+        configuration: ExpectedSubjectConfiguration::Provider(provider_configuration),
+        build_id: Some(build.clone()),
+        artifact_digest: Some(artifact),
+    };
+    let entry = |id: &str, key: &str, config: String| {
+        let mut entry = serde_json::json!({
+            "occurrence": id, "repository": repository_id.as_str(), "source_commit": commit.as_str(),
+            "source_content_digest": source.to_string(), "build_id": build.as_str(), "artifact_digest": artifact.to_string(),
+        });
+        entry[key] = serde_json::json!(config);
+        entry
+    };
+    let manifest_bytes = |entries| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": eqm_protocol::SUBJECT_MANIFEST_SCHEMA_V2.to_string(), "id": "fixture.provider_only",
+            "revision": WireUint::new(1), "entries": entries,
+        }))
+    };
+    let provider_entry = entry(
+        "mailer",
+        "provider_configuration_digest",
+        provider_configuration.to_string(),
+    );
+    let group = Arc::new(CoverageSubjectManifest {
+        participants: scenario.participants().clone(),
+        subjects: match_subjects(
+            &CheckedSubjectManifestV2::from_bytes(&manifest_bytes(vec![provider_entry.clone()])?)?,
+            &ExpectedSubjectContext::new([(occurrence.clone(), provider_axis.clone())])?,
+            SubjectMatchMode::Completeness,
+        )?,
+    });
+    assert!(
+        group
+            .participants
+            .iter()
+            .all(|actor| matches!(actor.subject(), ScenarioSubject::Provider(_)))
+    );
+
+    let producer: ProducerRef = "producer://ci/fixture/release".parse()?;
+    let mut record = serde_json::json!({
+        "schema": eqm_protocol::RELEASE_RECORD_SCHEMA.to_string(), "target": target.as_str(),
+        "app_version": "1.0.0", "build_number": build.as_str(), "source_commit": commit.as_str(),
+        "artifact_digest": artifact.to_string(), "channel": "production", "released_at": time.to_string(),
+        "producer": producer.as_str(), "claimed_trust": "signed_ci",
+    });
+    let release_digest = Sha256Digest::hash_content(&serde_json::to_vec(&record)?);
+    record["record_digest"] = serde_json::json!(release_digest.to_string());
+    let release_bytes = serde_json::to_vec(&record)?;
+    let (_, release_record) = eqm_protocol::ReleaseRecordDto::decode(&release_bytes)?;
+    let release_subject = ReleaseSubject::from(&release_record);
+    let grouped_digest = grouped_signer_scope_digest(&group);
+    let grant = SignerAuthorization {
+        signer: SelectorText::new("fixture signer")?,
+        identity_kind: SignerIdentityKind::Email,
+        issuer: SelectorText::new("fixture issuer")?,
+        repository: repository_id.clone(),
+        repository_id: repository_digest,
+        scope: subject.scope().clone(),
+        grouped_manifest: Some(grouped_digest),
+        purpose: SignerPurpose::Release,
+    };
+    let roots = b"synthetic fixture roots";
+    let roots_digest = Sha256Digest::hash_content(roots);
+    let revocation = serde_json::to_vec(&serde_json::json!({
+        "trustRoot": roots_digest.to_string(), "signer": grant.credential_digest().to_string(), "revoked": false,
+    }))?;
+    let revocation_digest = Sha256Digest::hash_content(&revocation);
+    let validity = MaterialValidity {
+        valid_from: "2025-01-01T00:00:00Z".parse()?,
+        expires_at: "2099-01-01T00:00:00Z".parse()?,
+    };
+    let policy = VerificationPolicy {
+        verifier: "producer://release/test_baseline/test-verifier".parse()?,
+        signer: grant.signer.clone(),
+        issuer: grant.issuer.clone(),
+        signer_authorization: grant.digest()?,
+        additional_signer_authorizations: BTreeSet::new(),
+        builder: "producer://ci/fixture/builder".parse()?,
+        builder_parameters: Some(BTreeMap::new()),
+        // Admit all three claims by policy so the refusals exercise scope checks.
+        subjects: [&subject, &unassigned, &foreign_config]
+            .into_iter()
+            .map(|subject| verification_subject_digest(subject, Some(&group)))
+            .collect::<Result<_, _>>()?,
+        eligibility: Some(VerificationEligibility {
+            maximum_signature_age: DurationMillis::new(3_600_000)?,
+            material_validity: BTreeMap::from([
+                (roots_digest, validity),
+                (revocation_digest, validity),
+            ]),
+        }),
+        producer,
+        required_material: BTreeMap::from([
+            (roots_digest, VerificationMaterialRole::TrustRoots),
+            (revocation_digest, VerificationMaterialRole::Revocation),
+        ]),
+    };
+    let input = exact_selection()?;
+    let authority_request =
+        AuthorityRequest::new(EvaluationMode::Release).with_release_context(Some(release_digest));
+    let material = BaselineMaterial {
+        graph,
+        scope_bindings: &scopes,
+        selection: input.clone(),
+        expected_selections: BTreeMap::new(),
+    };
+    let evaluator = configured_baseline::evaluator_identity()?;
+    let adapter = VerificationFixtureAdapter::new(AuthorityProgram {
+        identity: policy.verifier.clone(),
+        artifact: Sha256Digest::hash_content(b"test-verifier"),
+    });
+    let mut authority = MeasuredProvider {
+        configuration: configured_baseline::configuration_with_pins(
+            authority_request,
+            &material,
+            evaluator.clone(),
+            policy.digest()?,
+        )?,
+        material,
+        observation: Some(
+            eqm_application::authority::EvaluatorObservation::from_operator(
+                authority_request,
+                evaluator.clone(),
+            ),
+        ),
+        verifier: Some(&adapter),
+    };
+    let draft = prepare_protected_obligations(
+        graph,
+        EvaluationMode::Release,
+        &input,
+        Some(&authority),
+        Some(release_digest),
+    )?;
+    let key = draft
+        .universe()
+        .coordinates()
+        .iter()
+        .find(|key| key.requirement == requirement && key.facet == Facet::Behavior)
+        .ok_or("provider-only obligation")?
+        .clone();
+    assert!(
+        matches!(&key.subject, ScopeSubject::Scenario(scope) if scope.selected_targets().contains(&target) && !scope.selected_targets().contains(&wrong_target))
+    );
+    let definition = graph
+        .graph()
+        .bindings()
+        .get(&BindingId::new("binding.android.auth_signup")?)
+        .ok_or("fixture binding")?;
+    let spec = definition
+        .evidence()
+        .get(&EvidenceSpecId::new("identifier_behavior")?)
+        .ok_or("fixture specification")?;
+    let expected = ExpectedSelectionManifest::new(
+        ExpectedSelectionSource {
+            binding: definition.id().clone(),
+            binding_revision: definition.revision(),
+            binding_digest: eqm_manifest::canonicalize_binding_v2(definition)?.digest(),
+            specification: spec.id().clone(),
+            specification_digest: eqm_manifest::canonicalize_evidence_spec_v2(spec)?.digest(),
+            plan: "plan.fixture".parse()?,
+            campaign: "campaign.fixture".parse()?,
+        },
+        EvidenceKind::Test,
+        SelectionCountUnit::LogicalTestCase,
+        vec![LogicalCaseId::new("case.fixture")?],
+        vec![],
+        false,
+    )?;
+    let selection_digest = eqm_manifest::canonicalize_expected_selection_v2(&expected)?.digest();
+    let mut baseline_key = key.clone();
+    baseline_key.release_context = None;
+    authority
+        .material
+        .expected_selections
+        .insert(baseline_key, vec![expected]);
+    authority.configuration = configured_baseline::configuration_with_pins(
+        authority_request,
+        &authority.material,
+        evaluator,
+        policy.digest()?,
+    )?;
+    let prepared = prepare_protected_obligations(
+        graph,
+        EvaluationMode::Release,
+        &input,
+        Some(&authority),
+        Some(release_digest),
+    )?;
+    let identities = prepare_obligation_identities(
+        graph,
+        &prepare_expected_selections(graph, &prepared, None)?,
+    )?;
+    let binding = VerificationBinding {
+        object: VerificationObject::Release(release_digest),
+        obligation: identities.identities()[&key].digest(),
+        subject: subject.clone(),
+        grouped_subjects: Some(group.clone()),
+        trust_configuration: policy.digest()?,
+        evaluated_at: time,
+    };
+    let signature = b"synthetic fixture signature";
+    let originals = || VerificationOriginals {
+        payload: &release_bytes,
+        payload_digest: Sha256Digest::hash_content(&release_bytes),
+        material: BTreeMap::from([
+            (
+                Sha256Digest::hash_content(signature),
+                VerificationMaterial {
+                    role: VerificationMaterialRole::Signature,
+                    bytes: signature,
+                },
+            ),
+            (
+                roots_digest,
+                VerificationMaterial {
+                    role: VerificationMaterialRole::TrustRoots,
+                    bytes: roots,
+                },
+            ),
+            (
+                revocation_digest,
+                VerificationMaterial {
+                    role: VerificationMaterialRole::Revocation,
+                    bytes: &revocation,
+                },
+            ),
+        ]),
+    };
+    let coordinates = VerificationCoordinates {
+        preparation: &prepared,
+        identities: &identities,
+        coordinate: &key,
+        target: &target,
+        binding: &binding,
+    };
+    let checked = VerificationRequest::for_release_record(
+        originals(),
+        coordinates,
+        &policy,
+        &release_subject,
+    )?
+    .with_signer_authorization(&grant)?;
+    let rejected = [
+        (
+            &wrong_target,
+            VerificationBinding {
+                subject: unassigned,
+                ..binding.clone()
+            },
+        ),
+        (
+            &target,
+            VerificationBinding {
+                subject: foreign_config,
+                ..binding.clone()
+            },
+        ),
+        (&wrong_target, binding.clone()),
+    ];
+    for (target, rejected) in &rejected {
+        assert!(matches!(
+            VerificationRequest::new(
+                originals(),
+                VerificationCoordinates {
+                    target,
+                    binding: rejected,
+                    ..coordinates
+                },
+                &policy
+            ),
+            Err(VerificationError::InvalidRequest)
+        ));
+    }
+    adapter.result.replace(Some(AdapterVerification {
+        request: checked.identity(),
+        checks: VerificationDimension::ALL
+            .into_iter()
+            .map(|dimension| (dimension, VerificationCheck::Passed))
+            .collect(),
+        authenticated_signing_times: BTreeSet::from([time]),
+        signer: Some(grant.signer.clone()),
+        signer_identity_kind: Some(grant.identity_kind),
+        issuer: Some(grant.issuer.clone()),
+        signer_authorization: Some(grant.digest()?),
+        builder: Some(policy.builder.clone()),
+        builder_parameters: policy.builder_parameters.clone(),
+        producer: Some(policy.producer.clone()),
+        subject: Some(subject.clone()),
+        grouped_subject: Some(grouped_digest),
+        selection: Some(selection_digest),
+        material: Some(
+            checked
+                .originals()
+                .material
+                .iter()
+                .map(|(digest, material)| (*digest, material.role))
+                .collect(),
+        ),
+        effective_trust: Some(TrustLevel::SignedCi),
+        source_content: None,
+    }));
+    let report = verify_protected_input(&checked, &adapter, time)?;
+    assert_eq!(
+        report.effective_trust(),
+        Some(TrustLevel::SignedCi),
+        "{:?}",
+        report.assessment()
+    );
+
+    let target_occurrence = OccurrenceId::new("exact_depender")?;
+    let candidate_context = ExpectedSubjectContext::new([
+        (occurrence, provider_axis.clone()),
+        (
+            target_occurrence.clone(),
+            ExpectedSubjectAxis {
+                configuration: ExpectedSubjectConfiguration::Target(configuration),
+                ..provider_axis
+            },
+        ),
+    ])?;
+    let subjects_bytes = manifest_bytes(vec![
+        entry(
+            target_occurrence.as_str(),
+            "target_configuration_digest",
+            configuration.to_string(),
+        ),
+        provider_entry,
+    ])?;
+    let subjects = CheckedSubjectManifestV2::from_bytes(&subjects_bytes)?;
+    let repository = root.canonicalize()?;
+    let location = || StoreLocation::Development {
+        repository: &repository,
+    };
+    let store = initialize_store_roots(location())?;
+    let install = |bytes: &[u8]| -> Result<_, Box<dyn Error>> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(bytes)?;
+        let staged = stage_evidence_object(
+            &store,
+            &file,
+            NonZeroUsize::new(bytes.len()).ok_or("fixture bytes")?,
+        )?;
+        Ok(install_staged_evidence_object(&staged)?)
+    };
+    let subjects_original = install(&subjects_bytes)?;
+    let release_original = install(&release_bytes)?;
+    let subjects_expected = || SupportingRecordExpectation::SubjectManifest {
+        digest: subjects.digest(),
+        context: &candidate_context,
+        mode: SubjectMatchMode::Completeness,
+    };
+    let release_expected = || SupportingRecordExpectation::Release {
+        subject: &release_subject,
+        digest: release_digest,
+    };
+    let mut writer = StoreEvidenceIndex::open(&store)?;
+    assert!(writer.commit_supporting_original(&subjects_original, &subjects_expected())?);
+    assert!(writer.commit_supporting_original(&release_original, &release_expected())?);
+    let receipt = writer.commit_checked_verification(&checked, &report)?;
+    drop(writer);
+    let read_only = open_read_only_store(location())?.ok_or("fixture read-only store")?;
+    let mut reader = ReadOnlyEvidenceIndex::open(&read_only)?.ok_or("fixture read-only index")?;
+    let supporting = [FrozenSupportingInput {
+        raw: release_original.digest(),
+        expected: release_expected(),
+    }];
+    let verification = [FrozenVerificationInput::for_checked_request(
+        receipt, &checked,
+    )?];
+    let comparisons = BTreeMap::new();
+    let required = BTreeMap::from([(key.clone(), BTreeSet::from([binding.clone()]))]);
+    let references = NonZeroUsize::new(32).ok_or("fixture reference budget")?;
+    let bytes = NonZeroUsize::new(128 * 1024).ok_or("fixture byte budget")?;
+    let freeze_request = || FreezeEvaluationRequest {
+        identities: &identities,
+        evaluator: prepared.evaluator_receipt(),
+        campaigns: &[],
+        comparisons: &comparisons,
+        subjects: FrozenSupportingInput {
+            raw: subjects_original.digest(),
+            expected: subjects_expected(),
+        },
+        supporting: &supporting,
+        verification: &verification,
+        required_verification: &required,
+        evaluated_at: time,
+        references,
+        bytes,
+    };
+    let frozen = reader.freeze_evaluation_inputs(freeze_request())?;
+    for (_, rejected) in rejected.into_iter().take(2) {
+        let required = BTreeMap::from([(key.clone(), BTreeSet::from([rejected]))]);
+        assert!(matches!(
+            reader.freeze_evaluation_inputs(FreezeEvaluationRequest {
+                required_verification: &required,
+                ..freeze_request()
+            }),
+            Err(FreezeEvaluationError::ForeignContext)
+        ));
+    }
+    assert_eq!(frozen.verification()[0].binding(), &binding);
+    assert_eq!(frozen.verification()[0].receipt().digest(), receipt);
+    let facets = identities
+        .universe()
+        .coordinates()
+        .iter()
+        .cloned()
+        .map(|coordinate| (coordinate, None))
+        .collect();
+    let reports = [(&checked, &report)];
+    let input = prepare_frozen_release_participant_inputs(
+        &frozen,
+        facets,
+        policy.digest()?,
+        FrozenVerificationReports {
+            reports: &reports,
+            future_skew: None,
+        },
+        &subject,
+    )?;
+    let result = eqm_application::evaluation::evaluate_frozen_participant_conformance(input)?;
+    assert_eq!(
+        result.unavailable_verification()[&key],
+        BTreeSet::from([binding])
+    );
+    Ok(())
+}
+
 fn request(origin: AuthorityOrigin, region: &str) -> Result<PolicyProfileRequest, Box<dyn Error>> {
     Ok(PolicyProfileRequest::new(
         origin,

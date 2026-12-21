@@ -50,6 +50,7 @@ pub use complete_coverage::{
     CompleteCoverageError, CompleteCoverageExpectation, CompleteCoverageMismatch,
     CompleteCoverageReport, CompleteEvidenceCandidate, CoverageSubjectManifest,
     MAX_COMPLETE_COVERAGE_WORK, evaluate_complete_evidence_coverage, exact_coverage_scope,
+    exact_grouped_supporting_scope,
 };
 pub use conformance::{
     CompleteParticipantConformance, CompletePolicyResolution, ConformanceError, EvaluatedFacets,
@@ -60,8 +61,9 @@ pub use conformance::{
     VerificationReason, VerificationStatus, aggregate_participant_conformance,
     assess_independent_verification, evaluate_complete_target_conformance, evaluate_facet_decision,
     evaluate_facet_status, evaluate_precise_facet_decision, evaluate_precise_participants,
-    evaluate_required_facets, evaluate_target_conformance, frozen_reference_verification,
-    required_evidence_verification,
+    evaluate_precise_release_participants, evaluate_required_facets, evaluate_target_conformance,
+    frozen_reference_verification, frozen_reference_verification_with_release,
+    required_evidence_verification, required_evidence_verification_with_release,
 };
 pub use coverage::{
     CoverageExpectation, CoverageMismatch, CoverageReport, CoverageStatus, EvidenceCandidate,
@@ -110,8 +112,8 @@ pub use outcomes::{
     ManualReviewSlot, ReferenceComparison, ReferenceExpectation, ReferenceObjects,
     ReferenceSelectionError, ReferenceSelectionReport, aggregate_evidence_outcomes,
     assess_campaign_retry_history, assess_executable_selections, assess_logical_count_constraints,
-    assess_manual_reviews, assess_reference_selections, collect_logical_observations,
-    validate_logical_count_context,
+    assess_manual_reviews, assess_reference_selections, assess_reference_selections_with_release,
+    collect_logical_observations, validate_logical_count_context,
 };
 pub use release::{
     ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus, ReleaseSubject,

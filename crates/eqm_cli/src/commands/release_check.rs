@@ -1,29 +1,29 @@
 //! Exact release-subject gate over immutable records and prepared evidence.
 
-use super::{CommandExecution, attest, evaluation};
+#[cfg(test)]
+use super::attest;
+use super::{CommandExecution, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use eqm_application::AuthorityError;
 use eqm_application::evaluation::local_acquisition_profiles;
 use eqm_application::release::prepare_release_candidate;
-use eqm_domain::{
-    DurationMillis, EvidenceSubject, ReleaseRecord, RepoPath, Sha256Digest, TargetId,
-    TrustConfigurationDigest, TrustLevel, UtcInstant,
+#[cfg(test)]
+use eqm_domain::{DurationMillis, EvidenceScopeSubject, EvidenceSubject, SelectorText};
+use eqm_domain::{ReleaseRecord, RepoPath, Sha256Digest, TargetId, TrustLevel, UtcInstant};
+use eqm_engine::{
+    FacetStatus, ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus, ReleaseSubject,
+    TargetConformance, evaluate_release_gate,
 };
 #[cfg(test)]
-use eqm_domain::{EvidenceScopeSubject, SelectorText};
-use eqm_engine::{
-    CoverageStatus, EvidenceOutcome, FacetEvaluationInput, FacetStatus, FreshnessStatus,
-    ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus, ReleaseSubject,
-    ScopeSubject, SupportingCheck, TargetConformance, TrustEvaluation, TruthValue,
-    VerificationBinding, VerificationObject, WaiverEvaluation, evaluate_release_gate,
-};
+use eqm_engine::{ScopeSubject, VerificationBinding, VerificationObject};
 use eqm_protocol::{
-    CommandIdentity, EvaluationModeDto, EvidencePayloadDto, EvidenceResultDto,
-    InvocationContextDto, ReleaseCheckResultDto, ReleaseRecordDto, ReportEnvelope, RuntimeFactDto,
-    RuntimeFactsDto, ScopeSubjectDto,
+    CommandIdentity, EvaluationModeDto, InvocationContextDto, ReleaseCheckResultDto,
+    ReleaseRecordDto, ReportEnvelope, RuntimeFactDto, RuntimeFactsDto,
 };
+#[cfg(test)]
+use eqm_protocol::{EvidencePayloadDto, EvidenceResultDto};
 #[cfg(test)]
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,40 +55,55 @@ fn execute_with_authority(
     let session = prepare(&request, start)?;
     let input = evaluation::release_selection_request(policy.as_deref(), &profiles, &scenarios)?;
     let assessed = assess_release(&session, &input, &record_path, authority)?;
-    release_execution(
-        &session,
-        assessed.record,
-        assessed.status,
-        assessed.conformance,
-        assessed.exposure,
-        now,
-        offline,
-    )
+    release_execution(&session, assessed, now, offline)
 }
 
 pub(super) struct ReleaseAssessment {
     record: ReleaseRecordDto,
+    subject: ReleaseRecord,
+    scope: Option<eqm_application::PreparedObligationIdentities>,
+    outcome: ReleaseOutcome,
+}
+
+struct ReleaseOutcome {
     status: ReleaseGateStatus,
     conformance: Option<TargetConformance>,
     exposure: &'static str,
+    waivers: BTreeSet<eqm_domain::WaiverId>,
     runtime: BTreeMap<String, ReleaseCheck>,
-    scope: Option<ReleaseScope>,
-    subject: ReleaseRecord,
     unavailability: Option<&'static str>,
 }
 
-struct ReleaseScope {
-    conformance: eqm_engine::CompleteParticipantConformance,
-    identities: eqm_application::PreparedObligationIdentities,
-}
-
 impl ReleaseAssessment {
+    fn unavailable(
+        candidate: eqm_application::release::PreparedReleaseCandidate<'_>,
+        scope: Option<eqm_application::PreparedObligationIdentities>,
+        exposure: &'static str,
+        reason: &'static str,
+    ) -> Self {
+        let (record, subject, _) = candidate.into_record();
+        Self {
+            record,
+            subject,
+            scope,
+            outcome: ReleaseOutcome {
+                status: ReleaseGateStatus::Unknown,
+                conformance: None,
+                exposure,
+                waivers: BTreeSet::new(),
+                runtime: BTreeMap::new(),
+                unavailability: Some(reason),
+            },
+        }
+    }
+
     pub(super) fn describes_column(&self, column: &eqm_engine::MatrixAxisKey) -> bool {
         matches!(column, eqm_engine::MatrixAxisKey::Target(target) if target == self.subject.target())
     }
 
     pub(super) fn unavailable_reason(&self) -> &'static str {
-        self.unavailability
+        self.outcome
+            .unavailability
             .unwrap_or("The exact release assessment lacks required verified input for this cell.")
     }
 
@@ -99,7 +114,7 @@ impl ReleaseAssessment {
         &eqm_application::PreparedObligationIdentities,
     )> {
         let scope = self.scope.as_ref()?;
-        Some((scope.conformance.resolution().universe(), &scope.identities))
+        Some((scope.universe(), scope))
     }
 }
 
@@ -149,13 +164,13 @@ pub(super) fn project_release_assessment(
                 continue;
             }
             cell.value.status = match &cell.row {
-                MatrixAxisKey::ReleaseGate => match assessment.status {
+                MatrixAxisKey::ReleaseGate => match assessment.outcome.status {
                     ReleaseGateStatus::Pass => MatrixStatus::Pass,
                     ReleaseGateStatus::Conditional => MatrixStatus::Conditional,
                     ReleaseGateStatus::Fail => MatrixStatus::Fail,
                     ReleaseGateStatus::Unknown => MatrixStatus::Unknown,
                 },
-                MatrixAxisKey::Unit(unit) => match assessment.runtime.get(unit.as_str()) {
+                MatrixAxisKey::Unit(unit) => match assessment.outcome.runtime.get(unit.as_str()) {
                     Some(ReleaseCheck::Match) => MatrixStatus::Pass,
                     Some(ReleaseCheck::Waived) => MatrixStatus::Conditional,
                     Some(ReleaseCheck::Mismatch) => MatrixStatus::Fail,
@@ -174,7 +189,6 @@ pub(super) fn assess_release(
     record_path: &str,
     authority: &impl ReleaseTrustAuthority,
 ) -> Result<ReleaseAssessment, Box<dyn Error>> {
-    let now = session.evaluation_time();
     let candidate = prepare_release_candidate(session, &RepoPath::new(record_path)?)?;
     let prepared = match candidate.prepare_authority(input, authority.graph_provider()) {
         Ok(prepared) => prepared,
@@ -183,247 +197,189 @@ pub(super) fn assess_release(
             | AuthorityError::Unavailable
             | AuthorityError::EvaluatorUnavailable,
         )) => {
-            let (record_dto, record, _) = candidate.into_record();
-            return Ok(ReleaseAssessment {
-                record: record_dto,
-                status: ReleaseGateStatus::Unknown,
-                conformance: None,
-                exposure: "protected_authority:unknown",
-                runtime: BTreeMap::new(),
-                scope: None,
-                subject: record,
-                unavailability: Some("Independent protected release authority is unavailable."),
-            });
+            return Ok(ReleaseAssessment::unavailable(
+                candidate,
+                None,
+                "protected_authority:unknown",
+                "Independent protected release authority is unavailable.",
+            ));
         }
         Err(error) => return Err(error.into()),
     };
-    let target_configuration = candidate.target_configuration();
-    let selection = prepared.selection();
-    let obligations = prepared.derivation();
-    // The protected denominator is fixed before any evidence is read or filtered.
-    let paths = attest::evidence_paths(session, &BTreeSet::new())?;
-    let evidence = attest::read_evidence_originals(session, &paths)?;
-    let evidence_originals = unique_evidence_originals(&evidence);
-    let runtime_facts = read_runtime_facts(session)?;
-    let (provenance, subject) = candidate.source_subject()?;
-    let (record_dto, record, record_bytes) = candidate.into_record();
-    let profile_values = local_acquisition_profiles(selection)?;
-    let matching = evidence
-        .iter()
-        .map(|(value, _)| value)
-        .filter(|value| {
-            value.target == record.target().as_str()
-                && value.subject.source_commit == record.source_commit().as_str()
-                && value.release_record_digest.as_deref() == Some(&record_dto.record_digest)
-                && obligations.obligations.keys().any(|key| {
-                    evidence_coordinate_matches(session, key, value, &record_dto, &profile_values)
-                })
-        })
-        .collect::<Vec<_>>();
-    let profile_digest = Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(
-        &serde_json::to_value(&profile_values)?,
-    )?);
-    let evidence_set_digest = evidence_set_digest(&matching);
-    let referenced_runtime_digest = common_runtime_digest(&matching);
-    let runtime = exact_runtime_snapshot(
-        session,
-        &record_dto,
-        &profile_values,
-        referenced_runtime_digest,
-        &runtime_facts,
-        now,
-        target_configuration,
-    )?;
-    let runtime_digest = runtime
-        .map(|(value, _)| value.facts_digest.parse::<Sha256Digest>())
-        .transpose()?;
-    let expected_context = ReleaseContext {
-        contract_digest: session.workspace_digest(),
-        policy_digest: session.workspace_digest(),
-        profile_values_digest: profile_digest,
-        evidence_set_digest,
-        runtime_facts_digest: runtime_digest
-            .unwrap_or_else(|| Sha256Digest::hash_content(b"missing")),
-        trust_config_digest: attest::trust_config_digest(session),
-        release_record_digest: record.record_digest(),
-        evaluated_at: now,
-    };
-    let current_repository = provenance.repository().as_str().to_owned();
-    let current_commit = provenance.source_commit().as_str().to_owned();
     let frozen =
         eqm_application::prepare_expected_selections(session.finalized(), &prepared, None)?;
     let identities = eqm_application::prepare_obligation_identities(session.finalized(), &frozen)?;
-    let verification = CheckedReleaseContext {
-        authority,
-        identities: &identities,
-        subject: &subject,
-        configuration: prepared
-            .evaluator_receipt()
-            .ok_or("protected evaluator receipt required")?
-            .trust_configuration(),
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        if let Some(snapshot) = authority.evaluate_snapshot(&candidate, &prepared, &identities)? {
+            if !snapshot.matches(&candidate, &identities) {
+                return Err(eqm_application::ProtectedPreparationError::CandidateMismatch.into());
+            }
+            let profiles = local_acquisition_profiles(prepared.selection())?;
+            let (record_dto, record, _) = candidate.into_record();
+            let outcome = project_snapshot(
+                session,
+                &record,
+                &snapshot,
+                &profiles,
+                authority.expected_runtime_facts(),
+            )?;
+            return Ok(ReleaseAssessment {
+                record: record_dto,
+                subject: record,
+                scope: Some(identities),
+                outcome,
+            });
+        }
+    }
+
+    // A prepared release still requires a confined source inspection when
+    // its typed evidence snapshot is unavailable.
+    candidate.source_subject()?;
+    Ok(ReleaseAssessment::unavailable(
+        candidate,
+        Some(identities),
+        "runtime_facts:unknown",
+        "The complete independently prepared release snapshot is unavailable.",
+    ))
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn project_snapshot(
+    session: &PreparedSession,
+    record: &ReleaseRecord,
+    snapshot: &eqm_application::release::ReleaseSnapshot,
+    profiles: &[eqm_protocol::ProfileValueDto],
+    expected_runtime: Option<&[RuntimeFactDto]>,
+) -> Result<ReleaseOutcome, Box<dyn Error>> {
+    let participants = snapshot.conformance();
+    let participant = participants
+        .target(record.target())
+        .ok_or(eqm_engine::ConformanceError::UnexpectedTarget)?;
+    let conformance = participant.status();
+    let resolution = participants.resolution();
+    let mut facets: Vec<_> = participant
+        .required()
+        .iter()
+        .map(|key| {
+            resolution
+                .facets()
+                .get(key)
+                .copied()
+                .unwrap_or(FacetStatus::Unknown)
+        })
+        .collect();
+    if participant.unresolved().iter().any(|coordinate| {
+        use eqm_engine::UnresolvedReason;
+        matches!(
+            coordinate.reason,
+            UnresolvedReason::UnknownApplicability
+                | UnresolvedReason::UnknownParticipation
+                | UnresolvedReason::MissingScopeAuthority
+        )
+    }) {
+        facets.push(FacetStatus::Unknown);
+    }
+    let (now, trust) = participants
+        .evaluation_context()
+        .ok_or("frozen release context required")?;
+    let runtime = snapshot.runtime().filter(|value| {
+        value.target == record.target().as_str() && value.profile_values == profiles
+    });
+    let comparisons = runtime.zip(expected_runtime);
+    let exposure = comparisons.map_or(ReleaseCheck::Unknown, |(value, expected)| {
+        compare_runtime_exposure(value, expected)
+    });
+    let current = snapshot.current_source() && record.released_at() <= now && runtime.is_some();
+    let waivers = participant.waivers().clone();
+    let release_subject = ReleaseSubject::from(record);
+    let expected_context = ReleaseContext {
+        contract_digest: session.workspace_digest(),
+        policy_digest: session.workspace_digest(),
+        profile_values_digest: Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(
+            &profiles,
+        )?),
+        evidence_set_digest: snapshot.evidence_set(),
+        decision_digest: snapshot.decision_digest(),
+        runtime_facts_digest: runtime
+            .map(|value| value.facts_digest.parse::<Sha256Digest>())
+            .transpose()?
+            .unwrap_or_else(|| Sha256Digest::hash_content(b"missing")),
+        trust_config_digest: trust.as_digest(),
+        release_record_digest: record.record_digest(),
         evaluated_at: now,
     };
-    let keys = obligations
-        .obligations
-        .keys()
-        .filter(|key| subject_participates(&key.subject, record.target()));
-    let record_trust = keys
-        .clone()
-        .map(|key| {
-            verification.trust(
-                key,
-                VerificationObject::Release(record.record_digest()),
-                &record_bytes,
-                &record_dto.claimed_trust,
-            )
-        })
-        .collect::<Option<Vec<_>>>()
-        .and_then(|values| values.into_iter().min());
-    let runtime_trust = runtime
-        .zip(runtime_digest)
-        .and_then(|((value, bytes), digest)| {
-            keys.clone()
-                .map(|key| {
-                    verification.trust(
-                        key,
-                        VerificationObject::Runtime(digest),
-                        bytes,
-                        &value.claimed_trust,
-                    )
-                })
-                .collect::<Option<Vec<_>>>()
-                .and_then(|values| values.into_iter().min())
-        });
-    let (inputs, evidence_trust) = obligation_inputs(
-        obligations,
-        record.target(),
-        &matching,
-        now,
-        &EvidenceEvaluationContext {
-            verification: &verification,
-            originals: &evidence_originals,
-            session,
-            record: &record_dto,
-            runtime_digest,
-            release_trust: record_trust,
-            runtime_trust,
-            profile_values: &profile_values,
-        },
-    );
-    let participants =
-        eqm_application::evaluate_prepared_participant_conformance(&prepared, inputs)?;
-    let conformance = participants
-        .target(record.target())
-        .ok_or(eqm_engine::ConformanceError::UnexpectedTarget)?
-        .status();
-    let release_facets = participants
-        .resolution()
-        .facets()
-        .values()
-        .copied()
-        .collect::<Vec<_>>();
-    let additional_complete =
-        authority
-            .required_supporting_inputs()
-            .iter()
-            .all(|(binding, original)| {
-                verification.accepted(binding, *original) == Some(TrustLevel::SignedCi)
-            });
-    let effective_trust = evidence_trust
-        .zip(record_trust)
-        .zip(runtime_trust)
-        .and_then(|((evidence, record), runtime)| {
-            additional_complete.then_some(evidence.min(record).min(runtime))
-        });
-    let context_complete = !matching.is_empty()
-        && runtime_digest.is_some()
-        && record_dto.source_commit == current_commit
-        && provenance.clean()
-        && matching.iter().all(|value| {
-            value.contract_digest == session.workspace_digest().to_string()
-                && value.policy_digest == session.workspace_digest().to_string()
-                && value.profile_values == profile_values
-                && evidence_subject_matches(
-                    value,
-                    &record_dto,
-                    &current_repository,
-                    target_configuration,
-                    runtime_digest,
-                )
-        });
-    let runtime_comparison = runtime
-        .filter(|_| runtime_trust.is_some())
-        .zip(authority.expected_runtime_facts());
-    let exposure = runtime_comparison.map_or(ReleaseCheck::Unknown, |((snapshot, _), expected)| {
-        compare_runtime_exposure(snapshot, expected)
+    let status = evaluate_release_gate(&ReleaseGateInput {
+        observed_subject: snapshot.record_trust().map(|_| release_subject.clone()),
+        expected_subject: release_subject,
+        release_record_verified: snapshot.record_trust().is_some(),
+        expected_context,
+        observed_context: current.then_some(expected_context),
+        exposure: vec![exposure],
+        conformance: Some(conformance),
+        release_facets: facets,
+        effective_trust: snapshot.effective_trust(),
+        waivers: waivers.clone(),
+        empty_scope_authorized: false,
     });
-    let runtime = runtime_comparison
-        .filter(|_| context_complete && runtime_trust == Some(TrustLevel::SignedCi))
-        .map_or_else(BTreeMap::new, |((snapshot, _), expected)| {
-            compare_runtime_exposure_by_surface(snapshot, expected)
-        });
-    let unavailability = if !context_complete || runtime_trust != Some(TrustLevel::SignedCi) {
+    let unavailability = if !current || snapshot.runtime_trust() != Some(TrustLevel::SignedCi) {
         Some(
             "Current, independently verified runtime facts for the exact release context are unavailable.",
         )
-    } else if runtime_comparison.is_none_or(|(_, expected)| expected.is_empty()) {
+    } else if comparisons.is_none_or(|(_, expected)| expected.is_empty()) {
         Some("The independently approved runtime expectation is unavailable.")
     } else if exposure == ReleaseCheck::Unknown {
         Some("A required runtime fact is absent from the checked observation.")
     } else {
         None
     };
-    let waivers = BTreeSet::new();
-    let input = ReleaseGateInput {
-        expected_subject: ReleaseSubject::from(&record),
-        observed_subject: record_trust.map(|_| ReleaseSubject::from(&record)),
-        release_record_verified: record_trust.is_some(),
-        expected_context,
-        observed_context: context_complete.then_some(expected_context),
-        exposure: vec![exposure],
+    let runtime = comparisons
+        .filter(|_| current && snapshot.runtime_trust() == Some(TrustLevel::SignedCi))
+        .map_or_else(BTreeMap::new, |(value, expected)| {
+            compare_runtime_exposure_by_surface(value, expected)
+        });
+    Ok(ReleaseOutcome {
         conformance: Some(conformance),
-        release_facets,
-        effective_trust,
-        waivers: waivers.clone(),
-        empty_scope_authorized: false,
-    };
-    let status = evaluate_release_gate(&input);
-    Ok(ReleaseAssessment {
-        record: record_dto,
         status,
-        conformance: Some(conformance),
         exposure: match exposure {
             ReleaseCheck::Match => "runtime_facts:match",
             ReleaseCheck::Mismatch => "runtime_facts:mismatch",
             ReleaseCheck::Unknown | ReleaseCheck::Waived => "runtime_facts:unknown",
         },
+        waivers,
         runtime,
-        scope: Some(ReleaseScope {
-            conformance: participants,
-            identities,
-        }),
-        subject: record,
         unavailability,
     })
 }
 
 fn release_execution(
     session: &PreparedSession,
-    record: ReleaseRecordDto,
-    status: ReleaseGateStatus,
-    conformance: Option<TargetConformance>,
-    exposure: &str,
+    assessed: ReleaseAssessment,
     now: UtcInstant,
     offline: bool,
 ) -> Result<CommandExecution, Box<dyn Error>> {
+    let ReleaseOutcome {
+        status,
+        conformance,
+        exposure,
+        waivers,
+        ..
+    } = assessed.outcome;
     let result = ReleaseCheckResultDto {
         kind: CommandIdentity::ReleaseCheck,
-        subject: record,
+        subject: assessed.record,
         status: gate(status).to_owned(),
         conformance: conformance.map_or("unknown", target_conformance).to_owned(),
         equivalence: "unknown".to_owned(),
         exposure: BTreeSet::from([exposure.to_owned()]),
-        waivers: BTreeSet::new(),
+        waivers: waivers.into_iter().map(|id| id.to_string()).collect(),
     };
     let envelope = ReportEnvelope::new(
         CommandIdentity::ReleaseCheck,
@@ -453,23 +409,19 @@ pub(super) trait ReleaseTrustAuthority {
     fn graph_provider(&self) -> Option<&dyn eqm_application::AuthorityProvider> {
         None
     }
-    fn current_report(
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn evaluate_snapshot(
         &self,
-        _binding: &VerificationBinding,
-    ) -> Option<&eqm_application::VerificationReport> {
-        None
+        _candidate: &eqm_application::release::PreparedReleaseCandidate<'_>,
+        _prepared: &eqm_application::PreparedObligations<'_>,
+        _identities: &eqm_application::PreparedObligationIdentities,
+    ) -> Result<Option<eqm_application::release::ReleaseSnapshot>, Box<dyn Error>> {
+        Ok(None)
     }
     fn expected_runtime_facts(&self) -> Option<&[RuntimeFactDto]> {
-        None
-    }
-    fn required_supporting_inputs(&self) -> &[(VerificationBinding, Sha256Digest)] {
-        &[]
-    }
-    fn reference_comparison(
-        &self,
-        _assertion: &VerificationBinding,
-        _reference: &VerificationBinding,
-    ) -> Option<ReleaseCheck> {
         None
     }
 }
@@ -477,62 +429,6 @@ pub(super) trait ReleaseTrustAuthority {
 pub(super) struct UnconfiguredTrust;
 
 impl ReleaseTrustAuthority for UnconfiguredTrust {}
-
-struct CheckedReleaseContext<'a, A> {
-    authority: &'a A,
-    identities: &'a eqm_application::PreparedObligationIdentities,
-    subject: &'a EvidenceSubject,
-    configuration: TrustConfigurationDigest,
-    evaluated_at: UtcInstant,
-}
-
-impl<A: ReleaseTrustAuthority> CheckedReleaseContext<'_, A> {
-    fn binding(
-        &self,
-        key: &eqm_engine::ObligationKey,
-        object: VerificationObject,
-    ) -> Option<VerificationBinding> {
-        Some(VerificationBinding {
-            object,
-            obligation: self.identities.identities().get(key)?.digest(),
-            subject: self.subject.clone(),
-            grouped_subjects: None,
-            trust_configuration: self.configuration,
-            evaluated_at: self.evaluated_at,
-        })
-    }
-
-    fn accepted(
-        &self,
-        binding: &VerificationBinding,
-        payload_digest: Sha256Digest,
-    ) -> Option<TrustLevel> {
-        let report = self.authority.current_report(binding)?;
-        if report.assessment().binding() != binding
-            || Some(report.evaluator_receipt()) != self.identities.evaluator_receipt()
-            || report.payload_digest() != payload_digest
-            || binding.evaluated_at != self.evaluated_at
-            || binding.trust_configuration != self.configuration
-        {
-            return None;
-        }
-        report.effective_trust()
-    }
-
-    fn trust(
-        &self,
-        key: &eqm_engine::ObligationKey,
-        object: VerificationObject,
-        original: &[u8],
-        claimed: &str,
-    ) -> Option<TrustLevel> {
-        let binding = self.binding(key, object)?;
-        Some(
-            self.accepted(&binding, Sha256Digest::hash_content(original))?
-                .min(claimed.parse::<TrustLevel>().ok()?),
-        )
-    }
-}
 
 fn compare_runtime_exposure(
     snapshot: &RuntimeFactsDto,
@@ -587,239 +483,7 @@ fn summarize_runtime_comparison(left: ReleaseCheck, right: ReleaseCheck) -> Rele
     }
 }
 
-fn unique_evidence_originals(
-    evidence: &[attest::EvidenceOriginal],
-) -> BTreeMap<&str, Option<&[u8]>> {
-    let mut originals = BTreeMap::new();
-    for (dto, raw) in evidence {
-        originals
-            .entry(dto.result_digest.as_str())
-            .and_modify(|original| *original = None)
-            .or_insert(Some(raw.as_slice()));
-    }
-    originals
-}
-
-type RuntimeOriginal = (RuntimeFactsDto, Vec<u8>);
-
-fn read_runtime_facts(session: &PreparedSession) -> Result<Vec<RuntimeOriginal>, Box<dyn Error>> {
-    let paths = attest::optional_input_paths(session, Path::new(".eqm/runtime-facts"))?;
-    let mut remaining = eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES;
-    paths
-        .iter()
-        .map(|path| {
-            let bytes = confined_bytes(session, path, &mut remaining)?;
-            Ok((RuntimeFactsDto::from_exact_json(&bytes)?, bytes))
-        })
-        .collect()
-}
-
-struct EvidenceEvaluationContext<'a, A> {
-    verification: &'a CheckedReleaseContext<'a, A>,
-    originals: &'a BTreeMap<&'a str, Option<&'a [u8]>>,
-    session: &'a PreparedSession,
-    record: &'a ReleaseRecordDto,
-    runtime_digest: Option<Sha256Digest>,
-    release_trust: Option<TrustLevel>,
-    runtime_trust: Option<TrustLevel>,
-    profile_values: &'a [eqm_protocol::ProfileValueDto],
-}
-
-impl<A: ReleaseTrustAuthority> EvidenceEvaluationContext<'_, A> {
-    fn reference(
-        &self,
-        key: &eqm_engine::ObligationKey,
-        evidence: &EvidenceResultDto,
-        object: VerificationObject,
-    ) -> (Option<TrustLevel>, ReleaseCheck) {
-        let verified = || {
-            let reference = self.verification.binding(key, object.clone())?;
-            let trust = match &object {
-                VerificationObject::Inventory(_) => self
-                    .verification
-                    .authority
-                    .required_supporting_inputs()
-                    .iter()
-                    .find(|(binding, _)| binding == &reference)
-                    .and_then(|(_, digest)| self.verification.accepted(&reference, *digest))?,
-                VerificationObject::Runtime(digest) if Some(*digest) == self.runtime_digest => {
-                    self.runtime_trust?
-                }
-                VerificationObject::Release(digest)
-                    if self.record.record_digest == digest.to_string() =>
-                {
-                    self.release_trust?
-                }
-                _ => return None,
-            };
-            let assertion = self.verification.binding(
-                key,
-                VerificationObject::EvidenceV1(evidence.result_digest.parse().ok()?),
-            )?;
-            let comparison = self
-                .verification
-                .authority
-                .reference_comparison(&assertion, &reference);
-            Some((Some(trust), comparison.unwrap_or(ReleaseCheck::Unknown)))
-        };
-        verified().unwrap_or((None, ReleaseCheck::Unknown))
-    }
-}
-
-fn evidence_reference(
-    evidence: &EvidenceResultDto,
-) -> Result<Option<VerificationObject>, Box<dyn Error>> {
-    Ok(match &evidence.payload {
-        EvidencePayloadDto::StaticInventory {
-            inventory_digest, ..
-        } => Some(VerificationObject::Inventory(inventory_digest.parse()?)),
-        EvidencePayloadDto::RuntimeSnapshot {
-            runtime_facts_digest,
-            ..
-        } => Some(VerificationObject::Runtime(runtime_facts_digest.parse()?)),
-        EvidencePayloadDto::ReleaseRecord {
-            release_record_digest,
-        } => Some(VerificationObject::Release(release_record_digest.parse()?)),
-        _ => None,
-    })
-}
-
-fn obligation_inputs<A: ReleaseTrustAuthority>(
-    derived: &eqm_engine::ObligationDerivation,
-    target: &TargetId,
-    evidence: &[&EvidenceResultDto],
-    evaluated_at: UtcInstant,
-    context: &EvidenceEvaluationContext<'_, A>,
-) -> (
-    BTreeMap<eqm_engine::ObligationKey, FacetEvaluationInput>,
-    Option<TrustLevel>,
-) {
-    let mut required_trust = Vec::new();
-    let inputs = derived
-        .obligations
-        .iter()
-        .filter(|(key, _)| subject_participates(&key.subject, target))
-        .map(|(key, obligation)| {
-            let candidates = evidence.iter().filter(|value| {
-                value.unit == key.unit.as_str()
-                    && value.requirements.contains(key.requirement.as_str())
-                    && value.facets.contains(&key.facet.to_string())
-                    && evidence_coordinate_matches(
-                        context.session,
-                        key,
-                        value,
-                        context.record,
-                        context.profile_values,
-                    )
-                    && value.runtime_facts_digest.as_deref()
-                        == context
-                            .runtime_digest
-                            .map(|value| value.to_string())
-                            .as_deref()
-            });
-            let statuses = candidates
-                .map(|value| {
-                    let trust = context
-                        .originals
-                        .get(value.result_digest.as_str())
-                        .and_then(|bytes| *bytes)
-                        .zip(value.result_digest.parse::<Sha256Digest>().ok())
-                        .and_then(|(bytes, digest)| {
-                            context.verification.trust(
-                                key,
-                                VerificationObject::EvidenceV1(digest),
-                                bytes,
-                                &value.claimed_trust,
-                            )
-                        });
-                    required_trust.push(trust);
-                    let comparison = match evidence_reference(value) {
-                        Ok(None) => None,
-                        Ok(Some(reference)) => {
-                            let (verified, result) = context.reference(key, value, reference);
-                            required_trust.push(verified);
-                            Some(result)
-                        }
-                        Err(_) => {
-                            required_trust.push(None);
-                            Some(ReleaseCheck::Unknown)
-                        }
-                    };
-                    evidence_status(
-                        value,
-                        trust,
-                        comparison,
-                        obligation.strength.minimum_trust,
-                        obligation.strength.maximum_age,
-                        evaluated_at,
-                    )
-                })
-                .collect::<Vec<_>>();
-            if statuses.is_empty() {
-                required_trust.push(None);
-            }
-            // These are actual subject/context/trust/freshness evaluations of
-            // matching evidence, not imported or caller-asserted facet statuses.
-            let input = aggregate_evidence_facts(
-                &statuses,
-                obligation.strength.minimum_count.get() as usize,
-            );
-            (key.clone(), input)
-        })
-        .collect();
-    let trust = required_trust
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .and_then(|values| values.into_iter().min());
-    (inputs, trust)
-}
-
-/// Returns whether `subject` participates in the exact `target` coordinate.
-fn subject_participates(subject: &ScopeSubject, target: &TargetId) -> bool {
-    subject.participates(target)
-}
-
-fn aggregate_evidence_facts(
-    statuses: &[FacetStatus],
-    minimum_count: usize,
-) -> FacetEvaluationInput {
-    FacetEvaluationInput {
-        applicability: TruthValue::True,
-        context_valid: true,
-        coverage: if statuses.len() < minimum_count {
-            CoverageStatus::Missing
-        } else {
-            CoverageStatus::Covered
-        },
-        outcome: if statuses.contains(&FacetStatus::Unknown) {
-            EvidenceOutcome::Unknown
-        } else if statuses.contains(&FacetStatus::Unstable)
-            || (statuses.contains(&FacetStatus::Satisfied)
-                && statuses.contains(&FacetStatus::Failed))
-        {
-            EvidenceOutcome::Unstable
-        } else if statuses.contains(&FacetStatus::Failed) {
-            EvidenceOutcome::Failed
-        } else if statuses.contains(&FacetStatus::Missing) {
-            EvidenceOutcome::Missing
-        } else {
-            EvidenceOutcome::Satisfied
-        },
-        freshness: if statuses.contains(&FacetStatus::Stale) {
-            FreshnessStatus::Stale
-        } else {
-            FreshnessStatus::Fresh
-        },
-        // Actual insufficient/unknown effective trust is already a
-        // Failed/Unknown evidence outcome above; it cannot become pass.
-        trust: TrustEvaluation::Sufficient,
-        structure: SupportingCheck::NotRequired,
-        exposure: SupportingCheck::NotRequired,
-        release: SupportingCheck::NotRequired,
-        waiver: WaiverEvaluation::NotApplied(BTreeMap::new()),
-    }
-}
-
+#[cfg(test)]
 fn evidence_coordinate_matches(
     session: &PreparedSession,
     key: &eqm_engine::ObligationKey,
@@ -876,67 +540,7 @@ fn evidence_coordinate_matches(
         && evidence.release_record_digest.as_deref() == Some(record.record_digest.as_str())
 }
 
-fn exact_runtime_snapshot<'a>(
-    session: &PreparedSession,
-    record: &ReleaseRecordDto,
-    profile_values: &[eqm_protocol::ProfileValueDto],
-    referenced_digest: Option<Sha256Digest>,
-    snapshots: &'a [RuntimeOriginal],
-    evaluated_at: UtcInstant,
-    target_configuration: Sha256Digest,
-) -> Result<Option<&'a RuntimeOriginal>, Box<dyn Error>> {
-    let Some(referenced_digest) = referenced_digest else {
-        return Ok(None);
-    };
-    let repository = repository_identity(session.repository_root())?;
-    let repository_digest = Sha256Digest::hash_content(repository.as_bytes()).to_string();
-    let matches = snapshots
-        .iter()
-        .filter(|(snapshot, _)| {
-            let observed = snapshot.observed_at.parse::<UtcInstant>().ok();
-            let expires = snapshot.expires_at.parse::<UtcInstant>().ok();
-            snapshot.facts_digest == referenced_digest.to_string()
-                && snapshot.target == record.target
-                && snapshot.profile_values == profile_values
-                && snapshot.subject.repository == repository
-                && snapshot.subject.repository_id_digest == repository_digest
-                && matches!(&snapshot.subject.scope, ScopeSubjectDto::Target { target } if target == &record.target)
-                && snapshot.subject.source_commit == record.source_commit
-                && snapshot.subject.build_id.as_deref() == Some(record.build_number.as_str())
-                && snapshot.subject.artifact_digest.as_deref() == Some(record.artifact_digest.as_str())
-                && (snapshot.subject.target_configuration_digest == target_configuration.to_string()
-                    || snapshot.subject.target_configuration_digest == session.workspace_digest().to_string())
-                && observed.is_some_and(|value| value <= evaluated_at)
-                && expires.is_some_and(|value| evaluated_at < value)
-        })
-        .collect::<Vec<_>>();
-    Ok(match matches.as_slice() {
-        [only] => Some(*only),
-        _ => None,
-    })
-}
-
-fn evidence_subject_matches(
-    evidence: &EvidenceResultDto,
-    record: &ReleaseRecordDto,
-    repository: &str,
-    target_configuration: Sha256Digest,
-    runtime_digest: Option<Sha256Digest>,
-) -> bool {
-    evidence.target == record.target
-        && evidence.subject.repository == repository
-        && evidence.subject.repository_id_digest
-            == Sha256Digest::hash_content(repository.as_bytes()).to_string()
-        && matches!(&evidence.subject.scope, ScopeSubjectDto::Target { target } if target == &record.target)
-        && evidence.subject.source_commit == record.source_commit
-        && evidence.subject.build_id.as_deref() == Some(record.build_number.as_str())
-        && evidence.subject.artifact_digest.as_deref() == Some(record.artifact_digest.as_str())
-        && evidence.subject.target_configuration_digest == target_configuration.to_string()
-        && evidence.runtime_facts_digest.as_deref()
-            == runtime_digest.map(|value| value.to_string()).as_deref()
-        && evidence.release_record_digest.as_deref() == Some(record.record_digest.as_str())
-}
-
+#[cfg(test)]
 fn repository_identity(root: &Path) -> Result<String, Box<dyn Error>> {
     Ok(eqm_application::source::repository_identity(root)?
         .as_str()
@@ -955,118 +559,7 @@ fn git_output(root: &Path, arguments: &[&str]) -> Result<String, Box<dyn Error>>
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-fn evidence_status(
-    value: &EvidenceResultDto,
-    effective_trust: Option<TrustLevel>,
-    supporting_comparison: Option<ReleaseCheck>,
-    minimum: TrustLevel,
-    maximum_age: DurationMillis,
-    evaluated_at: UtcInstant,
-) -> FacetStatus {
-    let Some(trust) = effective_trust else {
-        return FacetStatus::Unknown;
-    };
-    if trust < minimum {
-        return FacetStatus::Unknown;
-    }
-    let Ok(observed_at) = value.observed_at.parse::<UtcInstant>() else {
-        return FacetStatus::Unknown;
-    };
-    let observed_millis = i128::from(observed_at.unix_seconds()) * 1_000
-        + i128::from(observed_at.subsec_nanos() / 1_000_000);
-    let evaluated_millis = i128::from(evaluated_at.unix_seconds()) * 1_000
-        + i128::from(evaluated_at.subsec_nanos() / 1_000_000);
-    if observed_millis > evaluated_millis + 5 * 60 * 1_000 {
-        return FacetStatus::Unknown;
-    }
-    if observed_millis + i128::from(maximum_age.get()) < evaluated_millis {
-        return FacetStatus::Stale;
-    }
-    if let Some(comparison) = supporting_comparison {
-        match comparison {
-            ReleaseCheck::Mismatch => return FacetStatus::Failed,
-            ReleaseCheck::Unknown | ReleaseCheck::Waived => return FacetStatus::Unknown,
-            ReleaseCheck::Match => {}
-        }
-    }
-    match &value.payload {
-        EvidencePayloadDto::StructuralCheck { execution }
-        | EvidencePayloadDto::Test { execution }
-        | EvidencePayloadDto::Snapshot { execution }
-            if execution.counts.failed > 0 =>
-        {
-            FacetStatus::Failed
-        }
-        EvidencePayloadDto::StructuralCheck { execution }
-        | EvidencePayloadDto::Test { execution }
-        | EvidencePayloadDto::Snapshot { execution }
-            if execution.counts.passed == 0 =>
-        {
-            FacetStatus::Missing
-        }
-        EvidencePayloadDto::StaticInventory { counts, .. }
-        | EvidencePayloadDto::RuntimeSnapshot { counts, .. }
-            if counts.failed > 0 =>
-        {
-            FacetStatus::Failed
-        }
-        EvidencePayloadDto::StaticInventory { counts, .. }
-        | EvidencePayloadDto::RuntimeSnapshot { counts, .. }
-            if counts.passed == 0 || counts.passed != counts.selected =>
-        {
-            FacetStatus::Missing
-        }
-        _ => FacetStatus::Satisfied,
-    }
-}
-
-fn evidence_set_digest(evidence: &[&EvidenceResultDto]) -> Sha256Digest {
-    let joined = evidence
-        .iter()
-        .map(|value| value.result_digest.as_str())
-        .collect::<Vec<_>>()
-        .join("\0");
-    Sha256Digest::hash_content(joined.as_bytes())
-}
-
-fn common_runtime_digest(evidence: &[&EvidenceResultDto]) -> Option<Sha256Digest> {
-    let values = evidence
-        .iter()
-        .map(|value| value.runtime_facts_digest.as_deref())
-        .collect::<Option<BTreeSet<_>>>()?;
-    (values.len() == 1)
-        .then(|| values.first()?.parse().ok())
-        .flatten()
-}
-
-fn confined_bytes(
-    session: &PreparedSession,
-    path: &Path,
-    remaining: &mut usize,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    use eqm_manifest::confined::{ConfinedFile, ConfinedReadError};
-
-    let root = session.repository_root();
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| "input escaped repository confinement")?;
-    let bounded_error = |error| -> Box<dyn Error> {
-        match error {
-            ConfinedReadError::Symlink
-            | ConfinedReadError::WrongType
-            | ConfinedReadError::TooLarge => "input must be a bounded regular file".into(),
-            _ => error.into(),
-        }
-    };
-    let file = ConfinedFile::open(root, relative).map_err(bounded_error)?;
-    if file.byte_len() > *remaining as u64 {
-        return Err("release input batch exceeds the aggregate byte limit".into());
-    }
-    file.read(eqm_protocol::MAX_RELEASE_RECORD_BYTES, remaining)
-        .map_err(bounded_error)
-}
-
-const fn gate(value: ReleaseGateStatus) -> &'static str {
+fn gate(value: ReleaseGateStatus) -> &'static str {
     match value {
         ReleaseGateStatus::Pass => "pass",
         ReleaseGateStatus::Conditional => "conditional",
@@ -1109,10 +602,22 @@ mod configured_baseline;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    mod scope_controls;
+
     use super::*;
     use crate::cli::{ParseOutcome, parse};
     use serde_json::json;
     use std::fs;
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    mod snapshot_fixture;
 
     #[test]
     fn release_context_preserves_injected_subsecond_instant() -> Result<(), Box<dyn Error>> {
@@ -1231,9 +736,17 @@ pub(crate) mod tests {
         evaluator_override: Option<eqm_application::authority::EvaluatorIdentity>,
         verifier: Option<std::rc::Rc<FixtureVerifier>>,
         selections: eqm_engine::ExpectedSelectionMap,
-        reports: BTreeMap<VerificationBinding, eqm_application::VerificationReport>,
         runtime_expectations: Vec<RuntimeFactDto>,
-        supporting_inputs: Vec<(VerificationBinding, Sha256Digest)>,
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        snapshot: Option<snapshot_fixture::SnapshotFixture>,
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        additional_required: BTreeSet<VerificationBinding>,
     }
 
     fn synthetic_release_authority(
@@ -1290,9 +803,17 @@ pub(crate) mod tests {
             evaluator_override: None,
             verifier: None,
             selections: BTreeMap::new(),
-            reports: BTreeMap::new(),
             runtime_expectations: Vec::new(),
-            supporting_inputs: Vec::new(),
+            #[cfg(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            snapshot: None,
+            #[cfg(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            additional_required: BTreeSet::new(),
         })
     }
 
@@ -1333,17 +854,30 @@ pub(crate) mod tests {
         fn graph_provider(&self) -> Option<&dyn eqm_application::AuthorityProvider> {
             Some(self)
         }
-        fn current_report(
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        fn evaluate_snapshot(
             &self,
-            binding: &VerificationBinding,
-        ) -> Option<&eqm_application::VerificationReport> {
-            self.reports.get(binding)
+            candidate: &eqm_application::release::PreparedReleaseCandidate<'_>,
+            prepared: &eqm_application::PreparedObligations<'_>,
+            identities: &eqm_application::PreparedObligationIdentities,
+        ) -> Result<Option<eqm_application::release::ReleaseSnapshot>, Box<dyn Error>> {
+            let Some((fixture, verifier)) = self.snapshot.as_ref().zip(self.verifier.as_deref())
+            else {
+                return Ok(None);
+            };
+            fixture.evaluate(
+                candidate,
+                prepared,
+                identities,
+                verifier,
+                &self.additional_required,
+            )
         }
         fn expected_runtime_facts(&self) -> Option<&[RuntimeFactDto]> {
             Some(&self.runtime_expectations)
-        }
-        fn required_supporting_inputs(&self) -> &[(VerificationBinding, Sha256Digest)] {
-            &self.supporting_inputs
         }
     }
 
@@ -1358,6 +892,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     #[test]
     fn matrix_assessments_share_release_and_runtime_verdicts() -> Result<(), Box<dyn Error>> {
         use eqm_engine::{MatrixKind, MatrixStatus};
@@ -1402,22 +940,22 @@ pub(crate) mod tests {
                 })
                 .collect();
             let mut assessed = assess_release(&session, &selection, &path, &authority)?;
-            let resolution = assessed
+            let universe = assessed
                 .scope
                 .as_ref()
                 .ok_or("protected fixture scope")?
-                .conformance
-                .resolution();
+                .universe()
+                .clone();
             let runtime = project_release_assessment(
                 MatrixKind::Exposure,
-                resolution.universe(),
+                &universe,
                 Some(&assessed),
                 Some(&unit),
                 Some(&target),
             )?;
             let release = project_release_assessment(
                 MatrixKind::Release,
-                resolution.universe(),
+                &universe,
                 Some(&assessed),
                 Some(&unit),
                 Some(&target),
@@ -1431,6 +969,15 @@ pub(crate) mod tests {
             assert_eq!(exposure_cell.value.status, expected);
             assert_eq!(release_cell.value.status, expected);
             if expected == MatrixStatus::Pass {
+                let cli =
+                    execute_with_authority(release_invocation("pass")?, root, now, &authority)?;
+                assert_eq!(cli.exit_code, 0, "{}", cli.payload.json);
+                assert_eq!(cli.payload.json["result"]["status"], "pass");
+                assert_eq!(cli.payload.json["result"]["conformance"], "conformant");
+                assert_eq!(
+                    cli.payload.json["result"]["subject"]["record_digest"],
+                    assessed.record.record_digest
+                );
                 for kind in ["exposure", "release"] {
                     let crate::cli::ParseOutcome::Run(parsed) = crate::cli::parse([
                         "--policy",
@@ -1478,7 +1025,7 @@ pub(crate) mod tests {
             assert!(matches!(
                 project_release_assessment(
                     MatrixKind::Exposure,
-                    resolution.universe(),
+                    &universe,
                     Some(&assessed),
                     Some(&unit),
                     Some(&target),
@@ -1486,13 +1033,7 @@ pub(crate) mod tests {
                 Err(eqm_engine::MatrixError::ForeignAssessmentContext)
             ));
             let other_target = TargetId::new("ios")?;
-            assert!(
-                resolution
-                    .universe()
-                    .policy()
-                    .required_targets()
-                    .contains(&other_target)
-            );
+            assert!(universe.policy().required_targets().contains(&other_target));
             assessed.subject = ReleaseRecord::new(
                 other_target,
                 retained.app_version().clone(),
@@ -1508,7 +1049,7 @@ pub(crate) mod tests {
             assert!(matches!(
                 project_release_assessment(
                     MatrixKind::Release,
-                    resolution.universe(),
+                    &universe,
                     Some(&assessed),
                     Some(&unit),
                     None,
@@ -1517,8 +1058,8 @@ pub(crate) mod tests {
             ));
         }
         let unverified = assess_release(&session, &selection, &path, &UnconfiguredTrust)?;
-        assert_eq!(unverified.status, ReleaseGateStatus::Unknown);
-        assert!(unverified.runtime.is_empty());
+        assert_eq!(unverified.outcome.status, ReleaseGateStatus::Unknown);
+        assert!(unverified.outcome.runtime.is_empty());
         use crate::cli::{ParseOutcome, parse};
         for kind in ["exposure", "release"] {
             let ParseOutcome::Run(parsed) = parse([
@@ -1588,50 +1129,6 @@ pub(crate) mod tests {
                 })
         );
         Ok(())
-    }
-
-    #[test]
-    fn prepared_evidence_facts_cannot_promote_missing_or_insufficient_counts() {
-        for (statuses, count, expected) in [
-            (vec![], 1, FacetStatus::Missing),
-            (vec![FacetStatus::Satisfied], 2, FacetStatus::Missing),
-            (vec![FacetStatus::Missing], 1, FacetStatus::Missing),
-            (
-                vec![FacetStatus::Satisfied, FacetStatus::Missing],
-                1,
-                FacetStatus::Missing,
-            ),
-            (vec![FacetStatus::Satisfied], 1, FacetStatus::Satisfied),
-            (
-                vec![FacetStatus::Satisfied, FacetStatus::Failed],
-                1,
-                FacetStatus::Unstable,
-            ),
-            (
-                vec![FacetStatus::Unknown, FacetStatus::Failed],
-                1,
-                FacetStatus::Unknown,
-            ),
-            (
-                vec![FacetStatus::Satisfied, FacetStatus::Unknown],
-                1,
-                FacetStatus::Unknown,
-            ),
-            (
-                vec![
-                    FacetStatus::Satisfied,
-                    FacetStatus::Failed,
-                    FacetStatus::Unknown,
-                ],
-                1,
-                FacetStatus::Unknown,
-            ),
-        ] {
-            assert_eq!(
-                eqm_engine::evaluate_facet_status(&aggregate_evidence_facts(&statuses, count)),
-                expected
-            );
-        }
     }
 
     #[test]
@@ -1850,6 +1347,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     #[test]
     fn missing_mandatory_trust_cannot_disappear_from_release_gate() -> Result<(), Box<dyn Error>> {
         let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
@@ -1862,23 +1363,23 @@ pub(crate) mod tests {
         let control = evaluate(&authority)?;
         assert_eq!(control.exit_code, 0, "{}", control.payload.json);
         assert_eq!(control.payload.json["result"]["status"], "pass");
-        let families: [fn(Sha256Digest) -> VerificationObject; 3] = [
-            VerificationObject::EvidenceV1,
-            VerificationObject::Release,
-            VerificationObject::Runtime,
+        let families: [fn(&VerificationObject) -> bool; 3] = [
+            |object| matches!(object, VerificationObject::Evidence(_)),
+            |object| matches!(object, VerificationObject::Release(_)),
+            |object| matches!(object, VerificationObject::Runtime(_)),
         ];
         for family in families {
-            let binding = authority
-                .reports
+            let receipts = &mut authority
+                .snapshot
+                .as_mut()
+                .ok_or("fixture snapshot")?
+                .receipts;
+            let binding = receipts
                 .keys()
-                .find(|binding| {
-                    std::mem::discriminant(&binding.object)
-                        == std::mem::discriminant(&family(Sha256Digest::hash_content(b"unused")))
-                })
+                .find(|binding| family(&binding.object))
                 .ok_or("fixture has no receipt for the mandatory family")?
                 .clone();
-            let held = authority
-                .reports
+            let held = receipts
                 .remove(&binding)
                 .ok_or("fixture report disappeared")?;
             let incomplete = evaluate(&authority)?;
@@ -1887,25 +1388,30 @@ pub(crate) mod tests {
                 "missing {:?}: {}",
                 binding.object, incomplete.payload.json
             );
-            authority.reports.insert(binding, held);
+            authority
+                .snapshot
+                .as_mut()
+                .ok_or("fixture snapshot")?
+                .receipts
+                .insert(binding, held);
         }
         let baseline = authority
-            .reports
+            .snapshot
+            .as_ref()
+            .ok_or("fixture snapshot")?
+            .receipts
             .keys()
             .next()
             .ok_or("fixture reports")?
             .clone();
-        authority.supporting_inputs.push((
-            VerificationBinding {
-                object: VerificationObject::Candidate(Sha256Digest::hash_content(
-                    b"required candidate manifest",
-                )),
-                ..baseline
-            },
-            Sha256Digest::hash_content(b"required candidate original"),
-        ));
+        authority.additional_required.insert(VerificationBinding {
+            object: VerificationObject::Candidate(Sha256Digest::hash_content(
+                b"required candidate manifest",
+            )),
+            ..baseline
+        });
         assert_eq!(evaluate(&authority)?.exit_code, 7);
-        authority.supporting_inputs.clear();
+        authority.additional_required.clear();
         authority.runtime_expectations[0].value = eqm_protocol::FactValueDto::Boolean(false);
         let mismatch = evaluate(&authority)?;
         assert_eq!(mismatch.exit_code, 1, "{}", mismatch.payload.json);
@@ -1918,7 +1424,10 @@ pub(crate) mod tests {
         authority.runtime_expectations = expected_runtime;
         authority.runtime_expectations[0].value = eqm_protocol::FactValueDto::Boolean(true);
         let (release_digest, trust_configuration) = authority
-            .reports
+            .snapshot
+            .as_ref()
+            .ok_or("fixture snapshot")?
+            .receipts
             .keys()
             .find_map(|binding| match binding.object {
                 VerificationObject::Release(digest) => Some((digest, binding.trust_configuration)),
@@ -1950,9 +1459,183 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     #[test]
-    fn matching_inventory_assertion_requires_its_own_current_report() -> Result<(), Box<dyn Error>>
-    {
+    fn parsed_release_cli_exercises_pass_fail_and_unknown_with_exact_inputs()
+    -> Result<(), Box<dyn Error>> {
+        // The standard end-to-end gate selects this exact test name.
+        let now = "2026-08-08T12:00:00Z".parse()?;
+        let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
+        let root = repository.path();
+        let mut authority = checked_release_authority(root, now)?;
+        let execute = |authority: &SyntheticReleaseAuthority| {
+            execute_with_authority(release_invocation("pass")?, root, now, authority)
+        };
+        let passed = execute(&authority)?;
+        assert_eq!(passed.exit_code, 0, "{}", passed.payload.json);
+        assert_eq!(passed.payload.json["result"]["status"], "pass");
+        authority
+            .snapshot
+            .as_mut()
+            .ok_or("fixture typed release snapshot")?
+            .receipts
+            .retain(|binding, _| !matches!(binding.object, VerificationObject::Evidence(_)));
+        let unknown = execute(&authority)?;
+        assert_eq!(unknown.exit_code, 7, "{}", unknown.payload.json);
+        assert_eq!(unknown.payload.json["result"]["status"], "unknown");
+
+        let repository = release_fixture_with("pass", false, "signed_ci", with_manual_review)?;
+        let root = repository.path();
+        let authority = checked_release_authority(root, now)?;
+        let rejected = execute_with_authority(release_invocation("pass")?, root, now, &authority)?;
+        assert_eq!(rejected.exit_code, 1, "{}", rejected.payload.json);
+        assert_eq!(rejected.payload.json["result"]["status"], "fail");
+        Ok(())
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn independently_verified_failed_manual_review_blocks_release() -> Result<(), Box<dyn Error>> {
+        let repository = release_fixture_with("pass", false, "signed_ci", with_manual_review)?;
+        let root = repository.path();
+        let now = "2026-08-08T12:00:00Z".parse()?;
+        let authority = checked_release_authority(root, now)?;
+        let invocation = release_invocation("pass")?;
+        let record_path = RepoPath::new(
+            option(&invocation, "--release-record").ok_or("fixture release record")?,
+        )?;
+        let selection = evaluation::release_selection_request(
+            invocation.global.policy.as_deref(),
+            &invocation.global.profiles,
+            &invocation.global.scenarios,
+        )?;
+        let session = prepare(
+            &SessionRequest::at(invocation.global.clone(), invocation.command.name, now),
+            root,
+        )?;
+        let execution = execute_with_authority(invocation, root, now, &authority)?;
+        let result = &execution.payload.json["result"];
+        assert_eq!(execution.exit_code, 1, "{result}");
+        assert_eq!(result["status"], "fail");
+        assert_eq!(result["conformance"], "nonconformant");
+        assert_eq!(result["exposure"], json!(["runtime_facts:match"]));
+        assert_eq!(result["waivers"], json!([]));
+
+        let candidate = prepare_release_candidate(&session, &record_path)?;
+        let prepared = candidate.prepare_authority(&selection, authority.graph_provider())?;
+        let selected =
+            eqm_application::prepare_expected_selections(session.finalized(), &prepared, None)?;
+        let identities =
+            eqm_application::prepare_obligation_identities(session.finalized(), &selected)?;
+        let snapshot = authority
+            .evaluate_snapshot(&candidate, &prepared, &identities)?
+            .ok_or("protected review snapshot")?;
+        assert_eq!(snapshot.record_trust(), Some(TrustLevel::SignedCi));
+        assert_eq!(snapshot.runtime_trust(), Some(TrustLevel::SignedCi));
+        assert_eq!(snapshot.effective_trust(), Some(TrustLevel::SignedCi));
+        let participant = snapshot
+            .conformance()
+            .target(&TargetId::new("web")?)
+            .ok_or("fixture target")?;
+        assert!(participant.required().len() > 1);
+        let decisions = snapshot.conformance().resolution().facets();
+        let selections = identities
+            .universe()
+            .expected_selections()
+            .ok_or("protected review selections")?;
+        let mut failed = 0;
+        for key in participant.required() {
+            if selections[key][0].kind() == eqm_domain::EvidenceKind::ManualReview {
+                assert_eq!(decisions[key], FacetStatus::Failed);
+                failed += 1;
+            } else {
+                assert_eq!(decisions[key], FacetStatus::Satisfied);
+            }
+        }
+        assert_eq!(failed, 1);
+        Ok(())
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn only_the_exact_contributing_release_waiver_is_emitted() -> Result<(), Box<dyn Error>> {
+        for (approval, status, waivers) in [
+            (WaiverFixture::ForeignRelease, "fail", json!([])),
+            (
+                WaiverFixture::Exact,
+                "conditional",
+                json!(["waiver.fixture.release"]),
+            ),
+        ] {
+            let repository = release_fixture_with("pass", false, "signed_ci", |root| {
+                with_manual_review(root)?;
+                let declaration = root.join("eqm/waivers/release.toml");
+                let document = fs::read_to_string(&declaration)?
+                    .replace("controls = [\"behavior\"]", "controls = []")
+                    .replace("#six_decimal_digits", "#email_default")
+                    .replace(
+                        "account.create.signup.otp",
+                        "account.create.signup.identifier",
+                    );
+                fs::write(declaration, document)?;
+                rewrite_contract(
+                    root,
+                    "eqm/policies/release.toml",
+                    "required_controls = [\"behavior\"]",
+                    "required_controls = []",
+                )
+            })?;
+            let root = repository.path();
+            let now = "2026-08-08T12:00:00Z".parse()?;
+            let authority = checked_release_authority_with_waiver(root, now, Some(approval))?;
+            let execution =
+                execute_with_authority(release_invocation("pass")?, root, now, &authority)?;
+            let result = &execution.payload.json["result"];
+            assert_eq!(execution.exit_code, 1, "{result}");
+            assert_eq!(result["status"], status);
+            assert_eq!(result["waivers"], waivers);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn with_manual_review(root: &Path) -> Result<(), Box<dyn Error>> {
+        each_target_only(root)?;
+        let path = root.join("eqm/bindings/targets.toml");
+        let authored = fs::read_to_string(&path)?;
+        let (prefix, _) = authored
+            .split_once("[[evidence]]")
+            .ok_or("fixture evidence spec")?;
+        fs::write(
+            path,
+            format!(
+                "{prefix}{}",
+                r#"[[evidence]]
+id = "identifier_behavior"
+kind = "manual_review"
+requirements = ["account.create.signup.identifier#email_default"]
+facets = ["behavior"]
+"#
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn v1_inventory_assertion_does_not_supply_a_frozen_release_snapshot()
+    -> Result<(), Box<dyn Error>> {
         let repository = release_fixture_with("pass", false, "signed_ci", |root| {
             each_target_only(root)?;
             let path = root.join("eqm/bindings/targets.toml");
@@ -1995,30 +1678,12 @@ key = "/signup"
             .iter()
             .find(|value| matches!(value.payload, EvidencePayloadDto::StaticInventory { .. }))
             .ok_or("checked inventory assertion")?;
-        let assertion = VerificationObject::EvidenceV1(inventory.result_digest.parse()?);
-        let binding = authority
-            .reports
-            .keys()
-            .find(|binding| binding.object == assertion)
-            .ok_or("inventory assertion proof")?;
-        assert_eq!(
-            authority.reports[binding].effective_trust(),
-            Some(TrustLevel::SignedCi)
-        );
-        assert_eq!(
-            authority
-                .reports
-                .values()
-                .filter(|report| report.effective_trust() != Some(TrustLevel::SignedCi))
-                .count(),
-            0
-        );
-        assert!(authority.supporting_inputs.is_empty());
+        assert_eq!(inventory.claimed_trust, "signed_ci");
         let execution = execute_with_authority(release_invocation("pass")?, root, now, &authority)?;
         assert_eq!(execution.exit_code, 7, "{}", execution.payload.json);
         assert_eq!(
             execution.payload.json["result"]["exposure"][0],
-            "runtime_facts:match"
+            "runtime_facts:unknown"
         );
         Ok(())
     }
@@ -2027,18 +1692,27 @@ key = "/signup"
         root: &Path,
         now: UtcInstant,
     ) -> Result<SyntheticReleaseAuthority, Box<dyn Error>> {
+        checked_release_authority_with_waiver(root, now, None)
+    }
+
+    enum WaiverFixture {
+        ForeignRelease,
+        Exact,
+    }
+
+    fn checked_release_authority_with_waiver(
+        root: &Path,
+        now: UtcInstant,
+        waiver_fixture: Option<WaiverFixture>,
+    ) -> Result<SyntheticReleaseAuthority, Box<dyn Error>> {
         use eqm_application::authority::{AuthorityProgram, BaselineMaterial};
         use eqm_application::trust::{
             MaterialValidity, SignerAuthorization, SignerIdentityKind, SignerPurpose,
             VerificationEligibility, verification_subject_digest,
         };
-        use eqm_application::{
-            AdapterVerification, VerificationCoordinates, VerificationMaterial,
-            VerificationMaterialRole, VerificationOriginals, VerificationPolicy,
-            VerificationRequest, verify_protected_input,
-        };
+        use eqm_application::{VerificationMaterialRole, VerificationPolicy};
         use eqm_domain::{ExpectedSelectionManifest, ExpectedSelectionSource, SelectionCountUnit};
-        use eqm_engine::{EvaluationMode, VerificationCheck, VerificationDimension};
+        use eqm_engine::EvaluationMode;
 
         let target = TargetId::new("web")?;
         let invocation = release_invocation("pass")?;
@@ -2058,10 +1732,10 @@ key = "/signup"
             .as_object_mut()
             .ok_or("fixture release object")?
             .remove("record_digest");
-        let release_digest = seal_field(&mut record_value, "record_digest")?;
+        seal_field(&mut record_value, "record_digest")?;
         let release_bytes = serde_json::to_vec(&record_value)?;
         fs::write(record_path, &release_bytes)?;
-        let (record_dto, record) = ReleaseRecordDto::decode(&release_bytes)?;
+        let (_, record) = ReleaseRecordDto::decode(&release_bytes)?;
         let runtime_paths =
             attest::optional_input_paths(&session, Path::new(".eqm/runtime-facts"))?;
         let [runtime_path] = runtime_paths.as_slice() else {
@@ -2078,24 +1752,6 @@ key = "/signup"
         let runtime_digest = seal_field(&mut runtime, "facts_digest")?;
         let runtime_bytes = serde_json::to_vec(&runtime)?;
         fs::write(runtime_path, &runtime_bytes)?;
-        let evidence_paths = attest::evidence_paths(&session, &BTreeSet::new())?;
-        let evidence = evidence_paths
-            .iter()
-            .map(|path| {
-                let mut value: Value = serde_json::from_slice(&fs::read(path)?)?;
-                value["subject"]["target_configuration_digest"] =
-                    Value::String(target_configuration.to_string());
-                value["runtime_facts_digest"] = Value::String(runtime_digest.clone());
-                value["release_record_digest"] = Value::String(release_digest.clone());
-                let object = value.as_object_mut().ok_or("fixture evidence object")?;
-                object.remove("id");
-                object.remove("result_digest");
-                seal_evidence(&mut value)?;
-                let bytes = serde_json::to_vec(&value)?;
-                fs::write(path, &bytes)?;
-                Ok::<_, Box<dyn Error>>((EvidenceResultDto::decode(&bytes)?, bytes))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let repository = eqm_application::source::inspect_source_provenance(root)?;
         let subject = EvidenceSubject::new(
             repository.repository().clone(),
@@ -2144,10 +1800,17 @@ key = "/signup"
                 spec.kind(),
                 match spec.kind() {
                     eqm_domain::EvidenceKind::Test => SelectionCountUnit::LogicalTestCase,
+                    eqm_domain::EvidenceKind::ManualReview => SelectionCountUnit::ReviewSlot,
                     eqm_domain::EvidenceKind::StaticInventory => SelectionCountUnit::InventoryFact,
                     _ => return Err("unexpected release fixture evidence kind".into()),
                 },
-                vec![eqm_domain::LogicalCaseId::new("case.release")?],
+                vec![eqm_domain::LogicalCaseId::new(
+                    if spec.kind() == eqm_domain::EvidenceKind::ManualReview {
+                        "review.release"
+                    } else {
+                        "case.release"
+                    },
+                )?],
                 vec![],
                 false,
             )?;
@@ -2231,153 +1894,105 @@ key = "/signup"
             std::cell::RefCell::new(None),
         ));
         authority.verifier = Some(verifier.clone());
-        let prepared = eqm_application::prepare_protected_obligations(
-            session.finalized(),
-            EvaluationMode::Release,
-            &authority.selection,
-            Some(&authority),
-            Some(record.record_digest()),
-        )?;
-        let frozen =
-            eqm_application::prepare_expected_selections(session.finalized(), &prepared, None)?;
-        let identities =
-            eqm_application::prepare_obligation_identities(session.finalized(), &frozen)?;
-        let profile_values = local_acquisition_profiles(prepared.selection())?;
-        let originals = |payload| VerificationOriginals {
-            payload,
-            payload_digest: Sha256Digest::hash_content(payload),
-            material: BTreeMap::from([
-                (
-                    root_digest,
-                    VerificationMaterial {
-                        role: VerificationMaterialRole::TrustRoots,
-                        bytes: root_bytes,
-                    },
-                ),
-                (
-                    revocation_digest,
-                    VerificationMaterial {
-                        role: VerificationMaterialRole::Revocation,
-                        bytes: revocation.as_slice(),
-                    },
-                ),
-                (
-                    Sha256Digest::hash_content(signature),
-                    VerificationMaterial {
-                        role: VerificationMaterialRole::Signature,
-                        bytes: signature,
-                    },
-                ),
-            ]),
-        };
-        let mut reports = BTreeMap::new();
-        for (key, identity) in identities
-            .identities()
-            .iter()
-            .filter(|(key, _)| key.subject == ScopeSubject::Target(target.clone()))
-        {
-            let selection = frozen
-                .digests()
-                .get(key)
-                .and_then(|digests| digests.first())
-                .ok_or("fixture selection missing")?;
-            let mut verify = |object,
-                              request: VerificationRequest<'_>,
-                              grant: &SignerAuthorization|
-             -> Result<(), Box<dyn Error>> {
-                let request = request.with_signer_authorization(grant)?;
-                let material = request
-                    .originals()
-                    .material
-                    .iter()
-                    .map(|(digest, value)| (*digest, value.role))
-                    .collect();
-                verifier.1.replace(Some(AdapterVerification {
-                    request: request.identity(),
-                    checks: VerificationDimension::ALL
-                        .into_iter()
-                        .map(|dimension| (dimension, VerificationCheck::Passed))
-                        .collect(),
-                    authenticated_signing_times: BTreeSet::from([now]),
-                    signer: Some(grant.signer.clone()),
-                    signer_identity_kind: Some(grant.identity_kind),
-                    issuer: Some(grant.issuer.clone()),
-                    signer_authorization: Some(grant.digest()?),
-                    builder: Some(policy.builder.clone()),
-                    builder_parameters: policy.builder_parameters.clone(),
-                    producer: Some(policy.producer.clone()),
-                    subject: Some(subject.clone()),
-                    grouped_subject: None,
-                    selection: Some(*selection),
-                    material: Some(material),
-                    effective_trust: Some(TrustLevel::SignedCi),
-                    source_content: None,
-                }));
-                reports.insert(
-                    object,
-                    verify_protected_input(&request, verifier.as_ref(), now)?,
-                );
-                Ok(())
-            };
-            let binding = |object| VerificationBinding {
-                object,
-                obligation: identity.digest(),
-                subject: subject.clone(),
-                grouped_subjects: None,
-                trust_configuration,
-                evaluated_at: now,
-            };
-            let release = binding(VerificationObject::Release(record.record_digest()));
-            let coordinates = VerificationCoordinates {
-                preparation: &prepared,
-                identities: &identities,
-                coordinate: key,
-                target: &target,
-                binding: &release,
-            };
-            verify(
-                release.clone(),
-                VerificationRequest::for_release_record(
-                    originals(&release_bytes),
-                    coordinates,
-                    &policy,
-                    &ReleaseSubject::from(&record),
-                )?,
-                &release_grant,
+        if let Some(fixture) = waiver_fixture {
+            let graph = session.finalized();
+            let prepared = eqm_application::prepare_protected_obligations(
+                graph,
+                EvaluationMode::Release,
+                &authority.selection,
+                Some(&authority),
+                Some(record.record_digest()),
             )?;
-            let runtime = binding(VerificationObject::Runtime(runtime_digest.parse()?));
-            verify(
-                runtime.clone(),
-                VerificationRequest::for_runtime(
-                    originals(&runtime_bytes),
-                    VerificationCoordinates {
-                        binding: &runtime,
-                        ..coordinates
-                    },
-                    &policy,
-                )?,
-                &runtime_grant,
-            )?;
-            for (value, original) in evidence.iter().filter(|(value, _)| {
-                evidence_coordinate_matches(&session, key, value, &record_dto, &profile_values)
-            }) {
-                let evidence =
-                    binding(VerificationObject::EvidenceV1(value.result_digest.parse()?));
-                verify(
-                    evidence.clone(),
-                    VerificationRequest::for_v1_evidence(
-                        originals(original),
-                        VerificationCoordinates {
-                            binding: &evidence,
-                            ..coordinates
-                        },
-                        &policy,
-                    )?,
-                    &evidence_grant,
-                )?;
+            let frozen = eqm_application::prepare_expected_selections(graph, &prepared, None)?;
+            let identities = eqm_application::prepare_obligation_identities(graph, &frozen)?;
+            let (key, identity) = identities
+                .identities()
+                .iter()
+                .find(|(key, _)| {
+                    key.subject == ScopeSubject::Target(target.clone())
+                        && key.requirement.as_str()
+                            == "account.create.signup.identifier#email_default"
+                })
+                .ok_or("manual review obligation")?;
+            let mut coordinate = key.clone();
+            if matches!(fixture, WaiverFixture::ForeignRelease) {
+                coordinate.release_context =
+                    Some(Sha256Digest::hash_content(b"other release context"));
             }
+            let waiver = graph
+                .graph()
+                .waivers()
+                .values()
+                .next()
+                .ok_or("fixture waiver")?;
+            let approval = eqm_application::authority::ProtectedWaiverApproval::from_operator(
+                waiver.clone(),
+                eqm_engine::WaiverContext {
+                    coordinate,
+                    identity: identity.digest(),
+                    subject: subject.clone(),
+                    target: target.clone(),
+                    subjects: None,
+                },
+                waiver.approvers().clone(),
+                now,
+                Sha256Digest::hash_content(b"exact synthetic release waiver approval"),
+            )?;
+            authority.configuration = authority
+                .configuration
+                .with_waiver_approvals(vec![approval])?;
         }
-        authority.reports = reports;
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        if authority.selections.values().flatten().all(|selection| {
+            matches!(
+                selection.kind(),
+                eqm_domain::EvidenceKind::Test | eqm_domain::EvidenceKind::ManualReview
+            )
+        }) {
+            let prepared = eqm_application::prepare_protected_obligations(
+                session.finalized(),
+                EvaluationMode::Release,
+                &authority.selection,
+                Some(&authority),
+                Some(record.record_digest()),
+            )?;
+            let frozen =
+                eqm_application::prepare_expected_selections(session.finalized(), &prepared, None)?;
+            let identities =
+                eqm_application::prepare_obligation_identities(session.finalized(), &frozen)?;
+            let snapshot = snapshot_fixture::SnapshotFixture::seed(
+                snapshot_fixture::SnapshotSeed {
+                    root: session.repository_root(),
+                    graph: session.finalized(),
+                    record: &record,
+                    release_bytes,
+                    runtime_digest: runtime_digest.parse()?,
+                    runtime_bytes,
+                    subject,
+                    signer: snapshot_fixture::SignerFixture {
+                        policy,
+                        evidence: evidence_grant,
+                        release: release_grant,
+                        runtime: runtime_grant,
+                        roots: root_bytes,
+                        signature,
+                        revocation,
+                    },
+                    selections: frozen
+                        .universe()
+                        .expected_selections()
+                        .ok_or("protected release selections")?,
+                    now,
+                },
+                &prepared,
+                &identities,
+                verifier.as_ref(),
+            )?;
+            authority.snapshot = Some(snapshot);
+        }
         authority.runtime_expectations = vec![RuntimeFactDto {
             surface: "account.create.signup.otp".to_owned(),
             dimension: "availability".to_owned(),
@@ -2430,6 +2045,10 @@ key = "/signup"
     }
 
     #[test]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     fn current_release_count_cannot_substitute_for_checked_runtime() -> Result<(), Box<dyn Error>> {
         for count in [1, 2] {
             // Identical logical observations, with every identity generated
@@ -2445,11 +2064,18 @@ key = "/signup"
                 )?;
                 Ok(())
             })?;
-            let authority = synthetic_release_authority(repository.path())?;
+            let now = "2026-08-08T12:00:00Z".parse()?;
+            let mut authority = checked_release_authority(repository.path(), now)?;
+            authority
+                .snapshot
+                .as_mut()
+                .ok_or("fixture typed evidence")?
+                .receipts
+                .retain(|binding, _| !matches!(binding.object, VerificationObject::Runtime(_)));
             let execution = execute_with_authority(
                 release_invocation("pass")?,
                 repository.path(),
-                "2026-08-08T12:00:00Z".parse()?,
+                now,
                 &authority,
             )?;
             assert_eq!(
@@ -3015,6 +2641,17 @@ key = "/signup"
                     "inventory_digest": Sha256Digest::hash_content(b"required fixture inventory").to_string(),
                     "counts": {"selected":1, "passed":1, "failed":0, "skipped":0, "filtered":0, "quarantined":0},
                 });
+            } else if specification.kind() == eqm_domain::EvidenceKind::ManualReview {
+                // Keep the ordinary v1 fixture passing. The independently checked
+                // v2 review in the frozen snapshot is the release input.
+                evidence["kind"] = Value::String(specification.kind().to_string());
+                evidence["runner_digest"] = Value::Null;
+                evidence["payload"] = json!({
+                    "kind": "manual_review",
+                    "outcome": "passed",
+                    "reviewer": "owner://team/release_review",
+                    "message": null,
+                });
             }
             let evidence_digest = seal_evidence(&mut evidence)?;
             let evidence_bytes = serde_json::to_vec(&evidence)?;
@@ -3188,8 +2825,7 @@ owners = ["owner://team/providers"]
             .coordinates()
             .iter()
             .filter(|key| {
-                subject_participates(&key.subject, &web)
-                    && !matches!(key.subject, ScopeSubject::Target(_))
+                key.subject.participates(&web) && !matches!(key.subject, ScopeSubject::Target(_))
             })
             .cloned()
             .collect())

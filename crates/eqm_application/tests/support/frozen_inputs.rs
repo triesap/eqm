@@ -2,8 +2,8 @@ use eqm_application::evaluation::{
     CurrentAcceptanceReason, CurrentAcceptanceStatus, CurrentReleaseCriteria,
     FrozenVerificationReports, HistoricalReplayError, HistoricalReplayRequest,
     evaluate_current_decision_acceptance, evaluate_decision_snapshot,
-    prepare_frozen_participant_inputs, recheck_historical_decision_receipt,
-    replay_historical_decision,
+    prepare_frozen_participant_inputs, prepare_frozen_release_participant_inputs,
+    recheck_historical_decision_receipt, replay_historical_decision,
 };
 use eqm_application::query::{DecisionChangeFeed, PreparedDecisionQuery};
 use eqm_application::storage::{
@@ -55,6 +55,7 @@ pub(super) struct Fixture<'a> {
     pub(super) reencoded: &'a AdmittedEvidenceV2,
     pub(super) runtime: (Sha256Digest, &'a [u8]),
     pub(super) release: &'a eqm_domain::ReleaseRecord,
+    pub(super) release_bytes: &'a [u8],
     pub(super) revoked_release: &'a VerificationReport,
     pub(super) other_release: Option<&'a VerificationReport>,
     pub(super) stronger: Option<(
@@ -705,6 +706,158 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         }
         return Ok(());
     }
+    let installed_release = install(&store, fixture.release_bytes)?;
+    let release_subject = eqm_engine::ReleaseSubject::from(fixture.release);
+    let release_expectation = || SupportingRecordExpectation::Release {
+        subject: &release_subject,
+        digest: fixture.release.record_digest(),
+    };
+    assert!(writer.commit_supporting_original(&installed_release, &release_expectation())?);
+    let release_support = [
+        FrozenSupportingInput {
+            raw: installed_runtime.digest(),
+            expected: runtime_expectation(),
+        },
+        FrozenSupportingInput {
+            raw: installed_release.digest(),
+            expected: release_expectation(),
+        },
+    ];
+    let release_capture_request = || -> Result<_, Box<dyn Error>> {
+        Ok(FreezeEvaluationRequest {
+            supporting: &release_support,
+            verification: &full_verification,
+            ..request()?
+        })
+    };
+    let candidate = eqm_domain::EvidenceSubject::new(
+        subject.repository().clone(),
+        Sha256Digest::hash_content(subject.repository().as_str().as_bytes()),
+        subject.scope().clone(),
+        subject.source_commit().clone(),
+        subject.build_id().cloned(),
+        subject.artifact_digest(),
+        subject.target_configuration_digest(),
+    );
+    let release_capture = writer.freeze_evaluation_inputs(release_capture_request()?)?;
+    assert!(matches!(
+        prepare_frozen_release_participant_inputs(
+            &release_capture,
+            facets(),
+            trust,
+            FrozenVerificationReports {
+                reports: &full_reports,
+                future_skew: Some(DurationMillis::new(1)?),
+            },
+            &eqm_domain::EvidenceSubject::new(
+                candidate.repository().clone(),
+                candidate.repository_id_digest(),
+                candidate.scope().clone(),
+                candidate.source_commit().clone(),
+                candidate.build_id().cloned(),
+                Some(Sha256Digest::hash_content(
+                    b"substituted replay candidate artifact"
+                )),
+                candidate.target_configuration_digest(),
+            ),
+        ),
+        Err(AdmittedParticipantError::FrozenInput)
+    ));
+    let release_snapshot = evaluate_decision_snapshot(
+        fixture.graph,
+        prepare_frozen_release_participant_inputs(
+            &release_capture,
+            facets(),
+            trust,
+            FrozenVerificationReports {
+                reports: &full_reports,
+                future_skew: Some(DurationMillis::new(1)?),
+            },
+            &candidate,
+        )?,
+        None,
+    )?;
+    let release_record: serde_json::Value = serde_json::from_slice(release_snapshot.bytes())?;
+    assert_eq!(
+        release_record["inputs"]["release_candidate_subject"],
+        Sha256Digest::hash_content(&eqm_protocol::canonical_evidence_subject_v2(&candidate)?)
+            .to_string()
+    );
+    assert_eq!(
+        release_snapshot
+            .result()
+            .conformance()
+            .resolution()
+            .decisions()[coordinate]
+            .status(),
+        FacetStatus::Satisfied
+    );
+    let alternate_encoding = |bytes: &[u8]| {
+        let mut alternative = bytes.to_vec();
+        alternative.push(b'\n');
+        install(&store, &alternative)
+    };
+    let alternative_release = alternate_encoding(fixture.release_bytes)?;
+    let alternative_runtime = alternate_encoding(fixture.runtime.1)?;
+    assert_ne!(alternative_release.digest(), installed_release.digest());
+    assert_ne!(alternative_runtime.digest(), installed_runtime.digest());
+    writer.commit_supporting_original(&alternative_release, &release_expectation())?;
+    writer.commit_supporting_original(&alternative_runtime, &runtime_expectation())?;
+    let alternative_support = |object: &VerificationObject| {
+        [
+            FrozenSupportingInput {
+                raw: if matches!(object, VerificationObject::Runtime(_)) {
+                    alternative_runtime.digest()
+                } else {
+                    installed_runtime.digest()
+                },
+                expected: runtime_expectation(),
+            },
+            FrozenSupportingInput {
+                raw: if matches!(object, VerificationObject::Release(_)) {
+                    alternative_release.digest()
+                } else {
+                    installed_release.digest()
+                },
+                expected: release_expectation(),
+            },
+        ]
+    };
+    let mut substitution_archives = Vec::new();
+    for object in [
+        VerificationObject::Runtime(fixture.runtime.0),
+        VerificationObject::Release(fixture.release.record_digest()),
+    ] {
+        let supporting = alternative_support(&object);
+        let captured = writer.freeze_evaluation_inputs(FreezeEvaluationRequest {
+            supporting: &supporting,
+            ..release_capture_request()?
+        })?;
+        let decision = evaluate_decision_snapshot(
+            fixture.graph,
+            prepare_frozen_release_participant_inputs(
+                &captured,
+                facets(),
+                trust,
+                FrozenVerificationReports {
+                    reports: &full_reports,
+                    future_skew: Some(DurationMillis::new(1)?),
+                },
+                &candidate,
+            )?,
+            None,
+        )?;
+        let facet = &decision.result().conformance().resolution().decisions()[coordinate];
+        assert_eq!(facet.status(), FacetStatus::Unknown);
+        assert!(facet.verification().iter().any(|assessment| {
+            assessment.binding().object == object
+                && assessment
+                    .reasons()
+                    .contains(&eqm_engine::VerificationReason::MissingFacts)
+        }));
+        let archive = writer.archive_decision(decision.digest(), &decision)?;
+        substitution_archives.push((object, archive, decision.bytes().to_vec()));
+    }
     let snapshot_for = |skew, reports| -> Result<_, Box<dyn Error>> {
         Ok(evaluate_decision_snapshot(
             fixture.graph,
@@ -738,6 +891,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     let changed_skew = snapshot_for(DurationMillis::new(2)?, &full_reports)?;
     assert_ne!(changed_skew.digest(), original_snapshot.digest());
     let record: serde_json::Value = serde_json::from_slice(original_snapshot.bytes())?;
+    assert!(record["inputs"].get("release_candidate_subject").is_none());
     assert_eq!(record["kind"], "eqm:v2:decision");
     let revoked_reports = [
         reports[0],
@@ -1452,6 +1606,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     );
     assert!(writer.is_archive_protected(frozen.subjects().digest().as_digest())?);
     assert!(writer.is_archive_protected(receipt.as_digest())?);
+    let release_archive = writer.archive_decision(release_snapshot.digest(), &release_snapshot)?;
     drop(writer);
     let read_only = open_read_only_store(StoreLocation::Development {
         repository: &repository,
@@ -1621,6 +1776,74 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert_eq!(replay.evaluated_at(), archived_at);
     assert_eq!(replay.decision(), original_snapshot.digest());
     assert_eq!(replay.bytes(), original_snapshot.bytes());
+
+    let opened_release = reader
+        .read_decision_archive(release_archive.decision(), budget)?
+        .ok_or("archived release decision")?;
+    let historical_release =
+        reader.freeze_archived_decision_inputs(&opened_release, release_capture_request()?)?;
+    let release_receipts = full_reports
+        .iter()
+        .map(|(request, _)| {
+            (fixture.configure_historical)(request, false)
+                .map_err(HistoricalReplayError::Verification)?;
+            recheck_historical_decision_receipt(
+                &opened_release,
+                &historical_release,
+                request,
+                fixture.historical_verifier,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let release_replay = replay_historical_decision(
+        &opened_release,
+        fixture.graph,
+        HistoricalReplayRequest {
+            frozen: &historical_release,
+            receipts: &release_receipts,
+            ..prepared_history()
+        },
+        evaluator,
+    )?;
+    assert_eq!(release_replay.decision(), release_snapshot.digest());
+    assert_eq!(release_replay.bytes(), release_snapshot.bytes());
+    for (object, reference, bytes) in substitution_archives {
+        let archive = reader
+            .read_decision_archive(reference.decision(), budget)?
+            .ok_or("archived supporting substitution")?;
+        let supporting = alternative_support(&object);
+        let captured = reader.freeze_archived_decision_inputs(
+            &archive,
+            FreezeEvaluationRequest {
+                supporting: &supporting,
+                ..release_capture_request()?
+            },
+        )?;
+        let checked = full_reports
+            .iter()
+            .map(|(request, _)| {
+                (fixture.configure_historical)(request, false)
+                    .map_err(HistoricalReplayError::Verification)?;
+                recheck_historical_decision_receipt(
+                    &archive,
+                    &captured,
+                    request,
+                    fixture.historical_verifier,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let replay = replay_historical_decision(
+            &archive,
+            fixture.graph,
+            HistoricalReplayRequest {
+                frozen: &captured,
+                receipts: &checked,
+                ..prepared_history()
+            },
+            evaluator,
+        )?;
+        assert_eq!(replay.bytes(), bytes.as_slice());
+    }
     let original_authority = fixture
         .preparation
         .evaluator_receipt()

@@ -717,8 +717,8 @@ fn reference_retains_unknown_scope_for_every_dependent_target() -> Result<(), Bo
 
 #[test]
 fn provider_only_scenario_admits_its_exact_authored_occurrence() -> Result<(), Box<dyn Error>> {
-    use eqm_domain::ScenarioSubject;
-    use eqm_engine::evaluate_complete_evidence_coverage;
+    use eqm_domain::{EvidenceScopeSubject, EvidenceSubject, ScenarioSubject, TargetId};
+    use eqm_engine::{evaluate_complete_evidence_coverage, exact_grouped_supporting_scope};
     let (_root, fixture, universe) = super::complete_reference_fixture_with(
         EvidenceKind::Test,
         |root| {
@@ -747,6 +747,38 @@ fn provider_only_scenario_admits_its_exact_authored_occurrence() -> Result<(), B
             .first()
             .map(|participant| participant.subject()),
         Some(ScenarioSubject::Provider(_))
+    ));
+    let primary = fixture.result.subject();
+    let target_subject = |target: &TargetId| {
+        EvidenceSubject::new(
+            primary.repository().clone(),
+            primary.repository_id_digest(),
+            EvidenceScopeSubject::Target(target.clone()),
+            primary.source_commit().clone(),
+            primary.build_id().cloned(),
+            primary.artifact_digest(),
+            primary.target_configuration_digest(),
+        )
+    };
+    let depender = fixture.result.target();
+    assert!(exact_grouped_supporting_scope(
+        key,
+        &target_subject(depender),
+        depender,
+        subjects
+    ));
+    let unassigned = TargetId::new("web")?;
+    assert!(!exact_grouped_supporting_scope(
+        key,
+        &target_subject(&unassigned),
+        &unassigned,
+        subjects
+    ));
+    assert!(!exact_grouped_supporting_scope(
+        key,
+        &target_subject(depender),
+        &unassigned,
+        subjects
     ));
     let expected = std::slice::from_ref(&fixture.expected);
     let deliveries = [fixture.candidate()];

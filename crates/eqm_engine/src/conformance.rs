@@ -1,15 +1,18 @@
 //! Normative facet-status precedence and target conformance.
 
 mod decision;
+pub(crate) use decision::supporting_subject;
 pub use decision::{
     FacetDecision, FacetEvidence, FacetReason, FacetSelection, FacetVerification,
     evaluate_facet_decision, evaluate_precise_facet_decision, frozen_reference_verification,
-    required_evidence_verification,
+    frozen_reference_verification_with_release, required_evidence_verification,
+    required_evidence_verification_with_release,
 };
 mod participants;
 pub use participants::{
     CompleteParticipantConformance, ParticipantAssessment, PreciseParticipantFacet,
     aggregate_participant_conformance, evaluate_precise_participants,
+    evaluate_precise_release_participants,
 };
 
 mod verification;

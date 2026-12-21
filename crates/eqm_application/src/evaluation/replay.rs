@@ -1,10 +1,10 @@
 //! Historical reproduction using exact archived context and checked originals.
 
-use super::snapshot::evaluator_projection;
+use super::participants::{frozen_release_candidate, prepare_frozen_inputs};
+use super::snapshot::{evaluator_projection, release_candidate_digest};
 use super::{
     AdmittedFacetRequest, AdmittedParticipantError, DecisionSnapshotError,
     FrozenVerificationReports, PreparedParticipantInputs, evaluate_decision_snapshot,
-    prepare_frozen_participant_inputs,
 };
 use crate::authority::EvaluatorIdentity;
 use crate::storage::sqlite::{ArchivedDecision, DecisionArchiveError, FrozenEvaluationInputs};
@@ -197,6 +197,20 @@ pub fn replay_historical_decision(
         return Err(ForeignInputs);
     }
     let record = archive.input_record().map_err(Archive)?;
+    // The recorded digest identifies the preparation rule and is checked
+    // against the independently matched frozen originals before evaluation.
+    let candidate = record["inputs"]
+        .get("release_candidate_subject")
+        .map(|recorded| {
+            let candidate = frozen_release_candidate(request.frozen).map_err(Preparation)?;
+            let digest =
+                release_candidate_digest(&candidate).map_err(HistoricalReplayError::Evaluation)?;
+            if recorded.as_str() != Some(digest.to_string().as_str()) {
+                return Err(ForeignInputs);
+            }
+            Ok(candidate)
+        })
+        .transpose()?;
     let future_skew = record
         .get("future_skew_ms")
         .map(|value| {
@@ -210,14 +224,16 @@ pub fn replay_historical_decision(
         .iter()
         .map(|receipt| (receipt.request, &receipt.report))
         .collect();
-    let prepared = prepare_frozen_participant_inputs(
+    let verification = FrozenVerificationReports {
+        reports: &reports,
+        future_skew,
+    };
+    let prepared = prepare_frozen_inputs(
         request.frozen,
         request.facets,
         request.trust_configuration,
-        FrozenVerificationReports {
-            reports: &reports,
-            future_skew,
-        },
+        verification,
+        candidate.as_ref(),
     )
     .map_err(Preparation)?;
     replay_prepared(archive, historical_graph, prepared, available_evaluator)

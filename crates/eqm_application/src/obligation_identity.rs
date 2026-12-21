@@ -12,8 +12,8 @@ use eqm_domain::{
 use eqm_engine::{
     AuthorityOrigin, CompleteCoverageExpectation, CoverageExpectation, CoverageSubjectManifest,
     EvaluationMode, FinalizedWorkspaceGraph, ObligationKey, ProviderScope, RequiredUniverse,
-    ScopeSubject, TruthValue, VerificationBinding, WaiverApproval, WaiverContext,
-    exact_coverage_scope,
+    ScopeSubject, TruthValue, VerificationBinding, VerificationObject, WaiverApproval,
+    WaiverContext, exact_coverage_scope, exact_grouped_supporting_scope,
 };
 use eqm_manifest::{
     CanonicalObligationV2, CanonicalizationError, canonicalize_contract_v2, canonicalize_graph_v2,
@@ -68,8 +68,16 @@ impl PreparedObligationIdentities {
         binding: &VerificationBinding,
     ) -> bool {
         let grouped = binding.grouped_subjects.as_deref();
-        exact_coverage_scope(coordinate, &binding.subject, target, grouped)
-            && self.matches_subject_configuration(target, &binding.subject, grouped)
+        let exact_scope = exact_coverage_scope(coordinate, &binding.subject, target, grouped)
+            || (self.universe.mode() == EvaluationMode::Release
+                && matches!(
+                    binding.object,
+                    VerificationObject::Release(_) | VerificationObject::Runtime(_)
+                )
+                && grouped.is_some_and(|group| {
+                    exact_grouped_supporting_scope(coordinate, &binding.subject, target, group)
+                }));
+        exact_scope && self.matches_subject_configuration(target, &binding.subject, grouped)
     }
 
     fn matches_subject_configuration(

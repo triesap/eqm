@@ -448,6 +448,388 @@ fn checked_count_coverage_fixture_for(
     checked_count_coverage_fixture_with(provider, kind, |_| Ok(()))
 }
 
+#[test]
+fn grouped_release_support_binds_the_candidate_and_distinct_runtime_primary()
+-> Result<(), Box<dyn Error>> {
+    use eqm_domain::{EvidenceKind, EvidencePayload, Sha256Digest, TrustConfigurationDigest};
+    use eqm_engine::{
+        VerificationObject, assess_campaign_retry_history, bind_expected_selections,
+        exact_grouped_supporting_scope, frozen_reference_verification,
+        frozen_reference_verification_with_release, required_evidence_verification_with_release,
+    };
+
+    let (_root, mut fixture, universe) =
+        checked_count_coverage_fixture_for(false, EvidenceKind::ReleaseRecord)?;
+    let candidate_target = TargetId::new("ios")?;
+    let release = fixture
+        .expected
+        .coordinate
+        .release_context
+        .ok_or("release")?;
+    let runtime = Sha256Digest::hash_content(b"peer runtime");
+    fixture.expected.structural.runtime_facts_digest = Some(runtime);
+    let candidate = distinct_release_candidate(&mut fixture.expected, &candidate_target)?;
+    fixture.result = coverage_assertion_with_payload(
+        &fixture.expected,
+        fixture.identity,
+        EvidencePayload::ReleaseRecord {
+            release_record_digest: release,
+        },
+    )?;
+
+    let expected = std::slice::from_ref(&fixture.expected);
+    let key = &fixture.expected.coordinate;
+    let universe = bind_expected_selections(
+        universe,
+        BTreeMap::from([(key.clone(), vec![fixture.expected.selection.clone()])]),
+    )?;
+    let history = assess_campaign_retry_history(&universe, expected, &[fixture.candidate()])?;
+    let configuration = TrustConfigurationDigest::hash_content(b"synthetic trust configuration");
+    let at = "2026-01-02T03:00:02Z".parse()?;
+    let original = frozen_reference_verification(expected, configuration, at);
+    assert!(
+        original
+            .iter()
+            .all(|binding| binding.subject == fixture.expected.structural.subject)
+    );
+    let references =
+        frozen_reference_verification_with_release(expected, configuration, at, Some(&candidate));
+    let checks =
+        required_evidence_verification_with_release(&history, configuration, at, Some(&candidate));
+    assert_eq!(references.len(), 2);
+    assert_eq!(checks.len(), 3);
+    assert!(references.is_subset(&checks));
+    for binding in &checks {
+        let group = binding.grouped_subjects.as_deref().ok_or("binding group")?;
+        assert_eq!(Some(group), fixture.expected.subjects.as_ref());
+        assert_eq!(binding.evaluated_at, at);
+        assert_eq!(binding.trust_configuration, configuration);
+        assert_eq!(binding.obligation, fixture.expected.identity);
+        match binding.object {
+            VerificationObject::Release(digest) => {
+                assert_eq!(digest, release);
+                assert_eq!(binding.subject, candidate);
+                assert!(exact_grouped_supporting_scope(
+                    key,
+                    &binding.subject,
+                    &candidate_target,
+                    group
+                ));
+            }
+            VerificationObject::Runtime(digest) => {
+                let peer = &fixture.expected.structural;
+                assert_eq!(digest, runtime);
+                assert_eq!(
+                    binding.subject.source_commit(),
+                    peer.subject.source_commit()
+                );
+                assert_ne!(
+                    binding.subject.artifact_digest(),
+                    candidate.artifact_digest()
+                );
+                assert!(exact_grouped_supporting_scope(
+                    key,
+                    &binding.subject,
+                    &peer.target,
+                    group
+                ));
+                assert!(!exact_grouped_supporting_scope(
+                    key,
+                    &binding.subject,
+                    &candidate_target,
+                    group
+                ));
+            }
+            VerificationObject::Evidence(digest) => {
+                assert_eq!(digest, fixture.identity);
+                assert_eq!(binding.subject, fixture.expected.structural.subject);
+            }
+            _ => return Err("unexpected binding".into()),
+        }
+    }
+    Ok(())
+}
+
+fn distinct_release_candidate(
+    expected: &mut eqm_engine::CompleteCoverageExpectation,
+    candidate_target: &TargetId,
+) -> Result<eqm_domain::EvidenceSubject, Box<dyn Error>> {
+    use eqm_domain::{
+        EvidenceScopeSubject, EvidenceSubject, SelectorText, Sha256Digest, SubjectAssignment,
+        SubjectManifest,
+    };
+
+    let group = expected.subjects.as_mut().ok_or("group")?;
+    let occurrence = group
+        .participants
+        .iter()
+        .find(|actor| actor.subject() == &ScenarioSubject::Target(candidate_target.clone()))
+        .ok_or("candidate occurrence")?
+        .occurrence();
+    let candidate_source = group
+        .subjects
+        .assignments()
+        .iter()
+        .find(|assignment| assignment.occurrence() == occurrence)
+        .ok_or("candidate assignment")?;
+    let candidate_configuration = candidate_source
+        .target_configuration()
+        .ok_or("target config")?;
+    let commit = "b".repeat(40).parse()?;
+    let build = SelectorText::new("42")?;
+    let artifact = Sha256Digest::hash_content(b"candidate artifact");
+    let assignment = SubjectAssignment::new(
+        occurrence.clone(),
+        candidate_source.repository().clone(),
+        commit,
+        Some(Sha256Digest::hash_content(b"candidate content")),
+        Some(candidate_configuration),
+        None,
+        Some(build),
+        Some(artifact),
+    )?;
+    let candidate = EvidenceSubject::new(
+        assignment.repository().clone(),
+        expected.structural.subject.repository_id_digest(),
+        EvidenceScopeSubject::Target(candidate_target.clone()),
+        assignment.source_commit().clone(),
+        assignment.build_id().cloned(),
+        assignment.artifact_digest(),
+        candidate_configuration.as_digest(),
+    );
+    let assignments = group
+        .subjects
+        .assignments()
+        .iter()
+        .map(|old| {
+            if old.occurrence() == occurrence {
+                assignment.clone()
+            } else {
+                old.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    group.subjects = SubjectManifest::new(
+        group.subjects.id().clone(),
+        group.subjects.revision(),
+        assignments,
+    )?;
+    Ok(candidate)
+}
+
+#[test]
+fn grouped_runtime_and_release_references_satisfy_the_shared_release_evaluator()
+-> Result<(), Box<dyn Error>> {
+    use eqm_domain::*;
+    use eqm_engine::{
+        CampaignPolicy, FacetEvidence, FacetStatus, FacetVerification, PreciseParticipantFacet,
+        ReferenceExpectation, ReferenceObjects, ReleaseSubject, VerificationCheck,
+        VerificationDimension, VerificationFacts, VerificationObject, WaiverContext,
+        WaiverFacetFacts, assess_authorized_campaign, assess_reference_selections_with_release,
+        bind_expected_selections, evaluate_precise_release_participants,
+        required_evidence_verification_with_release,
+    };
+
+    for kind in [EvidenceKind::RuntimeSnapshot, EvidenceKind::ReleaseRecord] {
+        let (root, _, _) = checked_count_coverage_fixture_for(false, kind)?;
+        let graph = finalize(&eqm_manifest::load_workspace(root.path(), None)?)?;
+        let release_digest = Sha256Digest::hash_content(b"candidate record");
+        let universe = universe_with_authority(
+            &graph,
+            &bindings(REQUIREMENT, SCENARIO, 1)?,
+            Some("us"),
+            1,
+            Some(release_digest),
+            (EvaluationMode::Release, AuthorityOrigin::ProtectedBaseline),
+        )?;
+        let key = universe
+            .coordinates()
+            .iter()
+            .find(|key| {
+                key.requirement.as_str() == REQUIREMENT
+                    && key.facet == Facet::Behavior
+                    && matches!(key.subject, ScopeSubject::Scenario(_))
+            })
+            .ok_or("grouped release obligation")?
+            .clone();
+        let mut fixture = coverage_fixture_for(&graph, key.clone(), kind)?;
+        let target = TargetId::new("ios")?;
+        let candidate = distinct_release_candidate(&mut fixture.expected, &target)?;
+        let expected = std::slice::from_ref(&fixture.expected);
+        let universe = bind_expected_selections(
+            universe,
+            BTreeMap::from([(key.clone(), vec![fixture.expected.selection.clone()])]),
+        )?;
+        let deliveries = [fixture.candidate()];
+        let campaign = assess_authorized_campaign(
+            &universe,
+            expected,
+            Some(&CampaignPolicy {
+                coordinate: key.clone(),
+                identity: fixture.expected.identity,
+                origin: universe.authority_origin(),
+                plan: fixture.lineage.plan().clone(),
+                eligible: BTreeSet::from([fixture.lineage.campaign().clone()]),
+                supersessions: BTreeSet::new(),
+            }),
+            &deliveries,
+        )?;
+        let at = "2026-01-02T04:00:00Z".parse()?;
+        let configuration = TrustConfigurationDigest::hash_content(b"fixture trust");
+        let required = required_evidence_verification_with_release(
+            campaign.history().ok_or("selected campaign")?,
+            configuration,
+            at,
+            Some(&candidate),
+        );
+        let mut objects = ReferenceObjects::default();
+        let runtime;
+        let release;
+        let expectation = if kind == EvidenceKind::RuntimeSnapshot {
+            let (binding, digest) = required
+                .iter()
+                .find_map(|input| match input.object {
+                    VerificationObject::Runtime(digest) => Some((input, digest)),
+                    _ => None,
+                })
+                .ok_or("primary runtime binding")?;
+            let fact = (
+                SurfaceId::new("account.create.signup.otp")?,
+                DimensionId::new("region")?,
+                SelectorText::new("login")?,
+            );
+            let provider = ProviderId::new("provider.fixture")?;
+            runtime = RuntimeFactsSnapshot::new(
+                provider.clone(),
+                binding.subject.clone(),
+                fixture.result.target().clone(),
+                fixture.result.profile_values().values().cloned().collect(),
+                fixture.result.observed_at(),
+                "2026-01-02T05:00:00Z".parse()?,
+                vec![RuntimeFact::new(
+                    fact.0.clone(),
+                    fact.1.clone(),
+                    fact.2.clone(),
+                    FactValue::Boolean(true),
+                )],
+                "producer://runtime/fixture/snapshot".parse()?,
+                TrustLevel::SignedCi,
+                digest,
+            )?;
+            objects.runtime.insert(digest, &runtime);
+            ReferenceExpectation::Runtime {
+                record_type: SelectorText::new("component")?,
+                provider,
+                fact,
+                value: FactValue::Boolean(true),
+            }
+        } else {
+            release = ReleaseRecord::new(
+                target,
+                AppVersion::new("1.0.0")?,
+                BuildNumber::new(candidate.build_id().ok_or("candidate build")?.as_str())?,
+                candidate.source_commit().clone(),
+                candidate.artifact_digest().ok_or("candidate artifact")?,
+                ReleaseChannel::Development,
+                fixture.result.observed_at(),
+                "producer://release/fixture/candidate".parse()?,
+                TrustLevel::SignedCi,
+                release_digest,
+            );
+            objects.releases.insert(release_digest, &release);
+            ReferenceExpectation::Release(ReleaseSubject::from(&release))
+        };
+        let comparisons = BTreeMap::from([(fixture.lineage.logical_case().clone(), expectation)]);
+        let report = assess_reference_selections_with_release(
+            &universe,
+            expected,
+            &deliveries,
+            &comparisons,
+            &objects,
+            at,
+            Some(&candidate),
+        )?;
+        assert_eq!(report.outcome(), EvidenceOutcome::Satisfied, "{kind:?}");
+        let context = WaiverContext {
+            coordinate: key.clone(),
+            identity: fixture.expected.identity,
+            subject: fixture.result.subject().clone(),
+            target: fixture.result.target().clone(),
+            subjects: fixture.expected.subjects.clone(),
+        };
+        let facts = FacetEvaluationInput {
+            applicability: TruthValue::True,
+            context_valid: true,
+            coverage: CoverageStatus::Covered,
+            outcome: EvidenceOutcome::Unknown,
+            freshness: FreshnessStatus::Fresh,
+            trust: TrustEvaluation::Unknown,
+            structure: SupportingCheck::NotRequired,
+            exposure: SupportingCheck::NotRequired,
+            release: SupportingCheck::NotRequired,
+            waiver: WaiverEvaluation::NotApplied(BTreeMap::new()),
+        };
+        let verified: BTreeMap<_, _> = required
+            .into_iter()
+            .map(|binding| {
+                let checked = VerificationFacts {
+                    binding: binding.clone(),
+                    checks: VerificationDimension::ALL
+                        .into_iter()
+                        .map(|dimension| (dimension, VerificationCheck::Passed))
+                        .collect(),
+                    effective_trust: Some(TrustLevel::SignedCi),
+                    source_content: None,
+                };
+                (binding, checked)
+            })
+            .collect();
+        for with_support in [true, false] {
+            let inputs = verified
+                .iter()
+                .map(|(binding, facts)| {
+                    let evidence = matches!(binding.object, VerificationObject::Evidence(_));
+                    (binding.clone(), (with_support || evidence).then_some(facts))
+                })
+                .collect();
+            let result = evaluate_precise_release_participants(
+                &universe,
+                at,
+                configuration,
+                BTreeMap::from([(
+                    key.clone(),
+                    PreciseParticipantFacet {
+                        facts: WaiverFacetFacts {
+                            context: &context,
+                            input: &facts,
+                        },
+                        expected: &context,
+                        controls: None,
+                        waivers: &[],
+                        evidence: Some(FacetEvidence::Reference(&report)),
+                        campaign: Some(&campaign),
+                        verification: FacetVerification {
+                            configuration,
+                            evaluated_at: at,
+                            future_skew: Some(DurationMillis::new(1)?),
+                            inputs: &inputs,
+                        },
+                    },
+                )]),
+                &candidate,
+            )?;
+            let decision = &result.resolution().decisions()[&key];
+            let expected = if with_support {
+                FacetStatus::Satisfied
+            } else {
+                FacetStatus::Unknown
+            };
+            assert_eq!(decision.status(), expected, "{kind:?}: {decision:?}");
+        }
+    }
+    Ok(())
+}
+
 fn checked_count_coverage_fixture_with(
     provider: bool,
     kind: eqm_domain::EvidenceKind,

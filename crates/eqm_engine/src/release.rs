@@ -48,6 +48,8 @@ pub struct ReleaseContext {
     pub profile_values_digest: Sha256Digest,
     /// Evidence-set digest.
     pub evidence_set_digest: Sha256Digest,
+    /// Complete decision digest binding the frozen inputs and canonical outcomes.
+    pub decision_digest: Sha256Digest,
     /// Runtime-facts digest.
     pub runtime_facts_digest: Sha256Digest,
     /// Trust-configuration digest.
@@ -185,6 +187,7 @@ mod tests {
             policy_digest: digest(3),
             profile_values_digest: digest(4),
             evidence_set_digest: digest(5),
+            decision_digest: digest(9),
             runtime_facts_digest: digest(6),
             trust_config_digest: digest(7),
             release_record_digest: digest(8),
@@ -217,6 +220,21 @@ mod tests {
         assert_eq!(
             evaluate_release_gate(&conditional),
             ReleaseGateStatus::Conditional
+        );
+        let mut foreign_decision = conditional.clone();
+        foreign_decision
+            .observed_context
+            .as_mut()
+            .ok_or("context missing")?
+            .decision_digest = digest(10);
+        assert_eq!(
+            evaluate_release_gate(&foreign_decision),
+            ReleaseGateStatus::Unknown
+        );
+        conditional.effective_trust = Some(TrustLevel::TrustedCi);
+        assert_eq!(
+            evaluate_release_gate(&conditional),
+            ReleaseGateStatus::Unknown
         );
         let mut failed = base()?;
         failed.exposure = vec![ReleaseCheck::Mismatch];

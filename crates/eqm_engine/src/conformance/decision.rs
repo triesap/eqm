@@ -15,9 +15,9 @@ use crate::{
     waivers::evaluate_facet_waivers_in_context,
 };
 use eqm_domain::{
-    DurationMillis, EvidenceLineage, EvidencePayload, EvidenceSubject, ExpectedSelectionSource,
-    PositiveCount, SemanticEvidenceDigest, Sha256Digest, TrustConfigurationDigest, UtcInstant,
-    WaiverId,
+    DurationMillis, EvidenceLineage, EvidencePayload, EvidenceScopeSubject, EvidenceSubject,
+    ExpectedSelectionSource, PositiveCount, SemanticEvidenceDigest, Sha256Digest, TargetId,
+    TrustConfigurationDigest, UtcInstant, WaiverId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -371,6 +371,18 @@ pub fn frozen_reference_verification(
     configuration: TrustConfigurationDigest,
     evaluated_at: UtcInstant,
 ) -> BTreeSet<VerificationBinding> {
+    frozen_reference_verification_with_release(expectations, configuration, evaluated_at, None)
+}
+
+/// Derives mandatory references, projecting grouped release support onto its
+/// exact target originals while retaining the full group on every binding.
+#[must_use]
+pub fn frozen_reference_verification_with_release(
+    expectations: &[CompleteCoverageExpectation],
+    configuration: TrustConfigurationDigest,
+    evaluated_at: UtcInstant,
+    release_candidate: Option<&EvidenceSubject>,
+) -> BTreeSet<VerificationBinding> {
     expectations
         .iter()
         .flat_map(|expected| {
@@ -387,13 +399,23 @@ pub fn frozen_reference_verification(
             ]
             .into_iter()
             .flatten()
-            .map(move |object| VerificationBinding {
-                object,
-                obligation: expected.identity,
-                subject: expected.structural.subject.clone(),
-                grouped_subjects: grouped_subjects.clone(),
-                trust_configuration: configuration,
-                evaluated_at,
+            .map(move |object| {
+                let subject = supporting_subject(
+                    &object,
+                    &expected.coordinate,
+                    &expected.structural.subject,
+                    &expected.structural.target,
+                    grouped_subjects.is_some(),
+                    release_candidate,
+                );
+                VerificationBinding {
+                    object,
+                    obligation: expected.identity,
+                    subject,
+                    grouped_subjects: grouped_subjects.clone(),
+                    trust_configuration: configuration,
+                    evaluated_at,
+                }
             })
         })
         .collect()
@@ -407,41 +429,96 @@ pub fn required_evidence_verification(
     configuration: TrustConfigurationDigest,
     evaluated_at: UtcInstant,
 ) -> BTreeSet<VerificationBinding> {
-    let mut required =
-        frozen_reference_verification(history.expectations(), configuration, evaluated_at);
+    required_evidence_verification_with_release(history, configuration, evaluated_at, None)
+}
+
+/// Derives required evidence and supporting checks for a checked release candidate.
+/// Evidence and inventory bindings keep their original subject.
+#[must_use]
+pub fn required_evidence_verification_with_release(
+    history: &CampaignRetryReport<'_>,
+    configuration: TrustConfigurationDigest,
+    evaluated_at: UtcInstant,
+    release_candidate: Option<&EvidenceSubject>,
+) -> BTreeSet<VerificationBinding> {
+    let mut required = frozen_reference_verification_with_release(
+        history.expectations(),
+        configuration,
+        evaluated_at,
+        release_candidate,
+    );
     let grouped_subjects = history
         .expectations()
         .first()
         .and_then(|expected| expected.subjects.clone())
         .map(Arc::new);
-    let binding = |object, subject: &eqm_domain::EvidenceSubject| VerificationBinding {
-        object,
-        obligation: history.constraints().observations().identity(),
-        subject: subject.clone(),
-        grouped_subjects: grouped_subjects.clone(),
-        trust_configuration: configuration,
-        evaluated_at,
-    };
+    let observations = history.constraints().observations();
     for (id, result) in matched_records(history) {
-        let subject = result.subject();
-        required.insert(binding(VerificationObject::Evidence(id), subject));
+        let binding = |object| {
+            let subject = supporting_subject(
+                &object,
+                observations.coordinate(),
+                result.subject(),
+                result.target(),
+                grouped_subjects.is_some(),
+                release_candidate,
+            );
+            VerificationBinding {
+                object,
+                obligation: observations.identity(),
+                subject,
+                grouped_subjects: grouped_subjects.clone(),
+                trust_configuration: configuration,
+                evaluated_at,
+            }
+        };
+        required.insert(binding(VerificationObject::Evidence(id)));
         if let Some(digest) = result.runtime_facts_digest() {
-            required.insert(binding(VerificationObject::Runtime(digest), subject));
+            required.insert(binding(VerificationObject::Runtime(digest)));
         }
         if let Some(digest) = result.release_record_digest() {
-            required.insert(binding(VerificationObject::Release(digest), subject));
+            required.insert(binding(VerificationObject::Release(digest)));
         }
         if let EvidencePayload::StaticInventory {
             inventory_digest, ..
         } = result.payload()
         {
-            required.insert(binding(
-                VerificationObject::Inventory(*inventory_digest),
-                subject,
-            ));
+            required.insert(binding(VerificationObject::Inventory(*inventory_digest)));
         }
     }
     required
+}
+
+pub(crate) fn supporting_subject(
+    object: &VerificationObject,
+    coordinate: &crate::ObligationKey,
+    primary: &EvidenceSubject,
+    primary_target: &TargetId,
+    grouped: bool,
+    release_candidate: Option<&EvidenceSubject>,
+) -> EvidenceSubject {
+    let Some(candidate) = release_candidate.filter(|_| grouped) else {
+        return primary.clone();
+    };
+    match object {
+        VerificationObject::Release(digest)
+            if coordinate.release_context == Some(*digest)
+                && matches!(candidate.scope(), EvidenceScopeSubject::Target(target)
+                    if coordinate.subject.participates(target)) =>
+        {
+            candidate.clone()
+        }
+        VerificationObject::Runtime(_) => EvidenceSubject::new(
+            primary.repository().clone(),
+            primary.repository_id_digest(),
+            EvidenceScopeSubject::Target(primary_target.clone()),
+            primary.source_commit().clone(),
+            primary.build_id().cloned(),
+            primary.artifact_digest(),
+            primary.target_configuration_digest(),
+        ),
+        _ => primary.clone(),
+    }
 }
 
 fn verify_required_inputs(
@@ -449,13 +526,15 @@ fn verify_required_inputs(
     request: &WaiverRequest<'_>,
     verification: FacetVerification<'_>,
     minimum: eqm_domain::TrustLevel,
+    release_candidate: Option<&EvidenceSubject>,
 ) -> Vec<VerificationAssessment> {
     let mut required: BTreeSet<_> = verification.inputs.keys().cloned().collect();
     if let Some(history) = history {
-        required.extend(required_evidence_verification(
+        required.extend(required_evidence_verification_with_release(
             history,
             verification.configuration,
             verification.evaluated_at,
+            release_candidate,
         ));
     }
     let grouped_subjects = request.context.subjects.clone().map(Arc::new);
@@ -549,6 +628,24 @@ pub fn evaluate_precise_facet_decision(
     evidence: Option<FacetEvidence<'_, '_>>,
     verification: FacetVerification<'_>,
 ) -> FacetDecision {
+    evaluate_precise_facet_decision_with_release(
+        facts,
+        request,
+        candidates,
+        evidence,
+        verification,
+        None,
+    )
+}
+
+pub(super) fn evaluate_precise_facet_decision_with_release(
+    facts: WaiverFacetFacts<'_>,
+    request: &WaiverRequest<'_>,
+    candidates: &[WaiverCandidate<'_>],
+    evidence: Option<FacetEvidence<'_, '_>>,
+    verification: FacetVerification<'_>,
+    release_candidate: Option<&EvidenceSubject>,
+) -> FacetDecision {
     let mut input = facts.input.clone();
     input.coverage = CoverageStatus::Unknown;
     input.outcome = EvidenceOutcome::Unknown;
@@ -597,6 +694,7 @@ pub fn evaluate_precise_facet_decision(
                 request,
                 verification,
                 obligation.strength.minimum_trust,
+                release_candidate,
             );
             input.trust = prepared_trust(&assessments);
         }
@@ -614,6 +712,7 @@ pub fn evaluate_precise_facet_decision(
                 request,
                 verification,
                 obligation.strength.minimum_trust,
+                release_candidate,
             );
         }
     }

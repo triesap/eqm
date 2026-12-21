@@ -2251,6 +2251,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             reencoded: &reencoded,
             runtime: (runtime_digest, &runtime_bytes),
             release: &record,
+            release_bytes: &release_bytes,
             revoked_release: &revoked_release,
             other_release: other_release.as_ref(),
             stronger: stronger_preparation

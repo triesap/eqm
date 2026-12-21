@@ -6,12 +6,14 @@ use super::{
     complete_passing_cases,
 };
 use crate::{
-    CompleteCoverageExpectation, CompleteEvidenceCandidate, ReleaseSubject, RequiredUniverse,
+    CompleteCoverageExpectation, CompleteEvidenceCandidate, ObligationKey, ReleaseSubject,
+    RequiredUniverse, VerificationObject, conformance::supporting_subject,
 };
 use eqm_domain::{
-    DimensionId, EvidenceKind, EvidencePayload, EvidenceResult, EvidenceSelector, FactValue,
-    Inventory, InventoryCompleteness, LogicalCaseId, PositiveCount, ProviderId, ReleaseRecord,
-    RuntimeFactsSnapshot, SelectorText, Sha256Digest, SurfaceId, UtcInstant,
+    DimensionId, EvidenceKind, EvidencePayload, EvidenceResult, EvidenceScopeSubject,
+    EvidenceSelector, EvidenceSubject, FactValue, Inventory, InventoryCompleteness, LogicalCaseId,
+    PositiveCount, ProviderId, ReleaseRecord, RuntimeFactsSnapshot, SelectorText, Sha256Digest,
+    SurfaceId, UtcInstant,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -273,6 +275,7 @@ fn compare(
     expectation: &ReferenceExpectation,
     objects: &ReferenceObjects<'_>,
     evaluated_at: UtcInstant,
+    grouped_release: Option<(&ObligationKey, &EvidenceSubject)>,
 ) -> Result<ReferenceComparison, ReferenceSelectionError> {
     use ReferenceComparison::*;
     Ok(match (result.payload(), expectation) {
@@ -331,8 +334,19 @@ fn compare(
             let Some(snapshot) = objects.runtime.get(runtime_facts_digest) else {
                 return Ok(MissingObject);
             };
+            let projected = grouped_release.map(|(coordinate, candidate)| {
+                supporting_subject(
+                    &VerificationObject::Runtime(*runtime_facts_digest),
+                    coordinate,
+                    result.subject(),
+                    result.target(),
+                    true,
+                    Some(candidate),
+                )
+            });
+            let subject = projected.as_ref().unwrap_or(result.subject());
             if snapshot.facts_digest() != *runtime_facts_digest
-                || snapshot.subject() != result.subject()
+                || snapshot.subject() != subject
                 || snapshot.target() != result.target()
                 || snapshot.profile_values() != result.profile_values()
                 || snapshot.provider() != provider
@@ -362,10 +376,30 @@ fn compare(
             let Some(record) = objects.releases.get(release_record_digest) else {
                 return Ok(MissingObject);
             };
+            let projected = grouped_release.map(|(coordinate, candidate)| {
+                supporting_subject(
+                    &VerificationObject::Release(*release_record_digest),
+                    coordinate,
+                    result.subject(),
+                    result.target(),
+                    true,
+                    Some(candidate),
+                )
+            });
+            let subject = projected.as_ref().unwrap_or(result.subject());
+            let (target, build_matches) = match projected.as_ref().map(EvidenceSubject::scope) {
+                Some(EvidenceScopeSubject::Target(target)) => (
+                    target,
+                    subject.build_id().map(SelectorText::as_str)
+                        == Some(record.build_number().as_str()),
+                ),
+                _ => (result.target(), true),
+            };
             if record.record_digest() != *release_record_digest
-                || record.target() != result.target()
-                || record.source_commit() != result.subject().source_commit()
-                || Some(record.artifact_digest()) != result.subject().artifact_digest()
+                || record.target() != target
+                || record.source_commit() != subject.source_commit()
+                || Some(record.artifact_digest()) != subject.artifact_digest()
+                || !build_matches
                 || ReleaseSubject::from(*record) != *expected
             {
                 IdentityMismatch
@@ -390,6 +424,28 @@ pub fn assess_reference_selections<'a>(
     comparisons_by_case: &BTreeMap<LogicalCaseId, ReferenceExpectation>,
     objects: &ReferenceObjects<'_>,
     evaluated_at: UtcInstant,
+) -> Result<ReferenceSelectionReport<'a>, ReferenceSelectionError> {
+    assess_reference_selections_with_release(
+        universe,
+        expected,
+        candidates,
+        comparisons_by_case,
+        objects,
+        evaluated_at,
+        None,
+    )
+}
+
+/// Compares references using the same target-scoped supporting subjects as
+/// mandatory grouped release verification. The caller checks candidate authority.
+pub fn assess_reference_selections_with_release<'a>(
+    universe: &RequiredUniverse,
+    expected: &[CompleteCoverageExpectation],
+    candidates: &[CompleteEvidenceCandidate<'a>],
+    comparisons_by_case: &BTreeMap<LogicalCaseId, ReferenceExpectation>,
+    objects: &ReferenceObjects<'_>,
+    evaluated_at: UtcInstant,
+    release_candidate: Option<&EvidenceSubject>,
 ) -> Result<ReferenceSelectionReport<'a>, ReferenceSelectionError> {
     let history = assess_campaign_retry_history(universe, expected, candidates)
         .map_err(ReferenceSelectionError::History)?;
@@ -419,6 +475,11 @@ pub fn assess_reference_selections<'a>(
         }
     }
     let mut comparisons = BTreeMap::new();
+    let grouped_release = expected[0]
+        .subjects
+        .as_ref()
+        .and(release_candidate)
+        .map(|candidate| (&expected[0].coordinate, candidate));
     let mut states = Vec::new();
     let mut by_case: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (case, case_history) in history.histories() {
@@ -426,7 +487,7 @@ pub fn assess_reference_selections<'a>(
         let mut outcomes = Vec::new();
         if let Some(expectation) = comparisons_by_case.get(&case.logical_case) {
             for result in case_history.attempts().values().flat_map(BTreeMap::values) {
-                let object = compare(result, expectation, objects, evaluated_at)?;
+                let object = compare(result, expectation, objects, evaluated_at, grouped_release)?;
                 checks.insert(object);
                 let count = count_comparison(result);
                 checks.extend(count);
@@ -625,7 +686,7 @@ mod tests {
                 ..ReferenceObjects::default()
             };
             assert_eq!(
-                compare(&result(counts)?, &expectation, &objects, at)?,
+                compare(&result(counts)?, &expectation, &objects, at, None)?,
                 comparison
             );
             assert_eq!(
@@ -693,7 +754,7 @@ mod tests {
                 ..ReferenceObjects::default()
             };
             assert_eq!(
-                compare(&result, &expected, &objects, evaluated_at)?,
+                compare(&result, &expected, &objects, evaluated_at, None)?,
                 comparison
             );
         }
@@ -736,7 +797,10 @@ mod tests {
                 releases: record.map(|record| (digest, record)).into_iter().collect(),
                 ..ReferenceObjects::default()
             };
-            assert_eq!(compare(&result, &expectation, &objects, at)?, comparison);
+            assert_eq!(
+                compare(&result, &expectation, &objects, at, None)?,
+                comparison
+            );
         }
         assert_eq!(
             super::super::aggregate_evidence_outcomes(&[result.payload()], PositiveCount::ONE),

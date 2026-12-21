@@ -7,7 +7,8 @@ use super::{
 use crate::trust::checked_reference_objects;
 use crate::{PreparedObligationIdentities, VerificationReport};
 use eqm_domain::{
-    DurationMillis, EvidenceKind, LogicalCaseId, TrustConfigurationDigest, UtcInstant,
+    DurationMillis, EvidenceKind, EvidenceSubject, LogicalCaseId, TrustConfigurationDigest,
+    UtcInstant,
 };
 use eqm_engine::{
     CampaignPolicy, CampaignSelectionError, CampaignSelectionReport, CampaignSelectionState,
@@ -19,8 +20,9 @@ use eqm_engine::{
     TrustEvaluation, TruthValue, VerificationAssessment, VerificationBinding, VerificationFacts,
     VerificationObject, WaiverCandidate, WaiverContext, WaiverEvaluation, WaiverFacetFacts,
     assess_authorized_campaign, assess_executable_selections, assess_manual_reviews,
-    assess_reference_selections, evaluate_precise_participants, frozen_reference_verification,
-    required_evidence_verification,
+    assess_reference_selections_with_release, evaluate_precise_participants,
+    evaluate_precise_release_participants, frozen_reference_verification_with_release,
+    required_evidence_verification_with_release,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -198,9 +200,25 @@ struct InterpretedParticipantInputs<'p, 'a, 'v> {
     trust_configuration: TrustConfigurationDigest,
     future_skew: Option<DurationMillis>,
     optional_verification: Vec<VerificationAssessment>,
+    release_candidate: Option<EvidenceSubject>,
+}
+
+#[derive(Clone, Copy)]
+struct ParticipantVerificationContext<'a> {
+    evaluated_at: UtcInstant,
+    configuration: TrustConfigurationDigest,
+    release_candidate: Option<&'a EvidenceSubject>,
 }
 
 impl PreparedParticipantInputs<'_, '_, '_> {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(super) fn release_candidate(&self) -> Option<&EvidenceSubject> {
+        self.interpreted.release_candidate.as_ref()
+    }
+
     /// Returns the coherent storage generation used during preparation.
     #[must_use]
     pub const fn generation(&self) -> eqm_domain::Sha256Digest {
@@ -268,6 +286,117 @@ pub fn prepare_frozen_participant_inputs<'p, 'a, 'v>(
     requests: BTreeMap<ObligationKey, Option<AdmittedFacetRequest<'a>>>,
     trust_configuration: TrustConfigurationDigest,
     verification: FrozenVerificationReports<'v>,
+) -> Result<PreparedParticipantInputs<'p, 'a, 'v>, AdmittedParticipantError> {
+    prepare_frozen_inputs(frozen, requests, trust_configuration, verification, None)
+}
+
+/// Prepares a frozen release decision with a separate exact candidate subject.
+/// Grouped evidence retains its full scope, while the release record belongs
+/// to the candidate and runtime references belong to their respective primary targets.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub fn prepare_frozen_release_participant_inputs<'p, 'a, 'v>(
+    frozen: &'p crate::storage::sqlite::FrozenEvaluationInputs,
+    requests: BTreeMap<ObligationKey, Option<AdmittedFacetRequest<'a>>>,
+    trust_configuration: TrustConfigurationDigest,
+    verification: FrozenVerificationReports<'v>,
+    candidate: &EvidenceSubject,
+) -> Result<PreparedParticipantInputs<'p, 'a, 'v>, AdmittedParticipantError> {
+    if &frozen_release_candidate(frozen)? != candidate {
+        return Err(AdmittedParticipantError::FrozenInput);
+    }
+    prepare_frozen_inputs(
+        frozen,
+        requests,
+        trust_configuration,
+        verification,
+        Some(candidate),
+    )
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub(super) fn frozen_release_candidate(
+    frozen: &crate::storage::sqlite::FrozenEvaluationInputs,
+) -> Result<EvidenceSubject, AdmittedParticipantError> {
+    use AdmittedParticipantError::FrozenInput;
+    let identities = frozen.identities();
+    let universe = identities.universe();
+    if universe.mode() != EvaluationMode::Release || frozen.evaluator().is_none() {
+        return Err(FrozenInput);
+    }
+    let mut records = frozen.supporting().iter().filter_map(|original| {
+        let (_, record) = eqm_protocol::ReleaseRecordDto::decode(original.bytes()).ok()?;
+        (Some(record.record_digest()) == universe.release_context()).then_some(record)
+    });
+    let record = records.next().ok_or(FrozenInput)?;
+    if records.next().is_some()
+        || !universe
+            .policy()
+            .required_targets()
+            .contains(record.target())
+        || record.released_at() > frozen.evaluated_at()
+    {
+        return Err(FrozenInput);
+    }
+    let configuration = identities
+        .frozen_target_configuration(record.target())
+        .ok_or(FrozenInput)?;
+    release_subject_from_manifest(&record, configuration, frozen.subject_manifest())
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn release_subject_from_manifest(
+    record: &eqm_domain::ReleaseRecord,
+    configuration: eqm_domain::TargetConfigurationDigest,
+    manifest: &eqm_domain::SubjectManifest,
+) -> Result<EvidenceSubject, AdmittedParticipantError> {
+    use AdmittedParticipantError::FrozenInput;
+    use eqm_domain::{EvidenceScopeSubject, SelectorText, Sha256Digest};
+
+    let build = SelectorText::new(record.build_number().as_str()).map_err(|_| FrozenInput)?;
+    let mut repositories = manifest
+        .assignments()
+        .iter()
+        .filter(|assignment| {
+            assignment.target_configuration() == Some(configuration)
+                && assignment.source_commit() == record.source_commit()
+                && assignment.build_id() == Some(&build)
+                && assignment.artifact_digest() == Some(record.artifact_digest())
+        })
+        .map(|assignment| assignment.repository());
+    let repository = repositories.next().ok_or(FrozenInput)?;
+    if repositories.any(|other| other != repository) {
+        return Err(FrozenInput);
+    }
+    Ok(EvidenceSubject::new(
+        repository.clone(),
+        Sha256Digest::hash_content(repository.as_str().as_bytes()),
+        EvidenceScopeSubject::Target(record.target().clone()),
+        record.source_commit().clone(),
+        Some(build),
+        Some(record.artifact_digest()),
+        configuration.as_digest(),
+    ))
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub(super) fn prepare_frozen_inputs<'p, 'a, 'v>(
+    frozen: &'p crate::storage::sqlite::FrozenEvaluationInputs,
+    requests: BTreeMap<ObligationKey, Option<AdmittedFacetRequest<'a>>>,
+    trust_configuration: TrustConfigurationDigest,
+    verification: FrozenVerificationReports<'v>,
+    release_candidate: Option<&EvidenceSubject>,
 ) -> Result<PreparedParticipantInputs<'p, 'a, 'v>, AdmittedParticipantError> {
     use AdmittedParticipantError::FrozenInput;
 
@@ -401,36 +530,38 @@ pub fn prepare_frozen_participant_inputs<'p, 'a, 'v>(
         }
     }
     let mut selected_receipts = BTreeMap::new();
-    let reports = verification
-        .reports
-        .iter()
-        .map(|&(request, report)| {
-            let binding = request.binding();
-            if binding.evaluated_at != frozen.evaluated_at()
-                || binding.trust_configuration != trust_configuration
-                || Some(report.evaluator_receipt()) != frozen.identities().evaluator_receipt()
-            {
-                return Err(FrozenInput);
-            }
-            let canonical = crate::trust::provenance::receipt_bytes(request, report)
-                .map_err(|_| FrozenInput)?;
-            let retained = frozen
-                .verification()
-                .iter()
-                .find(|retained| {
-                    retained.binding() == binding
-                        && retained.receipt().bytes() == canonical.as_slice()
-                })
-                .ok_or(FrozenInput)?;
-            if selected_receipts
-                .insert(binding, retained.receipt().digest())
-                .is_some()
-            {
-                return Err(FrozenInput);
-            }
-            Ok(report)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut reports = Vec::with_capacity(verification.reports.len());
+    for &(request, report) in verification.reports {
+        let binding = request.binding();
+        if binding.evaluated_at != frozen.evaluated_at()
+            || binding.trust_configuration != trust_configuration
+            || Some(report.evaluator_receipt()) != frozen.identities().evaluator_receipt()
+        {
+            return Err(FrozenInput);
+        }
+        let canonical =
+            crate::trust::provenance::receipt_bytes(request, report).map_err(|_| FrozenInput)?;
+        let retained = frozen
+            .verification()
+            .iter()
+            .find(|retained| {
+                retained.binding() == binding && retained.receipt().bytes() == canonical.as_slice()
+            })
+            .ok_or(FrozenInput)?;
+        if selected_receipts
+            .insert(binding, retained.receipt().digest())
+            .is_some()
+        {
+            return Err(FrozenInput);
+        }
+        // Preserve the selected receipt in the audit. Only a report over the
+        // exact supporting payload selected for this release can affect it.
+        if release_candidate.is_none()
+            || frozen.matches_supporting_payload(binding, report.payload_digest())
+        {
+            reports.push(report);
+        }
+    }
     let (required, unavailable_bindings) = frozen
         .required_verification()
         .iter()
@@ -439,8 +570,11 @@ pub fn prepare_frozen_participant_inputs<'p, 'a, 'v>(
     prepare_participant_inputs(
         frozen.identities(),
         available,
-        frozen.evaluated_at(),
-        trust_configuration,
+        ParticipantVerificationContext {
+            evaluated_at: frozen.evaluated_at(),
+            configuration: trust_configuration,
+            release_candidate,
+        },
         &reports,
         &required,
         verification.future_skew,
@@ -458,11 +592,15 @@ fn interpret_facet<'a, 'v>(
     prepared: &PreparedObligationIdentities,
     key: &ObligationKey,
     request: AdmittedFacetRequest<'a>,
-    evaluated_at: UtcInstant,
-    trust_configuration: TrustConfigurationDigest,
+    verification: ParticipantVerificationContext<'_>,
     additional: Option<&BTreeSet<VerificationBinding>>,
     reports: &BTreeMap<&'v VerificationBinding, Option<&'v VerificationReport>>,
 ) -> Result<InterpretedFacet<'a, 'v>, AdmittedParticipantError> {
+    let ParticipantVerificationContext {
+        evaluated_at,
+        configuration: trust_configuration,
+        release_candidate,
+    } = verification;
     validate_prepared_count_request(prepared, request.expected, request.deliveries.len())
         .map_err(AdmittedParticipantError::Context)?;
     let first = &request.expected[0];
@@ -482,18 +620,39 @@ fn interpret_facet<'a, 'v>(
         assess_authorized_campaign(universe, request.expected, request.campaign, &candidates)
             .map_err(AdmittedParticipantError::Campaign)?;
     let mut required_verification = campaign.history().map_or_else(
-        || frozen_reference_verification(request.expected, trust_configuration, evaluated_at),
-        |history| required_evidence_verification(history, trust_configuration, evaluated_at),
+        || {
+            frozen_reference_verification_with_release(
+                request.expected,
+                trust_configuration,
+                evaluated_at,
+                release_candidate,
+            )
+        },
+        |history| {
+            required_evidence_verification_with_release(
+                history,
+                trust_configuration,
+                evaluated_at,
+                release_candidate,
+            )
+        },
     );
     if let Some(additional) = additional {
         for binding in additional {
+            let projected_reference = release_candidate.is_some()
+                && matches!(
+                    binding.object,
+                    VerificationObject::Release(_) | VerificationObject::Runtime(_)
+                )
+                && required_verification.contains(binding);
             if binding.obligation != first.identity
                 || binding.trust_configuration != trust_configuration
                 || binding.evaluated_at != evaluated_at
-                || !request.expected.iter().any(|expected| {
-                    binding.subject == expected.structural.subject
-                        && binding.grouped_subjects.as_deref() == expected.subjects.as_ref()
-                })
+                || !(projected_reference
+                    || request.expected.iter().any(|expected| {
+                        binding.subject == expected.structural.subject
+                            && binding.grouped_subjects.as_deref() == expected.subjects.as_ref()
+                    }))
             {
                 return Err(AdmittedParticipantError::Context(
                     AdmittedCountConstraintError::FrozenContext,
@@ -525,13 +684,14 @@ fn interpret_facet<'a, 'v>(
                         prepared.evaluator_receipt(),
                         reports,
                     );
-                    assess_reference_selections(
+                    assess_reference_selections_with_release(
                         universe,
                         request.expected,
                         &candidates,
                         references.comparisons,
                         &objects,
                         evaluated_at,
+                        release_candidate,
                     )
                     .map(OutcomeReport::Reference)
                     .map_err(AdmittedParticipantError::Reference)
@@ -650,8 +810,11 @@ pub fn evaluate_admitted_participant_conformance_with_verification<'a>(
     evaluate_checked_participant_inputs(prepare_participant_inputs(
         prepared,
         requests,
-        evaluated_at,
-        trust_configuration,
+        ParticipantVerificationContext {
+            evaluated_at,
+            configuration: trust_configuration,
+            release_candidate: None,
+        },
         verification.reports,
         verification.additional_required,
         verification.future_skew,
@@ -688,12 +851,16 @@ pub fn evaluate_frozen_participant_conformance<'a>(
 fn prepare_participant_inputs<'p, 'a, 'v>(
     prepared: &'p PreparedObligationIdentities,
     requests: BTreeMap<ObligationKey, AdmittedFacetRequest<'a>>,
-    evaluated_at: UtcInstant,
-    trust_configuration: TrustConfigurationDigest,
+    verification: ParticipantVerificationContext<'_>,
     reports: &[&'v VerificationReport],
     additional_required: &BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
     future_skew: Option<DurationMillis>,
 ) -> Result<InterpretedParticipantInputs<'p, 'a, 'v>, AdmittedParticipantError> {
+    let ParticipantVerificationContext {
+        evaluated_at,
+        configuration: trust_configuration,
+        release_candidate,
+    } = verification;
     let universe = prepared.universe();
     if universe.mode() != EvaluationMode::Development
         && (prepared.evaluator_receipt().is_none()
@@ -730,8 +897,7 @@ fn prepare_participant_inputs<'p, 'a, 'v>(
                 prepared,
                 &key,
                 request,
-                evaluated_at,
-                trust_configuration,
+                verification,
                 additional_required.get(&key),
                 &by_binding,
             )?;
@@ -755,6 +921,7 @@ fn prepare_participant_inputs<'p, 'a, 'v>(
         trust_configuration,
         future_skew,
         optional_verification,
+        release_candidate: release_candidate.cloned(),
     })
 }
 
@@ -768,6 +935,7 @@ fn evaluate_checked_participant_inputs<'a>(
         trust_configuration,
         future_skew,
         optional_verification,
+        release_candidate,
     } = inputs;
     let approvals: BTreeMap<_, Vec<_>> = interpreted
         .iter()
@@ -813,12 +981,21 @@ fn evaluate_checked_participant_inputs<'a>(
             )
         })
         .collect();
-    let conformance = evaluate_precise_participants(
-        prepared.universe(),
-        evaluated_at,
-        trust_configuration,
-        facets,
-    )
+    let conformance = match &release_candidate {
+        Some(candidate) => evaluate_precise_release_participants(
+            prepared.universe(),
+            evaluated_at,
+            trust_configuration,
+            facets,
+            candidate,
+        ),
+        None => evaluate_precise_participants(
+            prepared.universe(),
+            evaluated_at,
+            trust_configuration,
+            facets,
+        ),
+    }
     .map_err(AdmittedParticipantError::Conformance)?;
     let campaigns = interpreted
         .into_iter()

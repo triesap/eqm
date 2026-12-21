@@ -25,7 +25,7 @@ use eqm_domain::{
 };
 use eqm_engine::{
     CampaignPolicy, EvaluationMode, MAX_COMPLETE_COVERAGE_WORK, ObligationKey,
-    ReferenceExpectation, ScopeSubject, TruthValue, VerificationBinding,
+    ReferenceExpectation, ScopeSubject, TruthValue, VerificationBinding, VerificationObject,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 use rustix::fs::Stat;
@@ -173,10 +173,51 @@ pub struct FrozenEvaluationInputs {
     subject_manifest: SubjectManifest,
     evidence: Vec<FrozenEvidenceOriginal>,
     supporting: Vec<RawEvidenceObject>,
+    supporting_payloads: SupportingPayloads,
     verification: Vec<FrozenVerificationOriginal>,
     required_verification: BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
     comparisons: BTreeMap<ObligationKey, BTreeMap<LogicalCaseId, ReferenceExpectation>>,
     evaluated_at: UtcInstant,
+}
+
+// Verification reports bind plain SHA-256, while storage uses RawObjectDigest.
+// A None value records an ambiguous selection of different originals.
+#[derive(Default)]
+struct SupportingPayloads {
+    releases: BTreeMap<Sha256Digest, Option<Sha256Digest>>,
+    runtime: BTreeMap<(EvidenceSubject, Sha256Digest), Option<Sha256Digest>>,
+}
+
+impl SupportingPayloads {
+    fn retain(&mut self, expected: &SupportingRecordExpectation<'_>, original: &RawEvidenceObject) {
+        let payload = Some(Sha256Digest::hash_content(original.bytes()));
+        let selected = match expected {
+            SupportingRecordExpectation::Release { digest, .. } => {
+                self.releases.entry(*digest).or_insert(payload)
+            }
+            SupportingRecordExpectation::RuntimeV1 { subject, digest }
+            | SupportingRecordExpectation::RuntimeV2 { subject, digest } => self
+                .runtime
+                .entry(((*subject).clone(), *digest))
+                .or_insert(payload),
+            SupportingRecordExpectation::SubjectManifest { .. } => return,
+        };
+        if *selected != payload {
+            *selected = None;
+        }
+    }
+
+    fn matches(&self, binding: &VerificationBinding, payload: Sha256Digest) -> bool {
+        match binding.object {
+            VerificationObject::Release(digest) => {
+                self.releases.get(&digest) == Some(&Some(payload))
+            }
+            VerificationObject::Runtime(digest) => {
+                self.runtime.get(&(binding.subject.clone(), digest)) == Some(&Some(payload))
+            }
+            _ => true,
+        }
+    }
 }
 
 impl FrozenEvaluationInputs {
@@ -242,6 +283,14 @@ impl FrozenEvaluationInputs {
     #[must_use]
     pub fn supporting(&self) -> &[RawEvidenceObject] {
         &self.supporting
+    }
+
+    pub(crate) fn matches_supporting_payload(
+        &self,
+        binding: &VerificationBinding,
+        payload: Sha256Digest,
+    ) -> bool {
+        self.supporting_payloads.matches(binding, payload)
     }
 
     /// Returns the independently selected but unchecked verification archives.
@@ -887,15 +936,18 @@ impl EvaluationRead<'_> {
             .matched_subjects(subjects.bytes())
             .map_err(Error::Supporting)?;
         validate_subjects(&request, &subject_manifest)?;
+        let mut supporting_payloads = SupportingPayloads::default();
         let mut supporting = request
             .supporting
             .iter()
             .zip(supporting_lengths)
             .map(|(input, length)| {
-                load_supporting_original(store, input.raw, &input.expected, length)
-                    .map_err(Error::Supporting)
+                let original = load_supporting_original(store, input.raw, &input.expected, length)
+                    .map_err(Error::Supporting)?;
+                supporting_payloads.retain(&input.expected, &original);
+                Ok(original)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, Error>>()?;
         supporting.sort_unstable_by_key(RawEvidenceObject::digest);
         if supporting
             .windows(2)
@@ -988,10 +1040,75 @@ impl EvaluationRead<'_> {
             subject_manifest,
             evidence,
             supporting,
+            supporting_payloads,
             verification,
             required_verification: request.required_verification.clone(),
             comparisons: request.comparisons.clone(),
             evaluated_at: request.evaluated_at,
         })
+    }
+}
+
+#[cfg(test)]
+mod supporting_payload_tests {
+    use super::*;
+    use eqm_domain::{ObligationDigest, TrustConfigurationDigest};
+
+    #[test]
+    fn both_runtime_versions_require_the_exact_plain_payload_digest_and_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let target = TargetId::new("fixture")?;
+        let subject = EvidenceSubject::new(
+            "https://example.test/fixture".parse()?,
+            Sha256Digest::hash_content(b"repo"),
+            EvidenceScopeSubject::Target(target),
+            "a".repeat(40).parse()?,
+            None,
+            None,
+            Sha256Digest::hash_content(b"configuration"),
+        );
+        let digest = Sha256Digest::hash_content(b"runtime identity");
+        let binding = VerificationBinding {
+            object: VerificationObject::Runtime(digest),
+            obligation: ObligationDigest::hash_content(b"obligation"),
+            subject: subject.clone(),
+            grouped_subjects: None,
+            trust_configuration: TrustConfigurationDigest::hash_content(b"trust"),
+            evaluated_at: "2026-01-02T00:00:00Z".parse()?,
+        };
+        let original = RawEvidenceObject::new(b"exact runtime bytes".to_vec())?;
+        let alternative = RawEvidenceObject::new(b"exact runtime bytes\n".to_vec())?;
+        let exact = Sha256Digest::hash_content(original.bytes());
+        for expected in [
+            SupportingRecordExpectation::RuntimeV1 {
+                subject: &subject,
+                digest,
+            },
+            SupportingRecordExpectation::RuntimeV2 {
+                subject: &subject,
+                digest,
+            },
+        ] {
+            let mut selected = SupportingPayloads::default();
+            assert!(!selected.matches(&binding, exact));
+            selected.retain(&expected, &original);
+            assert!(selected.matches(&binding, exact));
+            assert!(!selected.matches(&binding, original.digest().as_digest()));
+            assert!(!selected.matches(&binding, Sha256Digest::hash_content(alternative.bytes())));
+            let mut peer = binding.clone();
+            peer.subject = EvidenceSubject::new(
+                subject.repository().clone(),
+                subject.repository_id_digest(),
+                EvidenceScopeSubject::Target(TargetId::new("peer")?),
+                subject.source_commit().clone(),
+                None,
+                None,
+                subject.target_configuration_digest(),
+            );
+            assert!(!selected.matches(&peer, exact));
+            selected.retain(&expected, &alternative);
+            assert!(!selected.matches(&binding, exact));
+        }
+        Ok(())
     }
 }

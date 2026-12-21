@@ -296,6 +296,40 @@ fn primary_subject_matches(
     })
 }
 
+/// Checks an exact target original associated with a grouped obligation.
+/// The group retains all of its independently matched role-bearing subjects.
+/// A provider-only scenario uses its checked depender assignment.
+#[must_use]
+pub fn exact_grouped_supporting_scope(
+    key: &ObligationKey,
+    subject: &EvidenceSubject,
+    target: &eqm_domain::TargetId,
+    group: &CoverageSubjectManifest,
+) -> bool {
+    if subject.scope() != &EvidenceScopeSubject::Target(target.clone()) {
+        return false;
+    }
+    let scope = match &key.subject {
+        ScopeSubject::Scenario(scope) => {
+            EvidenceScopeSubject::TargetSet(scope.selected_targets().clone())
+        }
+        ScopeSubject::CheckedProvider(scope) => {
+            EvidenceScopeSubject::Provider(scope.provider().clone())
+        }
+        _ => return false,
+    };
+    let grouped = EvidenceSubject::new(
+        subject.repository().clone(),
+        subject.repository_id_digest(),
+        scope,
+        subject.source_commit().clone(),
+        subject.build_id().cloned(),
+        subject.artifact_digest(),
+        subject.target_configuration_digest(),
+    );
+    exact_coverage_scope(key, &grouped, target, Some(group))
+}
+
 fn context_work(key: &ObligationKey, subjects: Option<&CoverageSubjectManifest>) -> usize {
     let mut work = 16usize;
     for profile in key.profiles.values() {

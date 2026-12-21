@@ -1,5 +1,16 @@
 //! Application-owned preparation of exact release candidates and authority.
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod snapshot;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use snapshot::{ReleaseSnapshot, ReleaseSnapshotInputs};
+
 use crate::session::PreparedSession;
 use crate::source::{SourceProvenance, inspect_source_provenance};
 use crate::{

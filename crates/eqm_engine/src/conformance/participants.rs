@@ -2,14 +2,17 @@
 
 use super::{
     CompletePolicyResolution, ConformanceError, EvaluatedFacets, FacetDecision, FacetEvidence,
-    FacetVerification, TargetConformance, classify_statuses, evaluate_precise_facet_decision,
-    participates, required_facet_input, unresolved_blocks,
+    FacetVerification, TargetConformance, classify_statuses,
+    decision::evaluate_precise_facet_decision_with_release, participates, required_facet_input,
+    unresolved_blocks,
 };
 use crate::{
-    CampaignSelectionReport, ObligationKey, RequiredUniverse, UnresolvedCoordinate,
+    CampaignSelectionReport, EvaluationMode, ObligationKey, RequiredUniverse, UnresolvedCoordinate,
     WaiverCandidate, WaiverContext, WaiverControls, WaiverFacetFacts, WaiverRequest,
 };
-use eqm_domain::{TargetId, TrustConfigurationDigest, UtcInstant, WaiverId};
+use eqm_domain::{
+    EvidenceScopeSubject, EvidenceSubject, TargetId, TrustConfigurationDigest, UtcInstant, WaiverId,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Checked per-target assessment over the complete pre-evidence denominator.
@@ -185,6 +188,40 @@ pub fn evaluate_precise_participants(
     trust_configuration: TrustConfigurationDigest,
     inputs: BTreeMap<ObligationKey, PreciseParticipantFacet<'_, '_>>,
 ) -> Result<CompleteParticipantConformance, ConformanceError> {
+    evaluate_participants(universe, evaluated_at, trust_configuration, inputs, None)
+}
+
+/// Evaluates release facets with exact target-scoped supporting receipt subjects.
+/// The caller independently binds `candidate` to the selected release original.
+pub fn evaluate_precise_release_participants(
+    universe: &RequiredUniverse,
+    evaluated_at: UtcInstant,
+    trust_configuration: TrustConfigurationDigest,
+    inputs: BTreeMap<ObligationKey, PreciseParticipantFacet<'_, '_>>,
+    candidate: &EvidenceSubject,
+) -> Result<CompleteParticipantConformance, ConformanceError> {
+    if universe.mode() != EvaluationMode::Release
+        || !matches!(candidate.scope(), EvidenceScopeSubject::Target(target)
+            if universe.policy().required_targets().contains(target))
+    {
+        return Err(ConformanceError::ForeignEvaluationContext);
+    }
+    evaluate_participants(
+        universe,
+        evaluated_at,
+        trust_configuration,
+        inputs,
+        Some(candidate),
+    )
+}
+
+fn evaluate_participants(
+    universe: &RequiredUniverse,
+    evaluated_at: UtcInstant,
+    trust_configuration: TrustConfigurationDigest,
+    inputs: BTreeMap<ObligationKey, PreciseParticipantFacet<'_, '_>>,
+    release_candidate: Option<&EvidenceSubject>,
+) -> Result<CompleteParticipantConformance, ConformanceError> {
     let decisions = inputs
         .into_iter()
         .map(|(key, input)| {
@@ -206,7 +243,7 @@ pub fn evaluate_precise_participants(
                     .and_then(CampaignSelectionReport::history)
                     == Some(evidence.history())
             });
-            let mut decision: FacetDecision = evaluate_precise_facet_decision(
+            let mut decision: FacetDecision = evaluate_precise_facet_decision_with_release(
                 WaiverFacetFacts {
                     input: &facts,
                     ..input.facts
@@ -220,6 +257,7 @@ pub fn evaluate_precise_participants(
                 input.waivers,
                 evidence,
                 input.verification,
+                release_candidate,
             );
             decision.mark_selected_campaign();
             Ok((key, decision))

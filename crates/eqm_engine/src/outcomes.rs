@@ -4,6 +4,7 @@ mod references;
 pub use references::{
     ReferenceComparison, ReferenceExpectation, ReferenceObjects, ReferenceSelectionError,
     ReferenceSelectionReport, assess_reference_selections,
+    assess_reference_selections_with_release,
 };
 
 use eqm_domain::{

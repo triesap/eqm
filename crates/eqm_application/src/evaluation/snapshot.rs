@@ -9,13 +9,14 @@ use super::participants::{
 use crate::authority::EvaluatorIdentity;
 use crate::storage::sqlite::FrozenEvaluationInputs;
 use eqm_domain::{
-    DigestDomain, EvidenceLineage, FactValue, RawEvidenceObject, RawObjectDigest, Sha256Digest,
-    UtcInstantV2,
+    DigestDomain, EvidenceLineage, EvidenceSubject, FactValue, RawEvidenceObject, RawObjectDigest,
+    Sha256Digest, UtcInstantV2,
 };
 use eqm_engine::{FinalizedWorkspaceGraph, ObligationKey, ReferenceExpectation};
 use eqm_protocol::{
     CanonicalInstant, CanonicalSet, CheckedSubjectManifestV2, ObligationQueryFiltersV2,
-    ObligationViewV2Dto, ObligationsReportV2Dto, WireInt, canonical_member_bytes,
+    ObligationViewV2Dto, ObligationsReportV2Dto, WireInt, canonical_evidence_subject_v2,
+    canonical_member_bytes,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -254,7 +255,7 @@ fn input_projection(
             "supersessions": campaign.supersessions.iter().map(|(from, to)| [from.as_str(), to.as_str()]).collect::<Vec<_>>(),
         }))
     }).collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({
+    let mut inputs = json!({
         "subjects": {"raw": captured.subjects().digest().to_string(), "assignments": checked.record()},
         "evidence": CanonicalSet::from_members(evidence).map_err(|_| Encoding)?,
         "supporting": supporting,
@@ -263,7 +264,20 @@ fn input_projection(
         "required_verification": required,
         "comparisons": comparisons,
         "campaigns": campaigns,
-    }))
+    });
+    if let Some(candidate) = prepared.release_candidate() {
+        inputs["release_candidate_subject"] =
+            json!(release_candidate_digest(candidate)?.to_string());
+    }
+    Ok(inputs)
+}
+
+pub(super) fn release_candidate_digest(
+    candidate: &EvidenceSubject,
+) -> Result<Sha256Digest, DecisionSnapshotError> {
+    let canonical =
+        canonical_evidence_subject_v2(candidate).map_err(|_| DecisionSnapshotError::Context)?;
+    Ok(Sha256Digest::hash_content(&canonical))
 }
 
 fn referenced_originals(
