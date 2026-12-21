@@ -3,16 +3,14 @@
 use super::{CommandExecution, source_location};
 use crate::cli::ParsedCli;
 use crate::renderer::{OutputPayload, bounded_human_json};
-use crate::session::{PreparedSession, SessionRequest, prepare};
+use crate::session::{PreparedSession, SessionRequest, inspection_context, prepare};
 use eqm_domain::{Diagnostic, DiagnosticCode, Severity};
-use eqm_engine::diagnostic_registry;
 use eqm_manifest::{
     project_binding, project_capability, project_fragment, project_journey, project_policy,
     project_profile, project_runner, project_surface, project_target, project_waiver,
 };
 use eqm_protocol::{
-    CommandIdentity, DiagnosticDto, EvaluationModeDto, InvocationContextDto, MAX_REPORT_JSON_BYTES,
-    ReportEnvelope, SarifLogDto, ShowResultDto,
+    CommandIdentity, DiagnosticDto, MAX_REPORT_JSON_BYTES, ReportEnvelope, ShowResultDto,
 };
 use serde_json::Value;
 use std::error::Error;
@@ -34,13 +32,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let session = prepare(&request, start)?;
     let matches = query(&session, &entity_kind, &entity_id);
     if matches.len() != 1 {
-        return unresolved(
-            offline,
-            session.workspace_digest(),
-            &entity_kind,
-            &entity_id,
-            matches.len(),
-        );
+        return unresolved(offline, &session, &entity_kind, &entity_id, matches.len());
     }
     let found = &matches[0];
     let source_path = session
@@ -57,7 +49,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let envelope = ReportEnvelope::new(
         CommandIdentity::Show,
         Some(session.workspace_digest()),
-        context(offline)?,
+        inspection_context(offline, session.evaluation_time())?,
         Some(result),
         Vec::new(),
     )?;
@@ -175,7 +167,7 @@ fn query(session: &PreparedSession, kind: &str, id: &str) -> Vec<Match> {
 
 fn unresolved(
     offline: bool,
-    digest: eqm_domain::Sha256Digest,
+    session: &PreparedSession,
     kind: &str,
     id: &str,
     count: usize,
@@ -195,8 +187,8 @@ fn unresolved(
     )?;
     let envelope = ReportEnvelope::<ShowResultDto<Value>, (), ()>::new(
         CommandIdentity::Show,
-        Some(digest),
-        context(offline)?,
+        Some(session.workspace_digest()),
+        inspection_context(offline, session.evaluation_time())?,
         None,
         vec![DiagnosticDto::from_domain(&diagnostic)],
     )?;
@@ -206,26 +198,11 @@ fn unresolved(
             json: serde_json::from_slice(
                 &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
             )?,
-            sarif: Some(serde_json::to_value(SarifLogDto::from_diagnostics(
-                &[diagnostic],
-                &diagnostic_registry()?,
-            ))?),
+            sarif: None,
             markdown: None,
         },
         exit_code: 2,
     })
-}
-
-fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let instant = eqm_application::host_evaluation_second()?;
-    Ok(InvocationContextDto::new(
-        EvaluationModeDto::Development,
-        Vec::new(),
-        None,
-        None,
-        offline,
-        instant,
-    )?)
 }
 
 #[cfg(test)]

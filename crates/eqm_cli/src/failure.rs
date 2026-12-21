@@ -10,7 +10,7 @@ use eqm_application::acquisition::{
 use eqm_application::host_execution::HostExecutionError;
 use eqm_application::storage::StoreRootError;
 use eqm_application::{AuthorityError, SessionError};
-use eqm_domain::{RepoPath, Sha256Digest};
+use eqm_domain::Sha256Digest;
 use eqm_manifest::LoadError;
 use eqm_protocol::{
     COMMAND_FAILURE_SCHEMA_V2, CanonicalSet, CommandFailureCode, CommandFailureOutcomeV2,
@@ -122,12 +122,8 @@ pub(crate) fn execution_failure(
         _ => 6,
     };
     let source = causes(error).find_map(|cause| {
-        let LoadError::Validation(validation) = cause.downcast_ref::<LoadError>()? else {
-            return None;
-        };
-        let source = validation.source()?.to_string();
-        RepoPath::new(source.as_str()).ok()?;
-        Some(source)
+        let manifest = cause.downcast_ref::<LoadError>()?;
+        crate::session::manifest_error_source(manifest).map(|path| path.to_string())
     });
     let mut report = failure(command, code, exit, source);
     if let Some(admission) =

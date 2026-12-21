@@ -24,6 +24,9 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 
+mod generated;
+pub use generated::{DevelopmentStateInspection, inspect_development_state};
+
 /// Immutable inputs used to prepare one workspace session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionRequest {

@@ -62,7 +62,15 @@ write. Collision checks and writes are atomic.
 | `diff [--candidate ID]` | Compare exact baseline and candidate graphs |
 | `affected [--path PATH]` | Derive conservative change impact |
 | `explain EQM-CODE` or `explain OBLIGATION-REFERENCE` | Explain a diagnostic or an evaluated obligation in the selected workspace |
-| `doctor` | Inspect configuration, pins, names, generated state, and toolchain |
+| `doctor` | Inspect consumer configuration, lock pins, workspace authority, and generated state |
+
+`doctor` prepares the same authored workspace as the other inspection
+commands. A new workspace can have no generated state. After acquisition,
+the command checks the confined generated paths and opens the existing
+SQLite index in read-only mode. It reports readiness without acquiring
+evidence or creating an index. A bounded scan or temporarily unavailable
+index can yield a partial result. EQM contributor toolchain and source-tree
+checks are part of the EQM repository's verification command.
 
 `context --max-bytes` limits the full response, including framing. Optional
 records may be omitted with `truncated` and `omitted_bytes` set. A budget that

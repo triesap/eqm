@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S154",
+ "next_step": "S155",
  "implementation": "in_progress",
- "local_verification": "S153 accepted. Native macOS arm64 static and executable discovery, read-only reconciliation, full standard gate and independent review passed. 153 numbered steps accepted.",
+ "local_verification": "S154 accepted. Native macOS arm64 consumer readiness, preparation diagnostics, full standard gate and independent review passed. 154 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2989,19 +2989,20 @@
   {
    "id": "S153",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "be0a8277ce334f7030a4b768a48e5e1765578b76",
    "report": "implementation/reports/S153.md",
-   "verification": ["static observations use confined imports; executable discovery uses exact pinned approval and the acquisition path", "complete and partial unverified observations leave discovered facts Unknown and preserve authored expectations and input bytes", "native CLI and application owning, schema and golden, full standard, package structure and independent source and evidence gates passed"],
+   "verification": ["static observations use confined imports; executable discovery uses exact pinned approval and the acquisition path", "complete and partial unverified observations leave discovered facts Unknown and preserve authored expectations and input bytes", "native CLI and application owning, schema and golden, full standard, package structure and independent source and evidence gates passed", "initial full run missed the unchanged runner startup marker; the exact isolated test and complete serial rerun passed at the original deadlines"],
    "baseline_exceptions": [],
    "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S154",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S154.md",
+   "verification": ["consumer doctor accepts a fresh non-Rust workspace and legitimate generated state after approved native verification", "invalid entries fail; unavailable bounded or read-only index inspection reports partial without writing state", "inspection preserves exact available source and format preflight; owning and standard gates, package structure and independent source and evidence review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S155",
@@ -3783,7 +3784,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S153 accepted. S154 pending.",
+ "planning_status": "DEV-037 product scope approved. S154 accepted. S155 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3899,10 +3900,10 @@
    "first_step": "S144",
    "last_step": "S157",
    "status": "in_progress",
-   "completed_steps": 10,
+   "completed_steps": 11,
    "total_steps": 14,
-   "accepted_steps": 10,
-   "next_step": "S154"
+   "accepted_steps": 11,
+   "next_step": "S155"
   },
   {
    "id": "EQM-P11",
@@ -4159,7 +4160,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S154",
+ "next_checkpoint": "S155",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5263,7 +5264,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S154",
+ "first_unfinished_original_step": "S155",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

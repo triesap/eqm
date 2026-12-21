@@ -3,13 +3,9 @@
 use super::{CommandExecution, source_location};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
-use crate::session::{SessionRequest, prepare};
+use crate::session::{PreparedSession, SessionRequest, inspection_context, prepare};
 use eqm_domain::{Diagnostic, DiagnosticCode, Severity};
-use eqm_engine::diagnostic_registry;
-use eqm_protocol::{
-    CommandIdentity, DiagnosticDto, EvaluationModeDto, InvocationContextDto, LocateResultDto,
-    LocationDto, ReportEnvelope, SarifLogDto,
-};
+use eqm_protocol::{CommandIdentity, DiagnosticDto, LocateResultDto, LocationDto, ReportEnvelope};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -34,12 +30,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         })
         .collect::<Vec<_>>();
     if bindings.is_empty() {
-        return unresolved(
-            offline,
-            session.workspace_digest(),
-            &unit,
-            target.as_deref(),
-        );
+        return unresolved(offline, &session, &unit, target.as_deref());
     }
 
     let mut locations = BTreeSet::new();
@@ -81,7 +72,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let envelope = ReportEnvelope::new(
         CommandIdentity::Locate,
         Some(session.workspace_digest()),
-        context(offline)?,
+        inspection_context(offline, session.evaluation_time())?,
         Some(result),
         Vec::new(),
     )?;
@@ -101,7 +92,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
 
 fn unresolved(
     offline: bool,
-    digest: eqm_domain::Sha256Digest,
+    session: &PreparedSession,
     unit: &str,
     target: Option<&str>,
 ) -> Result<CommandExecution, Box<dyn Error>> {
@@ -116,8 +107,8 @@ fn unresolved(
     )?;
     let envelope = ReportEnvelope::<LocateResultDto, (), ()>::new(
         CommandIdentity::Locate,
-        Some(digest),
-        context(offline)?,
+        Some(session.workspace_digest()),
+        inspection_context(offline, session.evaluation_time())?,
         None,
         vec![DiagnosticDto::from_domain(&diagnostic)],
     )?;
@@ -127,10 +118,7 @@ fn unresolved(
             json: serde_json::from_slice(
                 &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
             )?,
-            sarif: Some(serde_json::to_value(SarifLogDto::from_diagnostics(
-                &[diagnostic],
-                &diagnostic_registry()?,
-            ))?),
+            sarif: None,
             markdown: None,
         },
         exit_code: 2,
@@ -144,18 +132,6 @@ fn option_value<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
         .get(name)
         .and_then(|values| values.first())
         .and_then(Option::as_deref)
-}
-
-fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let instant = eqm_application::host_evaluation_second()?;
-    Ok(InvocationContextDto::new(
-        EvaluationModeDto::Development,
-        Vec::new(),
-        None,
-        None,
-        offline,
-        instant,
-    )?)
 }
 
 #[cfg(test)]

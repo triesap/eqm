@@ -3,12 +3,10 @@
 use super::CommandExecution;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
-use crate::session::{SessionRequest, prepare};
-use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
+use crate::session::{SessionRequest, inspection_context, preparation_diagnostic, prepare};
 use eqm_engine::diagnostic_registry;
 use eqm_protocol::{
-    CommandIdentity, DiagnosticDto, EvaluationModeDto, InvocationContextDto, ReportEnvelope,
-    SarifLogDto, ValidateResultDto,
+    CommandIdentity, DiagnosticDto, ReportEnvelope, SarifLogDto, ValidateResultDto,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -17,9 +15,9 @@ use std::path::Path;
 
 /// Runs validation without executing adapters/runners or writing state.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
-    let evaluated_at = evaluated_at()?;
+    let evaluated_at = eqm_application::host_evaluation_second()?;
     let offline = parsed.global.offline;
-    let request = SessionRequest::new(parsed.global, parsed.command.name);
+    let request = SessionRequest::at(parsed.global, parsed.command.name, evaluated_at);
     match prepare(&request, start) {
         Ok(session) => {
             let graph = session.finalized().graph();
@@ -50,7 +48,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             let envelope = ReportEnvelope::new(
                 CommandIdentity::Validate,
                 Some(digest),
-                context(offline, evaluated_at)?,
+                inspection_context(offline, session.evaluation_time())?,
                 Some(result),
                 Vec::new(),
             )?;
@@ -69,18 +67,11 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             })
         }
         Err(error) => {
-            let diagnostic = Diagnostic::new(
-                DiagnosticCode::from_number(100).ok_or("diagnostic code")?,
-                Severity::Error,
-                format!("workspace validation failed at {error}"),
-                None,
-                Vec::new(),
-                Some("Correct the workspace authority and run validation again.".into()),
-            )?;
+            let diagnostic = preparation_diagnostic(&error)?;
             let envelope = ReportEnvelope::<ValidateResultDto, (), ()>::new(
                 CommandIdentity::Validate,
                 None,
-                context(offline, evaluated_at)?,
+                inspection_context(offline, evaluated_at)?,
                 None,
                 vec![DiagnosticDto::from_domain(&diagnostic)],
             )?;
@@ -99,24 +90,6 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             })
         }
     }
-}
-
-fn context(
-    offline: bool,
-    evaluated_at: UtcInstant,
-) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    Ok(InvocationContextDto::new(
-        EvaluationModeDto::Development,
-        Vec::new(),
-        None,
-        None,
-        offline,
-        evaluated_at,
-    )?)
-}
-
-fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    Ok(eqm_application::host_evaluation_second()?)
 }
 
 fn count(value: usize) -> Result<u64, std::num::TryFromIntError> {

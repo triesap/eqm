@@ -1,83 +1,67 @@
-//! Non-executing environment and repository readiness inspection.
+//! Non-executing inspection of a consumer workspace.
 
 use super::CommandExecution;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
-use crate::session::{SessionRequest, prepare};
-use eqm_domain::{RepoPath, UtcInstant};
-use eqm_manifest::{load_lockfile, select_workspace_config};
+use crate::session::{
+    SessionError, SessionRequest, inspection_context, preparation_diagnostic, prepare,
+};
+use eqm_application::session::{DevelopmentStateInspection, inspect_development_state};
+use eqm_manifest::LoadError;
+use eqm_manifest::confined::{ConfinedReadError, read_confined};
 use eqm_protocol::{
-    CommandIdentity, DoctorCheckDto, DoctorResultDto, EvaluationModeDto, InvocationContextDto,
-    ReportEnvelope, ResultStatusDto,
+    CommandIdentity, DiagnosticDto, DoctorCheckDto, DoctorResultDto, ReportEnvelope,
+    ResultStatusDto,
 };
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
-/// Inspects readiness without spawning runners, adapters, package tools, or VCS commands.
+const MAX_IGNORE_BYTES: usize = 1024 * 1024;
+
+/// Inspects consumer prerequisites without running tools or creating state.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
-    let _mcp_read_tools = super::mcp::CliReadToolHandler::new(start);
     let offline = parsed.global.offline;
-    let explicit = parsed
-        .global
-        .config
-        .as_ref()
-        .map(|path| RepoPath::new(path.to_string_lossy().replace('\\', "/")))
-        .transpose();
-    let config = explicit
-        .as_ref()
-        .map_err(|_| "invalid explicit configuration path")
-        .and_then(|value| {
-            select_workspace_config(start, value.as_ref()).map_err(|_| "configuration unavailable")
-        });
-    let root = config
-        .as_ref()
-        .map(|value| value.repository_root().to_path_buf())
-        .unwrap_or_else(|_| start.to_path_buf());
+    let evaluated_at = eqm_application::host_evaluation_second()?;
+    let request = SessionRequest::at(parsed.global, parsed.command.name, evaluated_at);
     let mut checks = BTreeSet::new();
-    checks.insert(check(
-        "config",
-        config.is_ok(),
-        "current workspace configuration is selected and strictly decoded",
-        "Correct the unique current-schema workspace configuration.",
-    ));
-    checks.insert(toolchain_check(&root));
-    checks.insert(generated_state_check(&root));
-    checks.insert(no_legacy_check(&root));
-    checks.insert(match config.as_ref() {
-        Ok(value) => check(
-            "pins",
-            load_lockfile(value).is_ok(),
-            "lock entries are exact, current, and available offline",
-            "Correct eqm.lock to contain only current exact immutable pins.",
-        ),
-        Err(_) => check(
-            "pins",
-            false,
-            "lock entries cannot be inspected without configuration",
-            "Correct the workspace configuration before inspecting pins.",
-        ),
-    });
-    let request = SessionRequest::new(parsed.global, parsed.command.name);
-    let workspace = prepare(&request, start);
-    let workspace_healthy = workspace
-        .as_ref()
-        .is_ok_and(|session| crate::session::mcp_session(session).is_ok());
-    checks.insert(check(
-        "workspace",
-        workspace_healthy,
-        "workspace authority finalizes and exposes the read-only adapter boundary without execution",
-        "Correct manifest, graph, invariant, expansion, or canonicalization failures.",
-    ));
+    let mut diagnostics = Vec::new();
+    let digest = match prepare(&request, start) {
+        Ok(workspace) => {
+            checks.insert(ok(
+                "config",
+                "workspace configuration selected and strictly decoded",
+            ));
+            checks.insert(ok("pins", "workspace lock entries loaded and validated"));
+            checks.insert(ok("workspace", "authored workspace graph finalized"));
+            checks.insert(generated_state_check(workspace.repository_root()));
+            Some(workspace.workspace_digest())
+        }
+        Err(error) => {
+            let id = match error {
+                SessionError::ConfigPath(_) | SessionError::Load(LoadError::Config(_)) => "config",
+                SessionError::Load(LoadError::Lock(_)) => "pins",
+                _ => "workspace",
+            };
+            let diagnostic = preparation_diagnostic(&error)?;
+            checks.insert(failed(
+                id,
+                diagnostic.to_string(),
+                "Correct the reported workspace input.",
+            ));
+            diagnostics.push(DiagnosticDto::from_domain(&diagnostic));
+            None
+        }
+    };
     let status = if checks
         .iter()
-        .any(|value| value.status == ResultStatusDto::Error)
+        .any(|check| check.status == ResultStatusDto::Error)
     {
         ResultStatusDto::Error
     } else if checks
         .iter()
-        .any(|value| value.status == ResultStatusDto::Partial)
+        .any(|check| check.status == ResultStatusDto::Partial)
     {
         ResultStatusDto::Partial
     } else {
@@ -88,27 +72,19 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         checks,
         status,
     };
-    let digest = workspace.ok().map(|value| value.workspace_digest());
-    let envelope = ReportEnvelope::new(
-        CommandIdentity::Doctor,
-        digest,
-        InvocationContextDto::<(), ()>::new(
-            EvaluationModeDto::Development,
-            Vec::new(),
-            None,
-            None,
-            offline,
-            evaluated_at()?,
-        )?,
-        Some(result.clone()),
-        Vec::new(),
-    )?;
     let human = result
         .checks
         .iter()
         .map(|value| format!("{}: {:?}: {}", value.id, value.status, value.message))
         .collect::<Vec<_>>()
         .join("\n");
+    let envelope = ReportEnvelope::new(
+        CommandIdentity::Doctor,
+        digest,
+        inspection_context(offline, evaluated_at)?,
+        Some(result),
+        diagnostics,
+    )?;
     Ok(CommandExecution {
         payload: OutputPayload {
             human,
@@ -118,183 +94,182 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             sarif: None,
             markdown: None,
         },
-        exit_code: if status == ResultStatusDto::Error {
-            1
-        } else {
-            0
-        },
+        exit_code: u8::from(status == ResultStatusDto::Error),
     })
 }
 
-fn check(id: &str, healthy: bool, message: &str, remediation: &str) -> DoctorCheckDto {
+fn ok(id: &str, message: &str) -> DoctorCheckDto {
     DoctorCheckDto {
         id: id.to_owned(),
-        status: if healthy {
-            ResultStatusDto::Ok
-        } else {
-            ResultStatusDto::Error
-        },
+        status: ResultStatusDto::Ok,
         message: message.to_owned(),
-        remediation: (!healthy).then(|| remediation.to_owned()),
+        remediation: None,
     }
 }
 
-fn toolchain_check(root: &Path) -> DoctorCheckDto {
-    let toolchain = fs::read_to_string(root.join("rust-toolchain.toml"));
-    let cargo = fs::read_to_string(root.join("Cargo.toml"));
-    let healthy = match (toolchain, cargo) {
-        (Ok(toolchain), Ok(cargo)) => {
-            let expected = env!("CARGO_PKG_RUST_VERSION");
-            toolchain
-                .lines()
-                .any(|line| line.trim() == format!("channel = \"{expected}\""))
-                && cargo
-                    .lines()
-                    .any(|line| line.trim() == format!("rust-version = \"{expected}\""))
-                && toolchain.contains("\"clippy\"")
-                && toolchain.contains("\"rustfmt\"")
-        }
-        _ => false,
-    };
-    check(
-        "toolchain",
-        healthy,
-        "Rust version and required components are pinned consistently",
-        "Align rust-toolchain.toml and workspace rust-version with clippy and rustfmt enabled.",
-    )
+fn failed(id: &str, message: String, remediation: &str) -> DoctorCheckDto {
+    DoctorCheckDto {
+        id: id.to_owned(),
+        status: ResultStatusDto::Error,
+        message,
+        remediation: Some(remediation.to_owned()),
+    }
 }
 
 fn generated_state_check(root: &Path) -> DoctorCheckDto {
-    let ignored = fs::read_to_string(root.join(".gitignore"))
-        .is_ok_and(|value| value.lines().any(|line| line.trim() == "/.eqm/"));
-    let state = root.join(".eqm");
-    let confined = if !state.exists() {
-        true
-    } else {
-        inspect_generated(&state).unwrap_or(false)
+    let ignore_declared = match generated_ignore_declared(root) {
+        Ok(declared) => declared,
+        Err(error) => {
+            return failed(
+                "generated_state",
+                format!("generated-state ignore declaration could not be read ({error})"),
+                "Inspect the repository .gitignore.",
+            );
+        }
     };
-    check(
-        "generated_state",
-        ignored && confined,
-        "generated state is ignored, confined, regular, and bounded",
-        "Remove symlinks or unsupported entries from .eqm and keep /.eqm/ ignored.",
-    )
+    if !ignore_declared {
+        return failed(
+            "generated_state",
+            "workspace has no generated-state ignore declaration".into(),
+            "Declare /.eqm/ in the repository .gitignore.",
+        );
+    }
+    match inspect_development_state(root) {
+        Ok(DevelopmentStateInspection::Complete) => ok(
+            "generated_state",
+            "generated state is absent or uses the supported layout",
+        ),
+        Ok(DevelopmentStateInspection::Incomplete(reason)) => DoctorCheckDto {
+            id: "generated_state".into(),
+            status: ResultStatusDto::Partial,
+            message: format!("generated-state inspection is incomplete ({reason})"),
+            remediation: Some(
+                "Rerun when the store is available for complete read-only inspection.".into(),
+            ),
+        },
+        Err(error) => failed(
+            "generated_state",
+            format!("generated-state inspection failed ({error})"),
+            "Inspect the generated paths and store entries before running acquisition.",
+        ),
+    }
 }
 
-fn inspect_generated(root: &Path) -> Result<bool, std::io::Error> {
-    if fs::symlink_metadata(root)?.file_type().is_symlink() {
-        return Ok(false);
-    }
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.file_type().is_symlink() || entry.file_name() != "results" || !metadata.is_dir()
-        {
+fn generated_ignore_declared(root: &Path) -> Result<bool, Box<dyn Error>> {
+    let ignore = match read_confined(root, Path::new(".gitignore"), MAX_IGNORE_BYTES) {
+        Ok(bytes) => String::from_utf8(bytes)?,
+        Err(ConfinedReadError::Io(error)) if error.kind() == ErrorKind::NotFound => {
             return Ok(false);
         }
-        for result in fs::read_dir(entry.path())? {
-            let metadata = fs::symlink_metadata(result?.path())?;
-            if metadata.file_type().is_symlink()
-                || !metadata.is_file()
-                || metadata.len() > 16 * 1024 * 1024
-            {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
-fn no_legacy_check(root: &Path) -> DoctorCheckDto {
-    let clean = scan_sources(root).unwrap_or(false);
-    check(
-        "no_legacy",
-        clean,
-        "repository sources contain no forbidden compatibility identities",
-        "Remove legacy product, CLI, hidden-state, and configuration identifiers.",
-    )
-}
-
-fn scan_sources(root: &Path) -> Result<bool, std::io::Error> {
-    let mut pending = vec![root.to_path_buf()];
-    let forbidden = [
-        "Feature".to_owned() + "Matrix",
-        "fm".to_owned() + "tx",
-        "FM".to_owned() + "TX",
-    ];
-    while let Some(directory) = pending.pop() {
-        let mut entries = fs::read_dir(&directory)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(fs::DirEntry::file_name);
-        for entry in entries {
-            let path = entry.path();
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            if ignored_scan_path(relative) {
-                continue;
-            }
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() {
-                continue;
-            }
-            if metadata.is_dir() {
-                pending.push(path);
-            } else if metadata.is_file() && metadata.len() <= 1024 * 1024 {
-                let bytes = fs::read(path)?;
-                if let Ok(text) = std::str::from_utf8(&bytes)
-                    && forbidden.iter().any(|value| text.contains(value))
-                {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-    Ok(true)
-}
-
-fn ignored_scan_path(path: &Path) -> bool {
-    let value = path.to_string_lossy().replace('\\', "/");
-    matches!(value.as_str(), ".git" | ".eqm" | "target")
-        || value.starts_with(".git/")
-        || value.starts_with(".eqm/")
-        || value.starts_with("target/")
-        || value.starts_with("tests/fixtures/no_legacy/negative/")
-}
-
-fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    Ok(eqm_application::host_evaluation_second()?)
+        Err(error) => return Err(error.into()),
+    };
+    Ok(ignore
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            let (exclude, pattern) = line
+                .strip_prefix('!')
+                .map_or((true, line), |pattern| (false, pattern));
+            matches!(pattern, "/.eqm/" | ".eqm/" | "/.eqm" | ".eqm").then_some(exclude)
+        })
+        .next_back()
+        .unwrap_or(false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{GlobalOptions, ParsedCommand};
-    use std::collections::BTreeMap;
+    use crate::cli::{ParseOutcome, parse};
+    use std::fs;
+
+    fn run_doctor(root: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+        let ParseOutcome::Run(parsed) = parse(["doctor", "--format", "json", "--no-progress"])?
+        else {
+            return Err("unexpected help".into());
+        };
+        execute(parsed, root)
+    }
 
     #[test]
-    fn healthy_repository_is_inspected_without_execution() -> Result<(), Box<dyn Error>> {
-        let parsed = ParsedCli {
-            global: GlobalOptions::default(),
-            command: ParsedCommand {
-                name: crate::cli::CommandName::Doctor,
-                operands: Vec::new(),
-                options: BTreeMap::new(),
-            },
-        };
+    fn unmodified_consumer_is_healthy_without_contributor_toolchain() -> Result<(), Box<dyn Error>>
+    {
         let repository = crate::test_support::example_repository()?;
         let root = repository.path();
-        let execution = execute(parsed, root)?;
-        assert_eq!(execution.exit_code, 0);
+        for contributor in ["Cargo.toml", "rust-toolchain.toml"] {
+            assert!(!root.join(contributor).exists());
+        }
+        let execution = run_doctor(root)?;
+        assert_eq!(execution.exit_code, 0, "{}", execution.payload.json);
         assert!(execution.payload.human.contains("workspace: Ok"));
+        assert!(!root.join(".eqm").exists());
         Ok(())
     }
 
     #[test]
-    fn legacy_and_generated_symlink_checks_fail_closed() -> Result<(), Box<dyn Error>> {
-        let temporary = tempfile::tempdir()?;
-        fs::write(
-            temporary.path().join("bad.txt"),
-            "Feature".to_owned() + "Matrix",
-        )?;
-        assert!(!scan_sources(temporary.path())?);
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn generated_store_is_inspected_without_changing_it() -> Result<(), Box<dyn Error>> {
+        use eqm_application::storage::{
+            StoreLocation, initialize_store_roots, sqlite::StoreEvidenceIndex,
+        };
+
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path().canonicalize()?;
+        let store = initialize_store_roots(StoreLocation::Development { repository: &root })?;
+        drop(StoreEvidenceIndex::open(&store)?);
+        let path = root.join(".eqm/store/index/evidence.sqlite3");
+        let original = fs::read(&path)?;
+        let index = path.parent().ok_or("index directory")?;
+        let names = |directory: &Path| {
+            fs::read_dir(directory)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<Result<BTreeSet<_>, _>>()
+        };
+        let before = names(index)?;
+        let healthy = run_doctor(&root)?;
+        assert_eq!(healthy.exit_code, 0, "{}", healthy.payload.json);
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(names(index)?, before);
+        let extra = index.join("unexpected");
+        fs::write(&extra, "untouched")?;
+        let invalid = run_doctor(&root)?;
+        assert_eq!(invalid.exit_code, 1);
+        assert!(
+            invalid
+                .payload
+                .human
+                .contains("unrecognized evidence store index entry")
+        );
+        assert_eq!(fs::read_to_string(&extra)?, "untouched");
+        std::fs::remove_file(extra)?;
+        let wal = index.join("evidence.sqlite3-wal");
+        let shm = index.join("evidence.sqlite3-shm");
+        if shm.exists() {
+            fs::remove_file(&shm)?;
+        }
+        fs::write(&wal, "retained-wal")?;
+        let incomplete = run_doctor(&root)?;
+        assert_eq!(incomplete.payload.json["result"]["status"], "partial");
+        assert!(incomplete.payload.human.contains("existing shared memory"));
+        assert_eq!(fs::read_to_string(wal)?, "retained-wal");
+        assert!(!shm.exists());
+        assert_eq!(fs::read(path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn generated_alias_is_rejected_without_inspecting_its_destination() -> Result<(), Box<dyn Error>>
+    {
+        let repository = crate::test_support::example_repository()?;
+        let destination = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(destination.path(), repository.path().join(".eqm"))?;
+        let invalid = run_doctor(repository.path())?;
+        assert_eq!(invalid.exit_code, 1);
+        assert!(invalid.payload.human.contains("generated_state: Error"));
+        assert!(fs::read_dir(destination.path())?.next().is_none());
         Ok(())
     }
 }

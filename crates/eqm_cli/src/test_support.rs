@@ -23,15 +23,6 @@ pub(crate) fn example_repository() -> Result<tempfile::TempDir, Box<dyn Error>> 
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/android-ios");
     let repository = tempfile::tempdir()?;
     copy_directory(&source, repository.path())?;
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    fs::copy(
-        workspace.join("Cargo.toml"),
-        repository.path().join("Cargo.toml"),
-    )?;
-    fs::copy(
-        workspace.join("rust-toolchain.toml"),
-        repository.path().join("rust-toolchain.toml"),
-    )?;
     fs::create_dir(repository.path().join(".git"))?;
     Ok(repository)
 }

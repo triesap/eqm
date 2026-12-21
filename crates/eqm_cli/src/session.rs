@@ -6,7 +6,10 @@
 //! never re-derives conformance or reloads the workspace.
 
 use crate::cli::{CommandName, GlobalOptions};
-use eqm_domain::{RepoPath, UtcInstant};
+use eqm_domain::{Diagnostic, DiagnosticCode, RepoPath, Severity, SourceLocation, UtcInstant};
+use eqm_manifest::{ConfigError, LoadError, ParseError};
+use eqm_protocol::{EvaluationModeDto, InvocationContextDto};
+use std::error::Error;
 use std::path::Path;
 
 pub use eqm_application::session::{PreparedSession, SessionError};
@@ -70,6 +73,50 @@ pub fn prepare(request: &SessionRequest, start: &Path) -> Result<PreparedSession
     eqm_application::session::prepare(&request.application()?, start)
 }
 
+pub(crate) fn inspection_context(
+    offline: bool,
+    evaluated_at: UtcInstant,
+) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
+    Ok(InvocationContextDto::new(
+        EvaluationModeDto::Development,
+        Vec::new(),
+        None,
+        None,
+        offline,
+        evaluated_at,
+    )?)
+}
+
+pub(crate) fn preparation_diagnostic(error: &SessionError) -> Result<Diagnostic, Box<dyn Error>> {
+    let location = match error {
+        SessionError::Load(error) => manifest_error_location(error).cloned(),
+        _ => None,
+    };
+    Ok(Diagnostic::new(
+        DiagnosticCode::from_number(100).ok_or("diagnostic code")?,
+        Severity::Error,
+        format!("workspace preparation failed at {error}"),
+        location,
+        Vec::new(),
+        Some("Correct the workspace authority and rerun the command.".into()),
+    )?)
+}
+
+pub(crate) fn manifest_error_source(error: &LoadError) -> Option<RepoPath> {
+    match error {
+        LoadError::Validation(error) => error.source().cloned(),
+        LoadError::Conversion(error) => RepoPath::new(error.source()).ok(),
+        other => RepoPath::new(manifest_error_location(other)?.source().as_str()).ok(),
+    }
+}
+
+fn manifest_error_location(error: &LoadError) -> Option<&SourceLocation> {
+    match error {
+        LoadError::Config(ConfigError::Parse(ParseError::Syntax(error))) => error.location(),
+        _ => None,
+    }
+}
+
 /// Borrows an already finalized session through the thin MCP transport adapter.
 pub fn mcp_session(
     session: &PreparedSession,
@@ -85,7 +132,6 @@ pub fn mcp_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::error::Error;
 
     #[test]
     fn finalized_cli_session_is_borrowed_without_reloading_for_mcp() -> Result<(), Box<dyn Error>> {

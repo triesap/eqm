@@ -32,6 +32,8 @@ const DATABASE_NAME: &str = "evidence.sqlite3";
 const ROLLBACK_JOURNAL_NAME: &str = "evidence.sqlite3-journal";
 const WAL_NAME: &str = "evidence.sqlite3-wal";
 const SHM_NAME: &str = "evidence.sqlite3-shm";
+pub(crate) const INDEX_FILE_NAMES: [&str; 4] =
+    [DATABASE_NAME, ROLLBACK_JOURNAL_NAME, WAL_NAME, SHM_NAME];
 
 /// A checked original could not be made visible through the local index.
 #[derive(Debug)]
@@ -726,7 +728,7 @@ fn same_entry(left: &Stat, right: &Stat) -> bool {
 fn inspect_entries(store: &StoreRoots) -> Result<Option<Stat>, IndexPublicationError> {
     let mut database = None;
     let mut sidecar = false;
-    for name in [DATABASE_NAME, ROLLBACK_JOURNAL_NAME, WAL_NAME, SHM_NAME] {
+    for name in INDEX_FILE_NAMES {
         let entry = match statat(store.index(), name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(entry) => entry,
             Err(Errno::NOENT) => continue,

@@ -150,6 +150,13 @@ fn execution_and_preflight_failures_preserve_the_admitted_output_contract()
     for args in [
         &["--format", "sarif", "verify"][..],
         &["--format", "sarif", "doctor"],
+        &["--format", "sarif", "show", "capability", "account.create"],
+        &[
+            "--format",
+            "markdown",
+            "locate",
+            "account.create.signup.identifier",
+        ],
         &[
             "--format",
             "sarif",
@@ -164,6 +171,91 @@ fn execution_and_preflight_failures_preserve_the_admitted_output_contract()
         let output = eqm(root, args)?;
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(output.stdout.is_empty());
+    }
+    assert!(!root.join(".eqm").exists());
+    Ok(())
+}
+
+#[test]
+fn inspection_renders_accepted_formats_and_retains_the_preparation_source()
+-> Result<(), Box<dyn Error>> {
+    let repository = test_support::example_repository()?;
+    let root = repository.path();
+    for command in [
+        &["doctor"][..],
+        &["show", "capability", "account.create"],
+        &["locate", "account.create.signup.identifier"],
+        &["validate"],
+    ] {
+        for format in ["human", "json"] {
+            let args = ["--no-progress", "--format", format]
+                .into_iter()
+                .chain(command.iter().copied())
+                .collect::<Vec<_>>();
+            let result = eqm(root, &args)?;
+            assert_eq!(result.status.code(), Some(0), "{result:?}");
+            if format == "json" {
+                let json: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+                assert_eq!(json["command"], command[0]);
+            } else {
+                assert!(!result.stdout.is_empty());
+            }
+        }
+    }
+    let config_path = root.join("eqm.toml");
+    let config = std::fs::read_to_string(&config_path)?;
+    std::fs::write(&config_path, format!("{config}\ninvalid = [)\n"))?;
+    let mut diagnostic_line = None;
+    for (command, exit) in [("doctor", 1), ("validate", 3)] {
+        let output = eqm(root, &["--no-progress", "--format", "json", command])?;
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let source = &report["diagnostics"][0]["source"];
+        assert_eq!(source["uri"], "file:eqm.toml");
+        let line = source["start"]["line"].as_u64().ok_or("diagnostic line")?;
+        assert!(line > 1);
+        assert_eq!(*diagnostic_line.get_or_insert(line), line);
+    }
+    let sarif = eqm(root, &["--no-progress", "--format", "sarif", "validate"])?;
+    assert_eq!(sarif.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&sarif.stdout)?;
+    let location = &report["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+    assert_eq!(location["artifactLocation"]["uri"], "eqm.toml");
+    assert_eq!(location["region"]["startLine"].as_u64(), diagnostic_line);
+    std::fs::write(config_path, config)?;
+
+    let source = "eqm/contracts/account.create.toml";
+    let path = root.join(source);
+    let original = std::fs::read_to_string(&path)?;
+    let invalid = original.replace("owner://team/identity_product", "unqualified-owner");
+    assert_ne!(invalid, original);
+    std::fs::write(&path, invalid)?;
+    for (command, exit) in [("doctor", 1), ("validate", 3)] {
+        let output = eqm(root, &["--no-progress", "--format", "json", command])?;
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let diagnostic = &report["diagnostics"][0];
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("contract conversion failed")
+                    && message.contains(source)),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.get("source").is_none());
+    }
+    let validator = test_support::schema_validator(COMMAND_FAILURE_SCHEMA_V2)?;
+    for command in [
+        &["show", "capability", "account.create"][..],
+        &["locate", "account.create.signup.identifier"],
+    ] {
+        let args = ["--no-progress", "--format", "json"]
+            .into_iter()
+            .chain(command.iter().copied())
+            .collect::<Vec<_>>();
+        let failure = validate_failure(&eqm(root, &args)?, 6, &validator)?;
+        assert_eq!(failure.error.code, CommandFailureCode::InvalidAuthority);
+        assert_eq!(failure.error.source.as_deref(), Some(source));
     }
     assert!(!root.join(".eqm").exists());
     Ok(())

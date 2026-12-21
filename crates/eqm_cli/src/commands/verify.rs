@@ -1605,6 +1605,7 @@ JSON
         let root = directory.path();
         fs::copy(source.join("eqm.toml"), root.join("eqm.toml"))?;
         fs::copy(source.join("eqm.lock"), root.join("eqm.lock"))?;
+        fs::copy(source.join(".gitignore"), root.join(".gitignore"))?;
         copy_tree(&source.join("eqm"), &root.join("eqm"))?;
         fs::create_dir_all(root.join("apps/android"))?;
         let script = root.join("apps/android/gradlew");
@@ -1763,6 +1764,21 @@ JSON
         assert_eq!(results.len(), 1);
         let bytes = fs::read(results[0].path())?;
         let persisted = EvidenceResultDto::from_json(&bytes)?;
+        let directory = root.join(".eqm/results");
+        let imported = directory.join("imported-evidence.json");
+        fs::write(&imported, &bytes)?;
+        let publication_stage = tempfile::NamedTempFile::new_in(&directory)?;
+        let ParseOutcome::Run(doctor) = parse(["doctor", "--format", "json", "--offline"])? else {
+            return Err("unexpected help".into());
+        };
+        let doctor = super::super::doctor::execute(doctor, root)?;
+        assert_eq!(doctor.exit_code, 0, "{}", doctor.payload.json);
+        assert_eq!(doctor.payload.json["result"]["status"], "ok");
+        assert_eq!(fs::read(results[0].path())?, bytes);
+        assert_eq!(fs::read(&imported)?, bytes);
+        assert_eq!(fs::metadata(publication_stage.path())?.len(), 0);
+        drop(publication_stage);
+        fs::remove_file(imported)?;
         let validator =
             crate::test_support::schema_validator(eqm_protocol::VERIFICATION_RESULT_SCHEMA_V2)?;
         assert!(
