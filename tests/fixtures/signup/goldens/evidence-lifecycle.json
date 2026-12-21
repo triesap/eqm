@@ -1,0 +1,179 @@
+{
+  "failed": {
+    "verify": {
+      "acquisition": {
+        "cancelled": false,
+        "outcomes": {
+          "failed": 1
+        },
+        "published": 1,
+        "selected": 1
+      },
+      "conformance": {
+        "status": "nonconformant",
+        "targets": {
+          "android": "nonconformant"
+        }
+      },
+      "delivery_failure": null,
+      "exit": 1
+    },
+    "views": {
+      "check_counts": {
+        "failed": 1
+      },
+      "check_exit": 1,
+      "check_finding": "failed",
+      "context": "failed",
+      "denominator": {
+        "required": 1,
+        "unresolved": 0
+      },
+      "doctor": "ok",
+      "filtered_count": 0,
+      "matrix": "failed",
+      "observation": "admitted",
+      "pre_evidence": "pending"
+    }
+  },
+  "insufficient_trust": {
+    "verify": {
+      "acquisition": {
+        "cancelled": false,
+        "outcomes": {
+          "passed": 1
+        },
+        "published": 1,
+        "selected": 1
+      },
+      "conformance": {
+        "status": "nonconformant",
+        "targets": {
+          "android": "nonconformant"
+        }
+      },
+      "delivery_failure": null,
+      "exit": 7
+    },
+    "views": {
+      "check_counts": {
+        "failed": 1
+      },
+      "check_exit": 1,
+      "check_finding": "failed",
+      "context": "failed",
+      "denominator": {
+        "required": 1,
+        "unresolved": 0
+      },
+      "doctor": "ok",
+      "filtered_count": 0,
+      "matrix": "failed",
+      "observation": "insufficient_trust",
+      "pre_evidence": "pending"
+    }
+  },
+  "invalid_execution_scope": {
+    "known_empty_target": {
+      "code": "invalid_request",
+      "exit": 5,
+      "message": "verify selected no executable invocations"
+    },
+    "misspelled_target": {
+      "code": "invalid_request",
+      "exit": 5,
+      "message": "verify selected an unknown target"
+    },
+    "misspelled_unit": {
+      "code": "invalid_request",
+      "exit": 5,
+      "message": "verify selected an unknown unit"
+    }
+  },
+  "missing": {
+    "check_counts": {
+      "missing": 1
+    },
+    "check_exit": 1,
+    "check_finding": "missing",
+    "context": "missing",
+    "denominator": {
+      "required": 1,
+      "unresolved": 0
+    },
+    "doctor": "ok",
+    "filtered_count": 0,
+    "matrix": "missing",
+    "observation": null,
+    "pre_evidence": "pending"
+  },
+  "passed": {
+    "verify": {
+      "acquisition": {
+        "cancelled": false,
+        "outcomes": {
+          "passed": 1
+        },
+        "published": 1,
+        "selected": 1
+      },
+      "conformance": {
+        "status": "conformant",
+        "targets": {
+          "android": "conformant"
+        }
+      },
+      "delivery_failure": {
+        "code": "output_failed",
+        "discoverable": true,
+        "exit": 6,
+        "retained_originals": 1
+      },
+      "exit": 0
+    },
+    "views": {
+      "check_counts": {
+        "satisfied": 1
+      },
+      "check_exit": 0,
+      "check_finding": null,
+      "context": "satisfied",
+      "denominator": {
+        "required": 1,
+        "unresolved": 0
+      },
+      "doctor": "ok",
+      "filtered_count": 0,
+      "matrix": "satisfied",
+      "observation": "admitted",
+      "pre_evidence": "pending"
+    }
+  },
+  "stale": {
+    "check_counts": {
+      "stale": 1
+    },
+    "check_exit": 1,
+    "check_finding": "stale",
+    "context": "stale",
+    "denominator": {
+      "required": 1,
+      "unresolved": 0
+    },
+    "doctor": "ok",
+    "filtered_count": 0,
+    "matrix": "stale",
+    "observation": "stale",
+    "pre_evidence": "pending"
+  },
+  "unresolved_scope": {
+    "denominator": {
+      "required": 4,
+      "unresolved": 1
+    },
+    "filtered_count": 3,
+    "reasons": [
+      "missing_scope_authority"
+    ]
+  }
+}

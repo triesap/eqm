@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S155",
+ "next_step": "S156",
  "implementation": "in_progress",
- "local_verification": "S154 accepted. Native macOS arm64 consumer readiness, preparation diagnostics, full standard gate and independent review passed. 154 numbered steps accepted.",
+ "local_verification": "S155 accepted. Native macOS arm64 evidence lifecycle golden, full standard gate and independent review passed. 155 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2998,7 +2998,7 @@
   {
    "id": "S154",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "98ee8dfbdcbcb0b5390e3dd584675edbc968fcc8",
    "report": "implementation/reports/S154.md",
    "verification": ["consumer doctor accepts a fresh non-Rust workspace and legitimate generated state after approved native verification", "invalid entries fail; unavailable bounded or read-only index inspection reports partial without writing state", "inspection preserves exact available source and format preflight; owning and standard gates, package structure and independent source and evidence review passed"],
    "baseline_exceptions": [],
@@ -3006,11 +3006,12 @@
   },
   {
    "id": "S155",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S155.md",
+   "verification": ["actual approved verification drives satisfied, failed, stale, missing and insufficient-trust evidence across snapshot-bound CLI views", "read paths preserve generated names and bytes; invalid execution scopes fail before effects; receipts remain discoverable after delivery failure", "native CLI and fixture support owning, lifecycle golden, full standard, package structure and independent source and evidence review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S156",
@@ -3784,7 +3785,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S154 accepted. S155 pending.",
+ "planning_status": "DEV-037 product scope approved. S155 accepted. S156 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3900,10 +3901,10 @@
    "first_step": "S144",
    "last_step": "S157",
    "status": "in_progress",
-   "completed_steps": 11,
+   "completed_steps": 12,
    "total_steps": 14,
-   "accepted_steps": 11,
-   "next_step": "S155"
+   "accepted_steps": 12,
+   "next_step": "S156"
   },
   {
    "id": "EQM-P11",
@@ -4160,7 +4161,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S155",
+ "next_checkpoint": "S156",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5264,7 +5265,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S155",
+ "first_unfinished_original_step": "S156",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

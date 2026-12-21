@@ -49,6 +49,11 @@ impl SessionRequest {
         }
     }
 
+    pub(crate) const fn with_evaluation_time(mut self, instant: Option<UtcInstant>) -> Self {
+        self.evaluation_time = instant;
+        self
+    }
+
     pub(crate) fn application(&self) -> Result<eqm_application::SessionRequest, SessionError> {
         let config = self
             .global

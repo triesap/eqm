@@ -4,6 +4,7 @@ use crate::cli::{OutputFormat, ParsedCli};
 use crate::renderer::OutputPayload;
 use crate::session::{SessionError, SessionRequest, prepare};
 use eqm_application::{QueryPreparationError, prepare_development_scope, prepare_obligation_query};
+use eqm_domain::UtcInstant;
 use eqm_protocol::*;
 use std::error::Error;
 use std::path::Path;
@@ -22,13 +23,21 @@ fn failed(code: ObligationQueryErrorCode, error: impl std::fmt::Display) -> Quer
 }
 /// Renders complete scope without reading/evaluating evidence or writing workspace state.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_at(parsed, start, None)
+}
+
+pub(super) fn execute_at(
+    parsed: ParsedCli,
+    start: &Path,
+    instant: Option<UtcInstant>,
+) -> Result<CommandExecution, Box<dyn Error>> {
     if !matches!(
         parsed.global.format,
         OutputFormat::Human | OutputFormat::Json
     ) {
         return Err("obligations supports human and json output".into());
     }
-    match execute_query(parsed, start) {
+    match execute_query(parsed, start, instant) {
         Ok(value) => Ok(value),
         Err(error) => {
             let human = format!("obligations error {:?}: {}", error.code, error.message);
@@ -54,7 +63,11 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         }
     }
 }
-fn execute_query(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, QueryCommandError> {
+fn execute_query(
+    parsed: ParsedCli,
+    start: &Path,
+    instant: Option<UtcInstant>,
+) -> Result<CommandExecution, QueryCommandError> {
     let invalid = |e| failed(ObligationQueryErrorCode::InvalidRequest, e);
     let statuses = parsed
         .command
@@ -85,7 +98,8 @@ fn execute_query(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Qu
     let policy = parsed.global.policy.clone();
     let profiles = parsed.global.profiles.clone();
     let scenarios = parsed.global.scenarios.clone();
-    let request = SessionRequest::new(parsed.global, parsed.command.name);
+    let request =
+        SessionRequest::new(parsed.global, parsed.command.name).with_evaluation_time(instant);
     let session = prepare(&request, start).map_err(|e| {
         let code = match &e {
             SessionError::ConfigPath(_) => ObligationQueryErrorCode::InvalidRequest,

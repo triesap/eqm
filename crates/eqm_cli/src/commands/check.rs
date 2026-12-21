@@ -6,7 +6,9 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
 use eqm_application::evaluation::evaluate_stored_development;
-use eqm_application::{prepare_development_scope, prepare_structural_observations};
+use eqm_application::{
+    StructuralRoleObserver, prepare_development_scope, prepare_structural_observations,
+};
 use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
 use eqm_engine::{ScopeSubject, diagnostic_registry};
 use eqm_protocol::{
@@ -19,6 +21,15 @@ use std::path::Path;
 
 /// Runs `check` without invoking any runner or adapter.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_at(parsed, start, None, None)
+}
+
+pub(super) fn execute_at(
+    parsed: ParsedCli,
+    start: &Path,
+    instant: Option<UtcInstant>,
+    observer: Option<&dyn StructuralRoleObserver>,
+) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
     let legacy_mcp_report = parsed.global.legacy_mcp_report;
     let profiles = parsed.global.profiles.clone();
@@ -26,7 +37,8 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let policy = parsed.global.policy.clone();
     let units = option_values(&parsed, "--unit");
     let targets = option_values(&parsed, "--target");
-    let request = SessionRequest::new(parsed.global, parsed.command.name);
+    let request =
+        SessionRequest::new(parsed.global, parsed.command.name).with_evaluation_time(instant);
     let session = prepare(&request, start)?;
     let graph = session.finalized().graph();
     evaluation::validate_scope_filters(
@@ -59,7 +71,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let mut counts = BTreeMap::new();
     let mut blocking = 0;
 
-    let structure = prepare_structural_observations(&session, None)?;
+    let structure = prepare_structural_observations(&session, observer)?;
     for binding in graph.bindings().values() {
         let report = structure
             .reports()

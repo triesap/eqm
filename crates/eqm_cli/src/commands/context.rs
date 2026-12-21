@@ -49,10 +49,8 @@ pub(crate) fn execute_at(
         .checked_sub(MARKDOWN_HEAD.len() + MARKDOWN_TAIL.len())
         .ok_or(eqm_protocol::BoundedJsonError::LimitExceeded)?;
     let depth = number_option(&parsed, "--max-depth", 4)?;
-    let request = match instant {
-        Some(instant) => SessionRequest::at(parsed.global, parsed.command.name, instant),
-        None => SessionRequest::new(parsed.global, parsed.command.name),
-    };
+    let request =
+        SessionRequest::new(parsed.global, parsed.command.name).with_evaluation_time(instant);
     let session = prepare(&request, start)?;
     let graph = session.finalized().graph();
     evaluation::validate_scope_filters(graph, [unit.as_str()], target.as_deref())?;

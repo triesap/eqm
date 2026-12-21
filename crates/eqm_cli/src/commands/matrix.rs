@@ -19,6 +19,14 @@ use std::path::Path;
 
 /// Generates one complete non-executing matrix view.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_at(parsed, start, None)
+}
+
+pub(super) fn execute_at(
+    parsed: ParsedCli,
+    start: &Path,
+    instant: Option<UtcInstant>,
+) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
     let legacy_mcp_report = parsed.global.legacy_mcp_report;
     let profiles = parsed.global.profiles.clone();
@@ -28,7 +36,8 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let unit_filter = option_value(&parsed, "--unit").map(ToOwned::to_owned);
     let target_filter = option_value(&parsed, "--target").map(ToOwned::to_owned);
     let release_path = option_value(&parsed, "--release-record").map(ToOwned::to_owned);
-    let request = SessionRequest::new(parsed.global, parsed.command.name);
+    let request =
+        SessionRequest::new(parsed.global, parsed.command.name).with_evaluation_time(instant);
     let session = prepare(&request, start)?;
     let selection =
         evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
