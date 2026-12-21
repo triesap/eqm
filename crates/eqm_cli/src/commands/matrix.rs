@@ -10,7 +10,7 @@ use eqm_application::query::{
     DevelopmentMatrixView, parse_matrix_kind, prepare_development_matrix,
     project_development_matrix, uses_development_evidence,
 };
-use eqm_domain::UtcInstant;
+use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
 use eqm_protocol::{CommandIdentity, EvaluationModeDto, InvocationContextDto, ReportEnvelope};
 use std::error::Error;
 use std::path::Path;
@@ -25,6 +25,15 @@ pub(super) fn execute_at(
     start: &Path,
     instant: Option<UtcInstant>,
 ) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_with_authority(parsed, start, instant, &release_check::UnconfiguredTrust)
+}
+
+pub(super) fn execute_with_authority(
+    parsed: ParsedCli,
+    start: &Path,
+    instant: Option<UtcInstant>,
+    authority: &impl release_check::ReleaseTrustAuthority,
+) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
     let legacy_mcp_report = parsed.global.legacy_mcp_report;
     let profiles = parsed.global.profiles.clone();
@@ -37,10 +46,14 @@ pub(super) fn execute_at(
     let request =
         SessionRequest::new(parsed.global, parsed.command.name).with_evaluation_time(instant);
     let session = prepare(&request, start)?;
-    let selection =
-        evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
-    let (prepared, identities) = prepare_development_scope(session.finalized(), &selection)?;
-    let derived = prepared.derivation();
+    let assessed = release_path
+        .as_deref()
+        .map(|path| {
+            let claims =
+                evaluation::release_selection_request(policy.as_deref(), &profiles, &scenarios)?;
+            release_check::assess_release(&session, &claims, path, authority)
+        })
+        .transpose()?;
     let kind = parse_matrix_kind(&kind_name)?;
     evaluation::validate_scope_filters(
         session.finalized().graph(),
@@ -49,18 +62,35 @@ pub(super) fn execute_at(
     )?;
     let unit = unit_filter.as_deref().map(str::parse).transpose()?;
     let target = target_filter.as_deref().map(str::parse).transpose()?;
-    let evaluated = uses_development_evidence(kind);
-    let stored = evaluated
-        .then(|| evaluate_stored_development(&session, &prepared))
-        .transpose()?;
-    let assessed = release_path
-        .as_deref()
-        .map(|path| release_check::assess_release_for_matrix(&session, &selection, path))
-        .transpose()?;
-    let matrix = if stored.is_none() && assessed.is_some() {
+    let protected = assessed
+        .as_ref()
+        .and_then(release_check::ReleaseAssessment::protected_projection);
+    let development = if protected.is_none() {
+        let selection =
+            evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
+        Some(prepare_development_scope(session.finalized(), &selection)?)
+    } else {
+        None
+    };
+    let (universe, identities) = protected
+        .or_else(|| {
+            development
+                .as_ref()
+                .map(|(scope, identities)| (scope.universe(), identities))
+        })
+        .ok_or("matrix scope unavailable")?;
+    let stored = if uses_development_evidence(kind) {
+        let (scope, _) = development
+            .as_ref()
+            .ok_or("development matrix scope unavailable")?;
+        Some(evaluate_stored_development(&session, scope)?)
+    } else {
+        None
+    };
+    let matrix = if assessed.is_some() {
         release_check::project_release_assessment(
             kind,
-            prepared.universe(),
+            universe,
             assessed.as_ref(),
             unit.as_ref(),
             target.as_ref(),
@@ -68,16 +98,31 @@ pub(super) fn execute_at(
     } else {
         prepare_development_matrix(
             kind,
-            prepared.universe(),
+            universe,
             stored.as_ref(),
             unit.as_ref(),
             target.as_ref(),
         )?
     };
-    let diagnostics = if assessed.is_some() {
-        Vec::new()
-    } else {
-        evaluation::scope_diagnostics(derived)?
+    let diagnostics = match (&assessed, &development) {
+        (Some(assessment), _)
+            if protected.is_none()
+                && !matrix
+                    .cells
+                    .iter()
+                    .any(|cell| assessment.describes_column(&cell.column)) =>
+        {
+            vec![Diagnostic::new(
+                DiagnosticCode::from_number(502).ok_or("diagnostic code")?,
+                Severity::Warning,
+                assessment.unavailable_reason(),
+                None,
+                Vec::new(),
+                Some("Supply the exact subject and current independent assessment inputs.".into()),
+            )?]
+        }
+        (None, Some((scope, _))) => evaluation::scope_diagnostics(scope.derivation())?,
+        _ => Vec::new(),
     };
     let DevelopmentMatrixView {
         result,
@@ -85,7 +130,7 @@ pub(super) fn execute_at(
     } = project_development_matrix(
         matrix,
         kind,
-        &identities,
+        identities,
         stored.as_ref(),
         diagnostics,
         |column| {

@@ -30,6 +30,8 @@ use std::fmt::{self, Display, Formatter};
 pub enum ProtectedPreparationError {
     /// Development evaluation must use the separate non-protected operation.
     DevelopmentMode,
+    /// The release transport did not provide explicit protected selection claims.
+    ProtectedClaimsRequired,
     /// Protected graph authority was absent, unavailable or invalid.
     Authority(AuthorityError),
     /// Candidate definitions differ from the independently supplied authority.
@@ -38,6 +40,8 @@ pub enum ProtectedPreparationError {
     CandidateScopeMismatch,
     /// Candidate policy or profile claims do not match the protected selection.
     CandidateSelectionMismatch,
+    /// The exact release target is outside the protected policy's subject set.
+    CandidateSubjectMismatch,
     /// Exact selection or obligation preparation failed.
     Preparation(ObligationPreparationError),
 }
@@ -47,6 +51,9 @@ impl Display for ProtectedPreparationError {
         match self {
             Self::DevelopmentMode => {
                 formatter.write_str("protected preparation requires a protected evaluation mode")
+            }
+            Self::ProtectedClaimsRequired => {
+                formatter.write_str("release requires explicit protected selection claims")
             }
             Self::Authority(error) => {
                 write!(formatter, "protected preparation authority failed: {error}")
@@ -60,6 +67,8 @@ impl Display for ProtectedPreparationError {
             Self::CandidateSelectionMismatch => formatter.write_str(
                 "candidate policy or profile selection differs from protected authority",
             ),
+            Self::CandidateSubjectMismatch => formatter
+                .write_str("release candidate target is outside the protected policy scope"),
             Self::Preparation(error) => write!(formatter, "protected preparation failed: {error}"),
         }
     }
@@ -71,9 +80,11 @@ impl Error for ProtectedPreparationError {
             Self::Authority(error) => Some(error),
             Self::Preparation(error) => Some(error),
             Self::DevelopmentMode
+            | Self::ProtectedClaimsRequired
             | Self::CandidateMismatch
             | Self::CandidateScopeMismatch
-            | Self::CandidateSelectionMismatch => None,
+            | Self::CandidateSelectionMismatch
+            | Self::CandidateSubjectMismatch => None,
         }
     }
 }

@@ -44,6 +44,7 @@ pub mod inventory;
 pub mod obligation_identity;
 pub mod provenance;
 pub mod query;
+pub mod release;
 pub mod selection;
 pub mod session;
 pub mod source;

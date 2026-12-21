@@ -218,6 +218,18 @@ fn classify(error: &(dyn Error + 'static)) -> Option<CommandFailureCode> {
             AuthorityError::Invalid | AuthorityError::EvaluatorMismatch => InvalidAuthority,
         });
     }
+    if matches!(
+        error.downcast_ref::<eqm_application::ProtectedPreparationError>(),
+        Some(
+            eqm_application::ProtectedPreparationError::ProtectedClaimsRequired
+                | eqm_application::ProtectedPreparationError::CandidateSubjectMismatch
+                | eqm_application::ProtectedPreparationError::CandidateMismatch
+                | eqm_application::ProtectedPreparationError::CandidateScopeMismatch
+                | eqm_application::ProtectedPreparationError::CandidateSelectionMismatch
+        )
+    ) {
+        return Some(InvalidAuthority);
+    }
     if error.is::<eqm_application::CapabilityError>() || error.is::<eqm_application::ClockError>() {
         return Some(UnavailableCapability);
     }

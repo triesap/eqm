@@ -4,11 +4,15 @@ use super::{CommandExecution, attest, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
+use eqm_application::AuthorityError;
 use eqm_application::evaluation::local_acquisition_profiles;
+use eqm_application::release::prepare_release_candidate;
 use eqm_domain::{
-    DurationMillis, EvidenceScopeSubject, EvidenceSubject, ReleaseRecord, RepoPath, SelectorText,
-    Sha256Digest, TargetId, TrustConfigurationDigest, TrustLevel, UtcInstant,
+    DurationMillis, EvidenceSubject, ReleaseRecord, RepoPath, Sha256Digest, TargetId,
+    TrustConfigurationDigest, TrustLevel, UtcInstant,
 };
+#[cfg(test)]
+use eqm_domain::{EvidenceScopeSubject, SelectorText};
 use eqm_engine::{
     CoverageStatus, EvidenceOutcome, FacetEvaluationInput, FacetStatus, FreshnessStatus,
     ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus, ReleaseSubject,
@@ -49,8 +53,7 @@ fn execute_with_authority(
         .to_owned();
     let request = SessionRequest::at(parsed.global, parsed.command.name, now);
     let session = prepare(&request, start)?;
-    let input =
-        evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
+    let input = evaluation::release_selection_request(policy.as_deref(), &profiles, &scenarios)?;
     let assessed = assess_release(&session, &input, &record_path, authority)?;
     release_execution(
         &session,
@@ -69,9 +72,14 @@ pub(super) struct ReleaseAssessment {
     conformance: Option<TargetConformance>,
     exposure: &'static str,
     runtime: BTreeMap<String, ReleaseCheck>,
-    scope: Option<eqm_engine::CompleteParticipantConformance>,
+    scope: Option<ReleaseScope>,
     subject: ReleaseRecord,
     unavailability: Option<&'static str>,
+}
+
+struct ReleaseScope {
+    conformance: eqm_engine::CompleteParticipantConformance,
+    identities: eqm_application::PreparedObligationIdentities,
 }
 
 impl ReleaseAssessment {
@@ -82,6 +90,16 @@ impl ReleaseAssessment {
     pub(super) fn unavailable_reason(&self) -> &'static str {
         self.unavailability
             .unwrap_or("The exact release assessment lacks required verified input for this cell.")
+    }
+
+    pub(super) fn protected_projection(
+        &self,
+    ) -> Option<(
+        &eqm_engine::RequiredUniverse,
+        &eqm_application::PreparedObligationIdentities,
+    )> {
+        let scope = self.scope.as_ref()?;
+        Some((scope.conformance.resolution().universe(), &scope.identities))
     }
 }
 
@@ -96,9 +114,8 @@ pub(super) fn project_release_assessment(
 
     let exact = assessment.and_then(|assessment| {
         assessment
-            .scope
-            .as_ref()
-            .map(|scope| (assessment, scope.resolution().universe()))
+            .protected_projection()
+            .map(|(scope, _)| (assessment, scope))
     });
     if exact.is_some_and(|(assessment, scope)| {
         scope.mode() != EvaluationMode::Release
@@ -151,35 +168,22 @@ pub(super) fn project_release_assessment(
     Ok(matrix)
 }
 
-pub(super) fn assess_release_for_matrix(
-    session: &PreparedSession,
-    input: &eqm_application::PolicySelectionRequest,
-    record_path: &str,
-) -> Result<ReleaseAssessment, Box<dyn Error>> {
-    assess_release(session, input, record_path, &UnconfiguredTrust)
-}
-
-fn assess_release(
+pub(super) fn assess_release(
     session: &PreparedSession,
     input: &eqm_application::PolicySelectionRequest,
     record_path: &str,
     authority: &impl ReleaseTrustAuthority,
 ) -> Result<ReleaseAssessment, Box<dyn Error>> {
     let now = session.evaluation_time();
-    let (record_dto, record, record_bytes) = read_release_record(session, record_path)?;
-    let target_configuration =
-        eqm_application::prepare_target_configuration(session, record.target())?
-            .digest()
-            .as_digest();
-    let prepared = match eqm_application::prepare_protected_obligations(
-        session.finalized(),
-        eqm_engine::EvaluationMode::Release,
-        input,
-        authority.graph_provider(),
-        Some(record.record_digest()),
-    ) {
+    let candidate = prepare_release_candidate(session, &RepoPath::new(record_path)?)?;
+    let prepared = match candidate.prepare_authority(input, authority.graph_provider()) {
         Ok(prepared) => prepared,
-        Err(eqm_application::ProtectedPreparationError::Authority(_)) => {
+        Err(eqm_application::ProtectedPreparationError::Authority(
+            AuthorityError::MissingProvider
+            | AuthorityError::Unavailable
+            | AuthorityError::EvaluatorUnavailable,
+        )) => {
+            let (record_dto, record, _) = candidate.into_record();
             return Ok(ReleaseAssessment {
                 record: record_dto,
                 status: ReleaseGateStatus::Unknown,
@@ -193,6 +197,7 @@ fn assess_release(
         }
         Err(error) => return Err(error.into()),
     };
+    let target_configuration = candidate.target_configuration();
     let selection = prepared.selection();
     let obligations = prepared.derivation();
     // The protected denominator is fixed before any evidence is read or filtered.
@@ -200,6 +205,8 @@ fn assess_release(
     let evidence = attest::read_evidence_originals(session, &paths)?;
     let evidence_originals = unique_evidence_originals(&evidence);
     let runtime_facts = read_runtime_facts(session)?;
+    let (provenance, subject) = candidate.source_subject()?;
+    let (record_dto, record, record_bytes) = candidate.into_record();
     let profile_values = local_acquisition_profiles(selection)?;
     let matching = evidence
         .iter()
@@ -241,18 +248,8 @@ fn assess_release(
         release_record_digest: record.record_digest(),
         evaluated_at: now,
     };
-    let provenance = eqm_application::source::inspect_source_provenance(session.repository_root())?;
     let current_repository = provenance.repository().as_str().to_owned();
     let current_commit = provenance.source_commit().as_str().to_owned();
-    let subject = EvidenceSubject::new(
-        provenance.repository().clone(),
-        Sha256Digest::hash_content(current_repository.as_bytes()),
-        EvidenceScopeSubject::Target(record.target().clone()),
-        record.source_commit().clone(),
-        Some(SelectorText::new(record.build_number().as_str())?),
-        Some(record.artifact_digest()),
-        target_configuration,
-    );
     let frozen =
         eqm_application::prepare_expected_selections(session.finalized(), &prepared, None)?;
     let identities = eqm_application::prepare_obligation_identities(session.finalized(), &frozen)?;
@@ -401,7 +398,10 @@ fn assess_release(
             ReleaseCheck::Unknown | ReleaseCheck::Waived => "runtime_facts:unknown",
         },
         runtime,
-        scope: Some(participants),
+        scope: Some(ReleaseScope {
+            conformance: participants,
+            identities,
+        }),
         subject: record,
         unavailability,
     })
@@ -449,7 +449,7 @@ fn release_execution(
     })
 }
 
-trait ReleaseTrustAuthority {
+pub(super) trait ReleaseTrustAuthority {
     fn graph_provider(&self) -> Option<&dyn eqm_application::AuthorityProvider> {
         None
     }
@@ -474,7 +474,7 @@ trait ReleaseTrustAuthority {
     }
 }
 
-struct UnconfiguredTrust;
+pub(super) struct UnconfiguredTrust;
 
 impl ReleaseTrustAuthority for UnconfiguredTrust {}
 
@@ -585,18 +585,6 @@ fn summarize_runtime_comparison(left: ReleaseCheck, right: ReleaseCheck) -> Rele
         (ReleaseCheck::Mismatch, _) | (_, ReleaseCheck::Mismatch) => ReleaseCheck::Mismatch,
         _ => ReleaseCheck::Match,
     }
-}
-
-fn read_release_record(
-    session: &PreparedSession,
-    path: &str,
-) -> Result<(ReleaseRecordDto, ReleaseRecord, Vec<u8>), Box<dyn Error>> {
-    let relative = RepoPath::new(path)?;
-    let absolute = session.repository_root().join(relative.as_str());
-    let mut remaining = eqm_protocol::MAX_RELEASE_RECORD_BYTES;
-    let bytes = confined_bytes(session, &absolute, &mut remaining)?;
-    let (dto, record) = ReleaseRecordDto::decode(&bytes)?;
-    Ok((dto, record, bytes))
 }
 
 fn unique_evidence_originals(
@@ -1203,7 +1191,7 @@ pub(crate) mod tests {
             padded.resize(size, b' ');
             fs::write(&path, &padded)?;
             assert_eq!(
-                read_release_record(&session, relative).is_ok(),
+                prepare_release_candidate(&session, &RepoPath::new(relative)?).is_ok(),
                 expected_ok,
                 "release record of {size} bytes"
             );
@@ -1366,7 +1354,7 @@ pub(crate) mod tests {
         let request =
             SessionRequest::new(Default::default(), crate::cli::CommandName::ReleaseCheck);
         let session = prepare(&request, root)?;
-        assert!(read_release_record(&session, "eqm.lock").is_err());
+        assert!(prepare_release_candidate(&session, &RepoPath::new("eqm.lock")?).is_err());
         Ok(())
     }
 
@@ -1382,7 +1370,7 @@ pub(crate) mod tests {
         let path = option(&invocation, "--release-record")
             .ok_or("release fixture path")?
             .to_owned();
-        let selection = evaluation::selection_request_with_scopes(
+        let selection = evaluation::release_selection_request(
             invocation.global.policy.as_deref(),
             &invocation.global.profiles,
             &invocation.global.scenarios,
@@ -1418,6 +1406,7 @@ pub(crate) mod tests {
                 .scope
                 .as_ref()
                 .ok_or("protected fixture scope")?
+                .conformance
                 .resolution();
             let runtime = project_release_assessment(
                 MatrixKind::Exposure,
@@ -1441,6 +1430,38 @@ pub(crate) mod tests {
             };
             assert_eq!(exposure_cell.value.status, expected);
             assert_eq!(release_cell.value.status, expected);
+            if expected == MatrixStatus::Pass {
+                for kind in ["exposure", "release"] {
+                    let crate::cli::ParseOutcome::Run(parsed) = crate::cli::parse([
+                        "--policy",
+                        "consumer.critical_flow@1",
+                        "--profile",
+                        "audience.default@1=region:us",
+                        "matrix",
+                        kind,
+                        "--release-record",
+                        &path,
+                        "--target",
+                        "web",
+                        "--unit",
+                        unit.as_str(),
+                        "--format",
+                        "json",
+                    ])?
+                    else {
+                        return Err("protected matrix CLI fixture".into());
+                    };
+                    let output = super::super::matrix::execute_with_authority(
+                        parsed,
+                        root,
+                        Some(now),
+                        &authority,
+                    )?
+                    .payload
+                    .json;
+                    assert_eq!(output["result"]["cells"][0]["status"], "satisfied");
+                }
+            }
             let retained = assessed.subject.clone();
             assessed.subject = ReleaseRecord::new(
                 target.clone(),
@@ -1495,7 +1516,7 @@ pub(crate) mod tests {
                 Err(eqm_engine::MatrixError::ForeignAssessmentContext)
             ));
         }
-        let unverified = assess_release_for_matrix(&session, &selection, &path)?;
+        let unverified = assess_release(&session, &selection, &path, &UnconfiguredTrust)?;
         assert_eq!(unverified.status, ReleaseGateStatus::Unknown);
         assert!(unverified.runtime.is_empty());
         use crate::cli::{ParseOutcome, parse};
@@ -1537,6 +1558,35 @@ pub(crate) mod tests {
                     })
             );
         }
+        let ParseOutcome::Run(filtered) = parse([
+            "--policy",
+            "consumer.critical_flow@1",
+            "--profile",
+            "audience.default@1=region:us",
+            "matrix",
+            "release",
+            "--release-record",
+            &path,
+            "--target",
+            "ios",
+            "--format",
+            "json",
+        ])?
+        else {
+            return Err("unverified matrix fixture with filtered release target".into());
+        };
+        let output = super::super::matrix::execute(filtered, root)?.payload.json;
+        assert!(
+            output["diagnostics"]
+                .as_array()
+                .ok_or("matrix diagnostics")?
+                .iter()
+                .any(|entry| {
+                    entry["code"] == "EQM-E0502"
+                        && entry["message"]
+                            == "Independent protected release authority is unavailable."
+                })
+        );
         Ok(())
     }
 
@@ -1771,18 +1821,32 @@ pub(crate) mod tests {
         fs::create_dir_all(&runtime_directory)?;
         fs::write(runtime_directory.join("bad.json"), b"invalid test input")?;
 
-        let execution = execute_with_authority(
+        let error = execute_with_authority(
             release_invocation("pass")?,
             repository.path(),
             "2026-08-08T12:00:00Z".parse()?,
             &provider,
-        )?;
-        assert_eq!(execution.exit_code, 7);
-        assert_eq!(execution.payload.json["result"]["status"], "unknown");
-        assert_eq!(
-            execution.payload.json["result"]["exposure"][0],
-            "protected_authority:unknown"
+        )
+        .err()
+        .ok_or("provider with a different baseline pin was admitted")?;
+        assert!(
+            matches!(
+                error.downcast_ref::<eqm_application::ProtectedPreparationError>(),
+                Some(eqm_application::ProtectedPreparationError::Authority(
+                    AuthorityError::Invalid
+                ))
+            ),
+            "{error}"
         );
+        let failure = crate::failure::execution_failure(
+            crate::cli::CommandName::ReleaseCheck,
+            error.as_ref(),
+        );
+        assert_eq!(
+            failure.error.code,
+            eqm_protocol::CommandFailureCode::InvalidAuthority
+        );
+        assert_eq!(failure.error.exit_code, 7);
         Ok(())
     }
 
@@ -2336,18 +2400,32 @@ key = "/signup"
         fs::create_dir_all(&runtime_directory)?;
         fs::write(runtime_directory.join("bad.json"), b"invalid test input")?;
 
-        let execution = execute_with_authority(
+        let error = execute_with_authority(
             release_invocation("pass")?,
             repository.path(),
             "2026-08-08T12:00:00Z".parse()?,
             &provider,
-        )?;
-        assert_eq!(execution.exit_code, 7);
-        assert_eq!(execution.payload.json["result"]["status"], "unknown");
-        assert_eq!(
-            execution.payload.json["result"]["exposure"][0],
-            "protected_authority:unknown"
+        )
+        .err()
+        .ok_or("provider with a different evaluator was admitted")?;
+        assert!(
+            matches!(
+                error.downcast_ref::<eqm_application::ProtectedPreparationError>(),
+                Some(eqm_application::ProtectedPreparationError::Authority(
+                    AuthorityError::EvaluatorMismatch
+                ))
+            ),
+            "{error}"
         );
+        let failure = crate::failure::execution_failure(
+            crate::cli::CommandName::ReleaseCheck,
+            error.as_ref(),
+        );
+        assert_eq!(
+            failure.error.code,
+            eqm_protocol::CommandFailureCode::InvalidAuthority
+        );
+        assert_eq!(failure.error.exit_code, 7);
         Ok(())
     }
 
@@ -2439,6 +2517,143 @@ key = "/signup"
             );
             assert!(error.to_string().contains(expected), "{expected}: {error}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn application_release_candidate_requires_the_exact_protected_selection()
+    -> Result<(), Box<dyn Error>> {
+        use eqm_application::{AuthorityError, ProtectedPreparationError};
+        use eqm_engine::{AuthorityOrigin, EvaluationMode};
+
+        let repository = release_fixture_with("pass", false, "signed_ci", |root| {
+            each_target_only(root)?;
+            let profile = root.join("eqm/profiles/default.toml");
+            let authored = fs::read_to_string(&profile)?;
+            fs::write(
+                profile,
+                authored.replace("values = [\"us\"]", "values = [\"us\", \"eu\"]"),
+            )?;
+            Ok(())
+        })?;
+        let root = repository.path();
+        let now = "2026-08-08T12:00:00Z".parse()?;
+        let invocation = release_invocation("pass")?;
+        let path =
+            RepoPath::new(option(&invocation, "--release-record").ok_or("release fixture")?)?;
+        let session = prepare(
+            &SessionRequest::at(invocation.global, invocation.command.name, now),
+            root,
+        )?;
+        let candidate = prepare_release_candidate(&session, &path)?;
+        let authority = checked_release_authority(root, now)?;
+        let crate::cli::ParseOutcome::Run(matrix) =
+            crate::cli::parse(["matrix", "release", "--release-record", path.as_str()])?
+        else {
+            return Err("matrix release fixture invocation".into());
+        };
+        let matrix_error = super::super::matrix::execute_at(matrix, root, Some(now))
+            .err()
+            .ok_or("release matrix accepted implicit policy defaults")?;
+        assert!(matches!(
+            matrix_error.downcast_ref::<ProtectedPreparationError>(),
+            Some(ProtectedPreparationError::Preparation(_))
+        ));
+        let policy = Some("consumer.critical_flow@1");
+        let profiles = ["audience.default@1=region:us".to_owned()];
+        let development = evaluation::selection_request(policy, &profiles)?;
+        assert!(matches!(
+            candidate.prepare_authority(&development, authority.graph_provider()),
+            Err(ProtectedPreparationError::ProtectedClaimsRequired)
+        ));
+        let exact = evaluation::release_selection_request(policy, &profiles, &[])?;
+        assert!(matches!(
+            candidate.prepare_authority(&exact, None),
+            Err(ProtectedPreparationError::Authority(
+                AuthorityError::MissingProvider
+            ))
+        ));
+        let foreign = evaluation::release_selection_request(
+            policy,
+            &["audience.default@1=region:eu".to_owned()],
+            &[],
+        )?;
+        let rejected = candidate
+            .prepare_authority(&foreign, authority.graph_provider())
+            .err()
+            .ok_or("different exact profile value was admitted")?;
+        assert!(
+            matches!(
+                rejected,
+                ProtectedPreparationError::CandidateSelectionMismatch
+            ),
+            "{rejected}"
+        );
+        let prepared = candidate.prepare_authority(&exact, authority.graph_provider())?;
+        let configuration = candidate.target_configuration();
+        let (source, subject) = candidate.source_subject()?;
+        let (_, record, _) = candidate.into_record();
+        assert_eq!(prepared.universe().mode(), EvaluationMode::Release);
+        assert_eq!(
+            prepared.universe().authority_origin(),
+            AuthorityOrigin::ProtectedBaseline
+        );
+        assert_eq!(
+            prepared.universe().release_context(),
+            Some(record.record_digest())
+        );
+        assert_eq!(subject.repository(), source.repository());
+        assert_eq!(subject.source_commit(), record.source_commit());
+        assert_eq!(subject.target_configuration_digest(), configuration);
+        assert_eq!(
+            subject.scope(),
+            &EvidenceScopeSubject::Target(record.target().clone())
+        );
+        assert_eq!(subject.artifact_digest(), Some(record.artifact_digest()));
+        assert_eq!(
+            subject.build_id().map(SelectorText::as_str),
+            Some(record.build_number().as_str())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn release_command_rejects_a_different_candidate_scenario_map() -> Result<(), Box<dyn Error>> {
+        let repository = release_fixture_with("pass", false, "signed_ci", |root| {
+            let source =
+                fs::read_to_string(root.join("eqm/contracts/scenario.release_fixture.toml"))?;
+            fs::write(
+                root.join("eqm/contracts/scenario.release_other.toml"),
+                source.replace("scenario.release_fixture", "scenario.release_other"),
+            )?;
+            Ok(())
+        })?;
+        let root = repository.path();
+        let authority = synthetic_release_authority(root)?;
+        let mut request = release_invocation("pass")?;
+        request.global.scenarios =
+            vec!["account.create.signup.otp#valid_code_advances=scenario.release_other@1".into()]
+                .into_boxed_slice();
+        let error =
+            execute_with_authority(request, root, "2026-08-08T12:00:00Z".parse()?, &authority)
+                .err()
+                .ok_or("candidate scenario substitution was admitted")?;
+        assert!(
+            matches!(
+                error.downcast_ref::<eqm_application::ProtectedPreparationError>(),
+                Some(eqm_application::ProtectedPreparationError::CandidateScopeMismatch)
+            ),
+            "{error}"
+        );
+        let failure = crate::failure::execution_failure(
+            crate::cli::CommandName::ReleaseCheck,
+            error.as_ref(),
+        );
+        assert_eq!(
+            failure.error.code,
+            eqm_protocol::CommandFailureCode::InvalidAuthority
+        );
+        assert_eq!(failure.error.exit_code, 7);
         Ok(())
     }
 

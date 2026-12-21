@@ -9,6 +9,7 @@ use eqm_domain::{
     DimensionId, FullRequirementId, PolicyId, ProfileId, RequirementScenarioBindings, Revision,
     ScenarioId, ScenarioRef, SymbolicValueId,
 };
+use eqm_engine::AuthorityOrigin;
 use std::error::Error;
 
 pub use eqm_application::query::{
@@ -20,12 +21,7 @@ pub fn selection_request(
     policy: Option<&str>,
     requested: &[String],
 ) -> Result<PolicySelectionRequest, Box<dyn Error>> {
-    let policy = policy.map(parse_policy).transpose()?;
-    let profiles = requested
-        .iter()
-        .map(|value| parse_profile(value))
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    Ok(PolicySelectionRequest::development(policy, profiles))
+    selection_request_for_origin(AuthorityOrigin::CandidateLocal, policy, requested)
 }
 
 /// Parses repeatable exact scope claims without semantic graph lookup.
@@ -34,7 +30,38 @@ pub fn selection_request_with_scopes(
     requested: &[String],
     scenarios: &[String],
 ) -> Result<PolicySelectionRequest, Box<dyn Error>> {
-    let input = selection_request(policy, requested)?;
+    with_scope_arguments(selection_request(policy, requested)?, scenarios)
+}
+
+/// Parses release claims for the independent protected authority operation.
+pub(super) fn release_selection_request(
+    policy: Option<&str>,
+    requested: &[String],
+    scenarios: &[String],
+) -> Result<PolicySelectionRequest, Box<dyn Error>> {
+    with_scope_arguments(
+        selection_request_for_origin(AuthorityOrigin::ProtectedBaseline, policy, requested)?,
+        scenarios,
+    )
+}
+
+fn selection_request_for_origin(
+    origin: AuthorityOrigin,
+    policy: Option<&str>,
+    requested: &[String],
+) -> Result<PolicySelectionRequest, Box<dyn Error>> {
+    let policy = policy.map(parse_policy).transpose()?;
+    let profiles = requested
+        .iter()
+        .map(|value| parse_profile(value))
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    Ok(PolicySelectionRequest::new(origin, policy, profiles))
+}
+
+fn with_scope_arguments(
+    input: PolicySelectionRequest,
+    scenarios: &[String],
+) -> Result<PolicySelectionRequest, Box<dyn Error>> {
     if scenarios.is_empty() {
         return Ok(input);
     }
