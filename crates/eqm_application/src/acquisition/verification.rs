@@ -162,6 +162,21 @@ impl PreparedVerificationPlan<'_> {
             self.offline,
         )
     }
+
+    /// Evaluates the complete selected policy using retained evidence after the
+    /// batch. Acquisition filters affect the selected runners and never shrink
+    /// this policy denominator.
+    pub fn evaluate_policy(
+        &self,
+        refreshed: &PreparedSession,
+    ) -> Result<crate::evaluation::StoredDevelopmentEvaluation, Box<dyn Error>> {
+        if refreshed.repository_root() != self.session.repository_root()
+            || refreshed.approval_workspace_digest()? != self.approval_workspace
+        {
+            return Err(AcquisitionError::Unauthorized.into());
+        }
+        crate::evaluation::evaluate_stored_development(refreshed, &self.scope)
+    }
 }
 
 /// Independent authority and cancellation for a prepared verification plan.
@@ -264,10 +279,13 @@ pub fn execute_verification_plan(
     let selected_profiles = prepared.profiles.as_slice();
     let approval_workspace = prepared.approval_workspace;
     let context_digest = prepared.context_digest;
-    if plan.is_empty() || cancellation.is_cancelled() {
+    if plan.is_empty() {
+        return Err(AcquisitionError::EmptySelection.into());
+    }
+    if cancellation.is_cancelled() {
         return Ok(VerificationExecution {
             publications: Vec::new(),
-            cancelled: cancellation.is_cancelled(),
+            cancelled: true,
         });
     }
     let host = host.ok_or(HostExecutionError::MissingAuthority)?;

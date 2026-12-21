@@ -129,7 +129,28 @@ and JSON output. The human heading identifies resolved and unresolved work or
 an empty selection. Before any worker starts, the preview checks the static
 native input boundaries and displays environment sources and secret provider
 references. An unresolved invocation has a reason and leaves the plan without
-an approval fingerprint.
+an approval fingerprint. An empty dry run is a valid preview. Executing an
+empty selection returns an error before any worker activity.
+
+Executing `verify` reports the exact invocation selection and the committed
+evidence digests under `schemas/v2/protocol/verification-result.schema.json`.
+Dry runs use the existing v1 report and preview. The `acquisition` object
+counts selected and published invocations and outcomes derived from the worker
+results. The separate `conformance`
+object evaluates retained evidence against the entire selected development
+policy, including each required target. The `--unit` and `--target` filters
+select workers and leave the policy denominator intact. A passing worker and
+a committed result can accompany a nonconformant policy when coverage or trust
+requirements remain unsatisfied.
+
+A completed execution returns exit 0 when the acquisition passes and the
+development policy evaluates as conformant or conditionally conformant.
+Blocking acquisition or policy results return exit 1. Insufficient local
+evidence trust reports exit 7. Execution errors, including an empty execution
+selection, return exit 5. If development policy evaluation becomes unavailable
+after publication, the v2 report retains the acquisition facts and reports
+`conformance.status` as `unavailable` with exit 5. Use the `conformance` result
+for the evaluated status and `release check` for a separate release decision.
 
 Reconciliation validates imported inventory claims against the exact adapter pin.
 Claims of completeness and document presence do not prove product facts or
@@ -163,7 +184,8 @@ On Unix, SIGINT, SIGTERM, or SIGHUP cancels an active `discover` or
 `verify` acquisition. The command waits for worker cleanup and reports
 `EQM-E0701` with exit 130. A cancelled verification includes the digests
 of evidence already committed under `.eqm/results` in both human and JSON
-output. Cancellation before publication admission leaves the result unpublished.
+output and reports development policy conformance as `not_evaluated`.
+Cancellation before publication admission leaves the result unpublished.
 
 Obligation references in `obligations`, `context`, `check`, `affected` and `matrix`
 use `eqm:v2:obligation:sha256:<hex>`. They identify the complete pre-evidence

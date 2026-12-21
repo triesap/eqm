@@ -5,14 +5,17 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest};
 use eqm_application::acquisition::{
-    LocalPlanApproval, VerificationExecutionRequest, VerificationScope, execute_verification_plan,
-    prepare_verification_plan,
+    LocalPlanApproval, PreparedVerificationPlan, VerificationExecutionRequest, VerificationScope,
+    execute_verification_plan, prepare_verification_plan,
 };
 use eqm_application::host_execution::{HostSecretProvider, LocalHostPolicy};
-use eqm_domain::{AttemptAggregate, UtcInstant};
+use eqm_domain::{AttemptAggregate, Diagnostic, DiagnosticCode, Severity, UtcInstant};
 use eqm_protocol::{
-    CommandIdentity, EvaluationModeDto, FacetStatusDto, InvocationContextDto, ReportEnvelope,
-    VerifyResultDto,
+    CanonicalSet, CommandIdentity, DiagnosticDto, EvaluationModeDto, InvocationContextDto,
+    ReportEnvelope, ToolVersionDto, VerificationSchemaV2, VerifyAcquisitionDto,
+    VerifyAttemptOutcomeDto, VerifyConformanceDto, VerifyConformanceStatusDto,
+    VerifyExecutionCommand, VerifyExecutionContextV2Dto, VerifyExecutionReportV2Dto,
+    VerifyExecutionResultV2Dto, VerifyResultDto, VerifyTargetConformanceDto, WireUint,
 };
 use eqm_runner::CancellationToken;
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,6 +91,7 @@ fn execute_authorized(
             offline,
         },
     )?;
+    let mut diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
     if dry_run {
         let preview = plan.preview()?;
         let exit_code = u8::from(!preview.unresolved.is_empty());
@@ -100,27 +104,35 @@ fn execute_authorized(
                 preview.unresolved.len()
             )
         };
-        let result = VerifyResultDto {
-            kind: CommandIdentity::Verify,
-            selection: plan.selections(),
-            evidence_results: BTreeSet::<String>::new(),
-            summary: BTreeMap::new(),
-            plan: Some(preview),
-        };
-        let mut report = render(
-            &session,
-            offline,
-            result,
-            exit_code,
-            evaluation::scope_diagnostics(plan.obligations())?,
+        let envelope = ReportEnvelope::new(
+            CommandIdentity::Verify,
+            Some(session.workspace_digest()),
+            context(offline, session.evaluation_time())?,
+            Some(VerifyResultDto {
+                kind: CommandIdentity::Verify,
+                selection: plan.selections(),
+                evidence_results: BTreeSet::<String>::new(),
+                summary: BTreeMap::new(),
+                plan: Some(preview),
+            }),
+            diagnostics.iter().map(DiagnosticDto::from_domain).collect(),
         )?;
-        report.payload.human = crate::renderer::bounded_human_json(
-            &report.payload.json,
+        let json = serde_json::from_slice(&envelope.to_json()?)?;
+        let human = crate::renderer::bounded_human_json(
+            &json,
             &heading,
             format,
             eqm_protocol::MAX_REPORT_JSON_BYTES,
         )?;
-        return Ok(report);
+        return Ok(CommandExecution {
+            payload: OutputPayload {
+                human,
+                json,
+                sarif: None,
+                markdown: None,
+            },
+            exit_code,
+        });
     }
     let acquired = execute_verification_plan(
         &plan,
@@ -133,92 +145,191 @@ fn execute_authorized(
             cancellation,
         },
     )?;
-    let mut results = BTreeSet::new();
-    let mut summary = BTreeMap::new();
-    let mut failed = false;
-    let mut trust_failed = false;
-    for publication in acquired.publications {
-        let status = if publication.insufficient_trust {
-            FacetStatusDto::Unknown
-        } else {
-            match publication.aggregate {
-                AttemptAggregate::Satisfied => FacetStatusDto::Satisfied,
-                AttemptAggregate::Failed => FacetStatusDto::Failed,
-                AttemptAggregate::Unstable => FacetStatusDto::Unstable,
-                AttemptAggregate::Missing => FacetStatusDto::Missing,
-                AttemptAggregate::Unknown => FacetStatusDto::Unknown,
-            }
+    let mut outcomes = BTreeMap::new();
+    for publication in &acquired.publications {
+        let outcome = match publication.aggregate {
+            AttemptAggregate::Satisfied => VerifyAttemptOutcomeDto::Passed,
+            AttemptAggregate::Failed => VerifyAttemptOutcomeDto::Failed,
+            AttemptAggregate::Unstable => VerifyAttemptOutcomeDto::Unstable,
+            AttemptAggregate::Missing => VerifyAttemptOutcomeDto::Missing,
+            AttemptAggregate::Unknown => VerifyAttemptOutcomeDto::Unknown,
         };
-        results.insert(publication.digest.to_string());
-        trust_failed |= publication.insufficient_trust;
-        failed |= status != FacetStatusDto::Satisfied;
-        *summary.entry(status).or_insert(0) += 1;
+        *outcomes.entry(outcome).or_insert(0) += 1;
     }
-    let result = VerifyResultDto {
-        kind: CommandIdentity::Verify,
-        selection: results
-            .iter()
-            .map(|digest| format!("evidence:{digest}"))
-            .collect(),
-        evidence_results: results,
-        summary,
-        plan: None,
-    };
-    let exit_code = if acquired.cancelled {
-        super::ACQUISITION_CANCELLED_EXIT
-    } else if trust_failed {
-        7
-    } else if failed {
-        1
+    let (conformance, evaluation_time) = if acquired.cancelled {
+        diagnostics.push(super::acquisition_cancelled()?);
+        (
+            VerifyConformanceDto {
+                status: VerifyConformanceStatusDto::NotEvaluated,
+                targets: BTreeMap::new(),
+            },
+            None,
+        )
     } else {
-        0
-    };
-    render(
-        &session,
-        offline,
-        result,
-        exit_code,
-        evaluation::scope_diagnostics(plan.obligations())?,
-    )
-}
-
-fn render(
-    session: &PreparedSession,
-    offline: bool,
-    result: VerifyResultDto<BTreeSet<String>, BTreeSet<String>>,
-    exit_code: u8,
-    mut scope_diagnostics: Vec<eqm_domain::Diagnostic>,
-) -> Result<CommandExecution, Box<dyn Error>> {
-    let mut human = match exit_code {
-        0 => "verification completed",
-        super::ACQUISITION_CANCELLED_EXIT => "verification cancelled",
-        _ => "verification found blocking evidence",
-    }
-    .to_owned();
-    if exit_code == super::ACQUISITION_CANCELLED_EXIT {
-        scope_diagnostics.push(super::acquisition_cancelled()?);
-        if !result.evidence_results.is_empty() {
-            human.push_str("\nCommitted evidence");
-            for digest in &result.evidence_results {
-                human.push('\n');
-                human.push_str(digest);
+        let assessment = evaluate_after_acquisition(&plan, &preparation, start);
+        match assessment {
+            Ok((conformance, time)) => (conformance, Some(time)),
+            Err(_) => {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::from_number(502).ok_or("diagnostic code")?,
+                    Severity::Error,
+                    "Development policy evaluation is unavailable after evidence publication.",
+                    None, Vec::new(),
+                    Some("Run check against the current workspace to diagnose the evaluation failure.".into()),
+                )?);
+                (
+                    VerifyConformanceDto {
+                        status: VerifyConformanceStatusDto::Unavailable,
+                        targets: BTreeMap::new(),
+                    },
+                    None,
+                )
             }
         }
+    };
+    let selection = plan.selections();
+    let acquisition_failed = acquired.publications.len() != selection.len()
+        || outcomes
+            .keys()
+            .any(|outcome| *outcome != VerifyAttemptOutcomeDto::Passed);
+    let trust_failed = acquired
+        .publications
+        .iter()
+        .any(|result| result.insufficient_trust);
+    let exit_code = if acquired.cancelled {
+        super::ACQUISITION_CANCELLED_EXIT
+    } else if conformance.status == VerifyConformanceStatusDto::Unavailable {
+        5
+    } else if trust_failed {
+        7
+    } else {
+        u8::from(
+            acquisition_failed
+                || !matches!(
+                    conformance.status,
+                    VerifyConformanceStatusDto::Conformant
+                        | VerifyConformanceStatusDto::ConditionallyConformant
+                ),
+        )
+    };
+    let report = VerifyExecutionReportV2Dto {
+        schema: VerificationSchemaV2,
+        tool_version: ToolVersionDto,
+        command: VerifyExecutionCommand::Verify,
+        workspace_digest: session.workspace_digest().to_string(),
+        context: VerifyExecutionContextV2Dto {
+            offline,
+            evaluated_at: evaluation_time,
+        },
+        result: VerifyExecutionResultV2Dto {
+            acquisition: VerifyAcquisitionDto {
+                selected: WireUint::new(u64::try_from(selection.len())?),
+                published: WireUint::new(u64::try_from(acquired.publications.len())?),
+                cancelled: acquired.cancelled,
+                outcomes: outcomes
+                    .into_iter()
+                    .map(|(outcome, count)| (outcome, WireUint::new(count)))
+                    .collect(),
+            },
+            selection: CanonicalSet::from_members(selection.into_iter().collect())?,
+            evidence_results: CanonicalSet::from_members(
+                acquired
+                    .publications
+                    .iter()
+                    .map(|publication| publication.digest.to_string())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            )?,
+            conformance,
+        },
+        diagnostics: diagnostics.iter().map(DiagnosticDto::from_domain).collect(),
+    };
+    render_execution(&report, exit_code)
+}
+
+fn evaluate_after_acquisition(
+    plan: &PreparedVerificationPlan<'_>,
+    preparation: &eqm_application::SessionRequest,
+    start: &Path,
+) -> Result<(VerifyConformanceDto, eqm_protocol::v2::CanonicalInstant), Box<dyn Error>> {
+    let time = eqm_application::host_evaluation_second()?;
+    let request = eqm_application::SessionRequest::new(preparation.config().cloned(), time);
+    let refreshed = eqm_application::session::prepare(&request, start)?;
+    Ok((
+        assess_conformance(plan, &refreshed)?,
+        eqm_protocol::v2::CanonicalInstant::new(time.to_string().parse()?),
+    ))
+}
+
+fn assess_conformance(
+    plan: &PreparedVerificationPlan<'_>,
+    session: &PreparedSession,
+) -> Result<VerifyConformanceDto, Box<dyn Error>> {
+    use VerifyTargetConformanceDto::{ConditionallyConformant, Conformant, Nonconformant};
+    use eqm_engine::TargetConformance;
+
+    let evaluated = plan.evaluate_policy(session)?;
+    let resolution = evaluated.conformance().resolution();
+    let mut targets = evaluated
+        .conformance()
+        .targets()
+        .iter()
+        .map(|(target, report)| {
+            let status = match report.status() {
+                TargetConformance::Conformant => Conformant,
+                TargetConformance::ConditionallyConformant => ConditionallyConformant,
+                TargetConformance::Nonconformant => Nonconformant,
+            };
+            (target.to_string(), status)
+        })
+        .collect::<BTreeMap<_, _>>();
+    if resolution.universe().coordinates().is_empty()
+        && targets.values().all(|status| *status != Nonconformant)
+    {
+        targets.clear();
     }
-    let envelope = ReportEnvelope::new(
-        CommandIdentity::Verify,
-        Some(session.workspace_digest()),
-        context(offline)?,
-        Some(result),
-        scope_diagnostics
-            .iter()
-            .map(eqm_protocol::DiagnosticDto::from_domain)
-            .collect(),
-    )?;
+    Ok(VerifyConformanceDto::evaluated(targets))
+}
+
+fn render_execution(
+    report: &VerifyExecutionReportV2Dto,
+    exit_code: u8,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    use VerifyConformanceStatusDto::*;
+    use std::fmt::Write as _;
+    let result = &report.result;
+    let acquisition = &result.acquisition;
+    let assessment = match result.conformance.status {
+        Conformant => "conformant",
+        ConditionallyConformant => "conditionally conformant",
+        Nonconformant => "nonconformant",
+        NotEvaluated => "not evaluated",
+        Unavailable => "unavailable",
+    };
+    let execution = if acquisition.cancelled {
+        "cancelled"
+    } else {
+        "completed"
+    };
+    let mut human = format!(
+        "Verification acquisition {execution}\nSelected invocations {}\nPublished results {}\nDevelopment policy conformance {assessment}",
+        acquisition.selected.get(),
+        acquisition.published.get()
+    );
+    for (outcome, count) in &acquisition.outcomes {
+        write!(human, "\n{outcome:?} {}", count.get())?;
+    }
+    if !result.evidence_results.is_empty() {
+        human.push_str("\nCommitted evidence");
+        for digest in result.evidence_results.iter() {
+            write!(human, "\n{digest}")?;
+        }
+    }
     Ok(CommandExecution {
         payload: OutputPayload {
             human,
-            json: serde_json::from_slice(&envelope.to_json()?)?,
+            json: serde_json::from_slice(&report.to_json()?)?,
             sarif: None,
             markdown: None,
         },
@@ -235,18 +346,17 @@ fn option<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
         .and_then(Option::as_deref)
 }
 
-fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    Ok(eqm_application::host_evaluation_second()?)
-}
-
-fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
+fn context(
+    offline: bool,
+    evaluated_at: UtcInstant,
+) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),
         None,
         None,
         offline,
-        evaluated_at()?,
+        evaluated_at,
     )?)
 }
 
@@ -254,6 +364,9 @@ fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>
 mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
+
+    type LegacyVerifyReport =
+        ReportEnvelope<VerifyResultDto<BTreeSet<String>, BTreeSet<String>>, (), ()>;
     use eqm_application::acquisition::{
         AcquisitionBackend, AcquisitionError, AcquisitionTerminal, dispatch_acquisition,
     };
@@ -441,6 +554,9 @@ mod tests {
         };
         let empty = execute(empty, repository.path())?;
         assert_eq!(empty.exit_code, 0);
+        let dry_bytes = serde_json::to_vec(&empty.payload.json)?;
+        LegacyVerifyReport::from_json(&dry_bytes)?;
+        assert!(VerifyExecutionReportV2Dto::from_json(&dry_bytes).is_err());
         assert_eq!(
             empty.payload.json["result"]["plan"]["invocations"],
             serde_json::json!([])
@@ -451,6 +567,17 @@ mod tests {
                 .payload
                 .human
                 .starts_with("Verification dry run\nNo invocations selected\n")
+        );
+        let ParseOutcome::Run(empty) = parse(["verify", "--unit", "account.create.signup.otp"])?
+        else {
+            return Err("unexpected help".into());
+        };
+        let error = execute(empty, repository.path())
+            .err()
+            .ok_or("empty verification executed")?;
+        assert_eq!(
+            error.downcast_ref::<AcquisitionError>(),
+            Some(&AcquisitionError::EmptySelection)
         );
 
         let ParseOutcome::Run(affected) = parse([
@@ -1260,6 +1387,159 @@ JSON
         all(target_os = "linux", target_arch = "x86_64")
     ))]
     #[test]
+    fn successful_workers_do_not_establish_complete_policy_conformance()
+    -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (minimum, attempt, passed, skipped, outcome) in [
+            (2, "passed", 1, 0, "passed"),
+            (1, "skipped", 0, 1, "missing"),
+        ] {
+            let repository = crate::test_support::example_repository()?;
+            let root = repository.path();
+            let policy_path = root.join("eqm/policies/consumer.critical_flow.toml");
+            let policy = fs::read_to_string(&policy_path)?
+                .replace(
+                    "minimum_trust = \"trusted_ci\"",
+                    "minimum_trust = \"untrusted_local\"",
+                )
+                .replace("minimum_count = 1", &format!("minimum_count = {minimum}"));
+            fs::write(policy_path, policy)?;
+            let observed = "2026-08-07T12:00:00Z";
+            let mut output = serde_json::json!({
+                "schema": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/test-result.schema.json",
+                "selector": {"kind":"test", "framework":"junit", "test_id":"signupIdentifierDefaultsToEmail", "suite":null},
+                "attempts": [{"number":1,"outcome":attempt,"started_at":observed,"finished_at":observed,"message":null}],
+                "counts":{"selected":1,"passed":passed,"failed":0,"skipped":skipped,"filtered":0,"quarantined":0},
+                "started_at":observed, "finished_at":observed, "attachments":[]
+            });
+            let script = b"#!/bin/sh\n/bin/cat fixture-result.json > \"$5\"\n";
+            let program = "apps/android/gradlew";
+            let fixture_output = root.join("apps/android/fixture-result.json");
+            fs::create_dir_all(root.join("apps/android"))?;
+            fs::write(root.join(program), script)?;
+            fs::set_permissions(root.join(program), fs::Permissions::from_mode(0o700))?;
+            initialize_fixture_git(root)?;
+            let host = fixture_host(root, "apps/android", "runner.android", program, script)?;
+            let args = [
+                "verify",
+                "--target",
+                "android",
+                "--format",
+                "json",
+                "--no-progress",
+            ];
+            let approval = fixture_approval(args, root, &host)?;
+            let acquire = || -> Result<CommandExecution, Box<dyn Error>> {
+                let ParseOutcome::Run(parsed) = parse(args)? else {
+                    return Err("unexpected help".into());
+                };
+                execute_with_host(parsed, root, Some(&host), Some(&approval), None)
+            };
+            fs::write(&fixture_output, serde_json::to_vec(&output)?)?;
+            let execution = acquire()?;
+            let checked_report = VerifyExecutionReportV2Dto::from_json(&serde_json::to_vec(
+                &execution.payload.json,
+            )?)?;
+            assert!(LegacyVerifyReport::from_json(&checked_report.to_json()?).is_err());
+            let mut no_clock = execution.payload.json.clone();
+            no_clock["context"]
+                .as_object_mut()
+                .ok_or("verification context")?
+                .remove("evaluated_at");
+            assert!(
+                VerifyExecutionReportV2Dto::from_json(&serde_json::to_vec(&no_clock)?).is_err()
+            );
+            let result = &execution.payload.json["result"];
+            assert_eq!(execution.exit_code, 1, "{result}");
+            assert_eq!(result["acquisition"]["selected"], 1);
+            assert_eq!(result["acquisition"]["published"], 1);
+            assert_eq!(result["acquisition"]["outcomes"][outcome], 1);
+            assert_eq!(result["conformance"]["status"], "nonconformant");
+            assert_eq!(result["conformance"]["targets"]["android"], "nonconformant");
+            assert_eq!(result["conformance"]["targets"]["ios"], "nonconformant");
+            assert!(
+                execution
+                    .payload
+                    .human
+                    .contains("conformance nonconformant")
+            );
+            let digest = &result["evidence_results"][0];
+            let ParseOutcome::Run(check) = parse([
+                "check",
+                "--target",
+                "android",
+                "--unit",
+                "account.create.signup.identifier",
+            ])?
+            else {
+                return Err("unexpected help".into());
+            };
+            let checked = super::super::check::execute(check, root)?;
+            let findings = checked.payload.json["result"]["findings"]
+                .as_array()
+                .ok_or("check findings")?;
+            assert!(
+                findings.iter().any(|finding| {
+                    finding["evidence"] == *digest && finding["status"] == "missing"
+                }),
+                "{}",
+                checked.payload.json
+            );
+
+            if minimum == 2 {
+                let original = checked_report
+                    .result
+                    .evidence_results
+                    .first()
+                    .ok_or("published digest")?;
+                let hex = original.strip_prefix("sha256:").ok_or("digest domain")?;
+                let published = root.join(".eqm/results").join(format!("{hex}.json"));
+                let parked = root.join(".eqm/parked-fixture.json");
+                fs::rename(&published, &parked)?;
+                output["attempts"][0]["message"] = serde_json::json!("second result");
+                fs::write(&fixture_output, serde_json::to_vec(&output)?)?;
+                let unavailable = acquire()?;
+                assert_eq!(unavailable.exit_code, 5);
+                let recovered = VerifyExecutionReportV2Dto::from_json(&serde_json::to_vec(
+                    &unavailable.payload.json,
+                )?)?;
+                assert_eq!(
+                    recovered.result.conformance.status,
+                    VerifyConformanceStatusDto::Unavailable
+                );
+                assert_eq!(recovered.result.acquisition.published.get(), 1);
+                let new_digest = recovered
+                    .result
+                    .evidence_results
+                    .first()
+                    .ok_or("second digest")?;
+                assert_ne!(new_digest, original);
+                eqm_runner::validate_published_result(root, new_digest.parse()?)?;
+                assert!(unavailable.payload.human.contains(new_digest));
+                fs::rename(parked, published)?;
+            }
+
+            output["selector"]["test_id"] = serde_json::json!("different_test");
+            fs::write(&fixture_output, serde_json::to_vec(&output)?)?;
+            let count = fs::read_dir(root.join(".eqm/results"))?.count();
+            let omitted = acquire()
+                .err()
+                .ok_or("different test received evidence credit")?;
+            assert_eq!(
+                omitted.downcast_ref::<TestResultReadError>(),
+                Some(&TestResultReadError::SelectorMismatch)
+            );
+            assert_eq!(fs::read_dir(root.join(".eqm/results"))?.count(), count);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
     fn fake_runner_writes_one_valid_immutable_result() -> Result<(), Box<dyn Error>> {
         use eqm_application::storage::sqlite::{
             CampaignHistoryError, IndexRebuildError, IndexRebuildLimits, StoreEvidenceIndex,
@@ -1646,6 +1926,18 @@ JSON
             execution.exit_code,
             super::super::ACQUISITION_CANCELLED_EXIT
         );
+        let cancelled_report =
+            VerifyExecutionReportV2Dto::from_json(&serde_json::to_vec(&execution.payload.json)?)?;
+        assert!(LegacyVerifyReport::from_json(&cancelled_report.to_json()?).is_err());
+        let mut null_clock = execution.payload.json.clone();
+        null_clock["context"]["evaluated_at"] = serde_json::Value::Null;
+        assert!(VerifyExecutionReportV2Dto::from_json(&serde_json::to_vec(&null_clock)?).is_err());
+        let mut claimed_target = execution.payload.json.clone();
+        claimed_target["result"]["conformance"]["targets"]["android"] =
+            serde_json::json!("conformant");
+        assert!(
+            VerifyExecutionReportV2Dto::from_json(&serde_json::to_vec(&claimed_target)?).is_err()
+        );
         assert_eq!(fs::read_to_string(&launch_order)?, "android\nios\n");
         let results = fs::read_dir(root.join(".eqm/results"))?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(results.len(), 1);
@@ -1691,8 +1983,12 @@ JSON
         fs::rename(parked_result, results[0].path())?;
         drop(index);
         assert_eq!(
-            execution.payload.json["result"]["summary"],
-            serde_json::json!({"unknown": 1})
+            execution.payload.json["result"]["acquisition"],
+            serde_json::json!({"selected": 2, "published": 1, "cancelled": true, "outcomes": {"passed": 1}})
+        );
+        assert_eq!(
+            execution.payload.json["result"]["conformance"]["status"],
+            "not_evaluated"
         );
         fs::remove_file(hold)?;
         fs::remove_file(root.join("apps/second-started"))?;

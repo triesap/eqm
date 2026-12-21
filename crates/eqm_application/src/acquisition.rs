@@ -653,6 +653,8 @@ impl AcquisitionReceipt {
 /// Acquisition could not be performed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AcquisitionError {
+    /// An executing verification request selected no worker invocations.
+    EmptySelection,
     /// No executor was configured.
     MissingExecutor,
     /// The request was not authorized for execution.
@@ -666,6 +668,7 @@ pub enum AcquisitionError {
 impl Display for AcquisitionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let message = match self {
+            Self::EmptySelection => "verify selected no executable invocations",
             Self::MissingExecutor => "acquisition executor is not configured",
             Self::Unauthorized => "acquisition is not authorized",
             Self::Failed => "acquisition execution failed",

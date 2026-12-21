@@ -457,7 +457,10 @@ S149 qualified the complete human and JSON verification dry-run plan. See the
 S150 qualified application-owned verification through the bounded, independently
 authorized acquisition path. See the [S150 report](reports/S150.md).
 
-There are 150 numbered local acceptances. S151–S211 remain (61 steps). The owner approved the two real product
+S151 qualified separate verification acquisition and complete development policy
+results. See the [S151 report](reports/S151.md).
+
+There are 151 numbered local acceptances. S152–S211 remain (60 steps). The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

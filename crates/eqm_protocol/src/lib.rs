@@ -71,6 +71,7 @@ pub use report::{
     SeverityDto, SourceLocationDto, SourcePositionDto, ToolVersionDto,
 };
 pub use results::*;
+mod verification_v2;
 pub use sarif::{
     SARIF_SCHEMA, SarifArtifactLocationDto, SarifDriverDto, SarifLocationDto, SarifLogDto,
     SarifMessageDto, SarifPhysicalLocationDto, SarifRegionDto, SarifResultDto, SarifRuleDto,
@@ -82,5 +83,7 @@ pub use schema::{
     DIAGNOSTIC_SCHEMA, EVIDENCE_RESULT_SCHEMA, EVIDENCE_RESULT_SCHEMA_V2, INVENTORY_SCHEMA,
     INVENTORY_SCHEMA_V2, PROTOCOL_SCHEMAS, RELEASE_RECORD_SCHEMA, RESULT_SCHEMA, RESULT_SCHEMA_V2,
     RUNTIME_FACTS_SCHEMA, RUNTIME_FACTS_SCHEMA_V2, SEMANTIC_GRAPH_SCHEMA_V2,
-    SUBJECT_MANIFEST_SCHEMA_V2, TEST_RESULT_SCHEMA, V2_PROTOCOL_SCHEMAS, protocol_schemas,
+    SUBJECT_MANIFEST_SCHEMA_V2, TEST_RESULT_SCHEMA, V2_PROTOCOL_SCHEMAS,
+    VERIFICATION_RESULT_SCHEMA_V2, protocol_schemas,
 };
+pub use verification_v2::*;

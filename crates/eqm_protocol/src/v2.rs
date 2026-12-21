@@ -2325,6 +2325,10 @@ mod tests {
                 eqm_domain::SchemaKind::ComparisonContext,
             ),
             (crate::RESULT_SCHEMA_V2, eqm_domain::SchemaKind::Result),
+            (
+                crate::VERIFICATION_RESULT_SCHEMA_V2,
+                eqm_domain::SchemaKind::VerificationResult,
+            ),
         ];
         assert_eq!(identities.len(), crate::V2_PROTOCOL_SCHEMAS.len());
         for (uri, kind) in identities {

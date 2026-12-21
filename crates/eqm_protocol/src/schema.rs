@@ -25,6 +25,9 @@ pub const ADAPTER_RESPONSE_SCHEMA: SchemaUri = SchemaUri::new(SchemaKind::Adapte
 
 /// Explicit v2 complete obligation-query result envelope.
 pub const RESULT_SCHEMA_V2: SchemaUri = SchemaUri::versioned(SchemaKind::Result, SchemaVersion::V2);
+/// Explicit v2 post-acquisition verification report.
+pub const VERIFICATION_RESULT_SCHEMA_V2: SchemaUri =
+    SchemaUri::versioned(SchemaKind::VerificationResult, SchemaVersion::V2);
 
 /// Explicit v2 evidence-result schema.
 pub const EVIDENCE_RESULT_SCHEMA_V2: SchemaUri =
@@ -72,7 +75,7 @@ pub const PROTOCOL_SCHEMAS: [SchemaUri; 10] = [
 /// adds the explicit subject-manifest family; DEV-014 P03-R3 registers the
 /// typed semantic-graph and comparison-context families once their real member
 /// schemas replace the placeholders.
-pub const V2_PROTOCOL_SCHEMAS: [SchemaUri; 9] = [
+pub const V2_PROTOCOL_SCHEMAS: [SchemaUri; 10] = [
     ADAPTER_REQUEST_SCHEMA_V2,
     ADAPTER_RESPONSE_SCHEMA_V2,
     COMPARISON_CONTEXT_SCHEMA_V2,
@@ -82,6 +85,7 @@ pub const V2_PROTOCOL_SCHEMAS: [SchemaUri; 9] = [
     RUNTIME_FACTS_SCHEMA_V2,
     SEMANTIC_GRAPH_SCHEMA_V2,
     SUBJECT_MANIFEST_SCHEMA_V2,
+    VERIFICATION_RESULT_SCHEMA_V2,
 ];
 
 /// Returns the protocol schema inventory for an explicit version.

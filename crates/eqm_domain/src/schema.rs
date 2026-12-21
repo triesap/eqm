@@ -132,11 +132,13 @@ pub enum SchemaKind {
     AdapterRequest,
     /// Adapter response.
     AdapterResponse,
+    /// Explicit post-acquisition verification report (v2).
+    VerificationResult,
 }
 
 impl SchemaKind {
     /// Every accepted kind in stable lexical-identity order.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::AdapterRequest,
         Self::AdapterResponse,
         Self::Attestation,
@@ -163,6 +165,7 @@ impl SchemaKind {
         Self::SubjectManifest,
         Self::Surface,
         Self::TestResult,
+        Self::VerificationResult,
         Self::Waiver,
         Self::Workspace,
     ];
@@ -199,6 +202,7 @@ impl SchemaKind {
             Self::Attestation => "attestation",
             Self::AdapterRequest => "adapter-request",
             Self::AdapterResponse => "adapter-response",
+            Self::VerificationResult => "verification-result",
         }
     }
 
@@ -233,6 +237,7 @@ impl SchemaKind {
             | Self::ReleaseRecord
             | Self::Attestation
             | Self::AdapterRequest
+            | Self::VerificationResult
             | Self::AdapterResponse => SchemaGroup::Protocol,
         }
     }
