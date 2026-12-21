@@ -461,10 +461,8 @@ pub fn prepare_release_matrix(
                 {
                     continue;
                 }
-                for exposure in binding.exposures() {
-                    let surface = UnitId::new(exposure.surface().as_str())
-                        .map_err(|_| MatrixError::UnresolvedRequirement)?;
-                    units.insert(surface);
+                if !binding.exposures().is_empty() {
+                    units.insert(binding.unit().clone());
                 }
             }
             units

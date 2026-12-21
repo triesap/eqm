@@ -93,9 +93,17 @@ unknown with a diagnostic.
 
 `matrix exposure` and `matrix release` accept `--release-record PATH` to name
 the exact release subject, using the same protected checks as `release check`.
-Exposure reports verified runtime comparisons by surface. The release row
-reports the exact target-wide verdict. Unavailable subjects or verification
-leave the corresponding cells unknown.
+Exposure rows aggregate the verified comparisons for each binding unit. The
+release row reports the target-wide verdict before display filters. The
+protected binding declarations supply the expectations. A surface declaration
+without a route compares `(surface, "availability", "enabled")`. A route
+declaration compares `(surface, "route", exact_route)`. Required means an
+explicit Boolean true. Prohibited means an explicit Boolean false.
+
+The runtime observation must match the candidate and selected profiles, be
+current, and have independent signed CI verification. Missing facts, unresolved
+applicability, and unavailable or insufficient evidence yield unknown
+(`EQM-E0502`). A verified Boolean contradiction uses `EQM-E0503`.
 
 `obligations` supports human and JSON output. It lists required coordinates as
 `pending`, with every unresolved reason retained as `unknown` or justified

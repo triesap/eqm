@@ -11,6 +11,11 @@ mod inputs;
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
+pub(crate) use inputs::{checked_runtime_v1, checked_runtime_v2};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 pub(crate) mod provenance;
 mod signer;
 mod sigstore;

@@ -104,7 +104,7 @@ pub(super) fn execute_with_authority(
             target.as_ref(),
         )?
     };
-    let diagnostics = match (&assessed, &development) {
+    let mut diagnostics = match (&assessed, &development) {
         (Some(assessment), _)
             if protected.is_none()
                 && !matrix
@@ -124,6 +124,9 @@ pub(super) fn execute_with_authority(
         (None, Some((scope, _))) => evaluation::scope_diagnostics(scope.derivation())?,
         _ => Vec::new(),
     };
+    if let Some(assessment) = &assessed {
+        diagnostics.extend(assessment.matrix_exposure_diagnostics(&matrix)?);
+    }
     let DevelopmentMatrixView {
         result,
         diagnostics,

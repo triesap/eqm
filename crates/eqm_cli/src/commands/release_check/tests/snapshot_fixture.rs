@@ -35,7 +35,7 @@ use eqm_protocol::{
     CheckedSubjectManifestV2, CountsV2Dto, EVIDENCE_RESULT_SCHEMA_V2, EvidenceAdmissionContext,
     EvidencePayloadV2Dto, EvidenceResultV2Dto, EvidenceSubjectV2Dto, ExecutionPayloadV2Dto,
     ExpectedSubjectAxis, ExpectedSubjectConfiguration, ExpectedSubjectContext, ProfileValueV2Dto,
-    SUBJECT_MANIFEST_SCHEMA_V2, ScopeSubjectV2Dto, SubjectMatchMode, WireUint,
+    RuntimeFactsDto, SUBJECT_MANIFEST_SCHEMA_V2, ScopeSubjectV2Dto, SubjectMatchMode, WireUint,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,6 +104,10 @@ impl SnapshotFixture {
         if target_configuration.as_digest() != seed.subject.target_configuration_digest() {
             return Err("fixture subject differs from the canonical target configuration".into());
         }
+        let runtime = RuntimeFactsDto::from_exact_json(&seed.runtime_bytes)?;
+        let runtime_current = (runtime.observed_at.parse::<UtcInstant>()?
+            ..runtime.expires_at.parse::<UtcInstant>()?)
+            .contains(&seed.now);
         let store = initialize_store_roots(StoreLocation::Development {
             repository: seed.root,
         })?;
@@ -167,6 +171,9 @@ impl SnapshotFixture {
         let mut receipts = BTreeMap::new();
         for (key, bindings) in &fixture.required {
             for binding in bindings {
+                if !runtime_current && matches!(binding.object, VerificationObject::Runtime(_)) {
+                    continue;
+                }
                 let (request, report) =
                     fixture.check(prepared, identities, verifier, key, binding)?;
                 let receipt = index.commit_checked_verification(&request, &report)?;

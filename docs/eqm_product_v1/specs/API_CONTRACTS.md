@@ -74,6 +74,18 @@ matching; full-coordinate eligibility and authentication remain separate.
 
 ## Decision and query content
 
+For exact release exposure (S167), the protected candidate's binding
+declarations and selected applicability determine the full comparison scope.
+An unqualified surface maps to the Boolean runtime fact
+`(surface, "availability", "enabled")`. A route-qualified declaration maps to
+`(surface, "route", exact_route)`. Required and prohibited declarations demand
+explicit true and false observations respectively. Declared routes compare
+separately and aggregate by binding unit for presentation. Missing or non-Boolean
+facts, unknown applicability, and unverified, expired or foreign observations
+remain unknown. Conflicting protected intent for the same fact remains unknown
+for every declaring unit. A current verified Boolean contradiction is a mismatch.
+Presentation filters leave the target-wide comparison and decision intact.
+
 S061 strengthens `CoverageExpectation` to include the full primary subject and
 runtime-facts reference. `evaluate_complete_evidence_coverage` and application
 `match_admitted_evidence` consume explicit complete obligation/identity, frozen

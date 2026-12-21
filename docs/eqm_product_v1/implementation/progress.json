@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S167",
+ "next_step": "S168",
  "implementation": "in_progress",
- "local_verification": "S166 accepted. Native macOS arm64 complete protected release snapshots, replay, waiver projection, and grouped supporting records passed owning and standard gates and independent review. 166 numbered steps accepted.",
+ "local_verification": "S167 accepted. Native macOS arm64 exact protected release exposure, fact matching, and matrix projections passed owning and standard gates and independent review. 167 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3106,7 +3106,7 @@
   {
    "id": "S166",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "167ce4b25ef581f0634c3e7c2227f4d5d8ed1332",
    "report": "implementation/reports/S166.md",
    "verification": ["release and record-backed matrix consume the same complete frozen typed participant decision", "verified direct passes cannot replace missing provider or scenario evidence, a failed manual review blocks, and only exact contributing waivers are emitted", "exact selected supporting bytes bind current and replayed decisions and preserve provider-only depender and distinct peer scope", "native owning and full standard, package structure and independent source and evidence review passed"],
    "baseline_exceptions": [],
@@ -3114,11 +3114,12 @@
   },
   {
    "id": "S167",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S167.md",
+   "verification": ["protected binding applicability supplies the candidate exposure denominator", "current independently verified v1 or v2 runtime facts compare at exact surface and route coordinates", "binding units retain mismatch and unknown reasons without weakening the target gate", "native owning and full standard, package structure and independent source and evidence review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S168",
@@ -3796,7 +3797,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S166 accepted. S167 pending.",
+ "planning_status": "DEV-037 product scope approved. S167 accepted. S168 next.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3930,10 +3931,10 @@
    "first_step": "S165",
    "last_step": "S178",
    "status": "in_progress",
-   "completed_steps": 2,
+   "completed_steps": 3,
    "total_steps": 14,
-   "accepted_steps": 2,
-   "next_step": "S167"
+   "accepted_steps": 3,
+   "next_step": "S168"
   },
   {
    "id": "EQM-P13",

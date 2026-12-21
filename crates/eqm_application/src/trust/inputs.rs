@@ -16,7 +16,7 @@ use eqm_protocol::{
 };
 use eqm_runner::InventoryObservation;
 
-fn checked_runtime_v1(
+pub(crate) fn checked_runtime_v1(
     bytes: &[u8],
     subject: &EvidenceSubject,
     digest: Sha256Digest,
@@ -31,13 +31,17 @@ fn checked_runtime_v1(
     Ok(record)
 }
 
-fn matches_runtime_v2(
-    record: &RuntimeFactsV2Dto,
+pub(crate) fn checked_runtime_v2(
+    record: RuntimeFactsV2Dto,
     subject: &EvidenceSubject,
     digest: Sha256Digest,
-) -> bool {
-    record.facts_digest == digest.to_string()
-        && EvidenceSubjectV2Dto::try_from(subject).is_ok_and(|expected| record.subject == expected)
+) -> Result<RuntimeFactsDto, VerificationError> {
+    if record.facts_digest != digest.to_string()
+        || !EvidenceSubjectV2Dto::try_from(subject).is_ok_and(|expected| record.subject == expected)
+    {
+        return Err(VerificationError::InvalidRequest);
+    }
+    runtime_projection(record, subject)
 }
 
 fn runtime_projection(
@@ -175,10 +179,7 @@ impl<'a> VerificationRequest<'a> {
         };
         let subject = &binding.subject;
         let mut runtime = if let Ok(runtime) = RuntimeFactsV2Dto::from_json(originals.payload) {
-            if !matches_runtime_v2(&runtime, subject, digest) {
-                return Err(VerificationError::InvalidRequest);
-            }
-            runtime_projection(runtime, subject)?
+            checked_runtime_v2(runtime, subject, digest)?
         } else {
             checked_runtime_v1(originals.payload, subject, digest)?
         };

@@ -100,7 +100,8 @@ pub fn project_development_matrix(
         let code = eqm_domain::DiagnosticCode::from_number(502).ok_or("diagnostic code")?;
         let mut reasons = BTreeSet::new();
         for cell in &mut matrix.cells {
-            if cell.value.status != MatrixStatus::Unknown {
+            if cell.value.status != MatrixStatus::Unknown || cell.value.diagnostics.contains(&code)
+            {
                 continue;
             }
             let reason = if kind == MatrixKind::Equivalence {

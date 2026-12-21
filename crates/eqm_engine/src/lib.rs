@@ -80,7 +80,7 @@ pub use equivalence::{
 pub use expand::{FragmentDigestMap, expand_fragments};
 pub use exposure::{
     ConformanceFact, ExpectedExposure, ExposureComparison, ExposureFacts, ExposureReconciliation,
-    ObservedExposure, reconcile_exposure,
+    ObservedExposure, compare_exposure, reconcile_exposure,
 };
 pub use finalized::FinalizedWorkspaceGraph;
 pub use freshness::{

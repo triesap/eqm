@@ -100,8 +100,16 @@ pub fn diagnostic_registry() -> Result<Vec<DiagnosticDescriptor>, DiagnosticBuil
             severity: Severity::Warning,
             title: "matrix assessment is unavailable",
             authority: "docs/cli.md",
-            explanation: "The matrix lacks an independently checked comparison or exact release assessment for the displayed scope.",
+            explanation: "The displayed scope lacks an independently checked comparison or exact release assessment.",
             remediation: "Provide the exact subject and current independently verified inputs for the selected assessment.",
+        },
+        DiagnosticDescriptor {
+            code: code(503)?,
+            severity: Severity::Error,
+            title: "release runtime exposure differs from authored intent",
+            authority: "docs/cli.md",
+            explanation: "An exact verified runtime Boolean contradicts an applicable protected exposure declaration.",
+            remediation: "Review the named exposure in the deployed artifact and its approved configuration.",
         },
         DiagnosticDescriptor {
             code: code(700)?,
@@ -144,7 +152,7 @@ mod tests {
         let registry = diagnostic_registry()?;
         validate_diagnostic_registry(&registry)?;
         let emitted = [
-            1, 100, 200, 300, 301, 302, 303, 304, 305, 500, 501, 502, 700, 701,
+            1, 100, 200, 300, 301, 302, 303, 304, 305, 500, 501, 502, 503, 700, 701,
         ]
         .into_iter()
         .map(|number| DiagnosticCode::from_number(number).ok_or("invalid emitted code"))

@@ -9,9 +9,12 @@ use crate::session::{PreparedSession, SessionRequest, prepare};
 use eqm_application::AuthorityError;
 use eqm_application::evaluation::local_acquisition_profiles;
 use eqm_application::release::prepare_release_candidate;
+use eqm_domain::{
+    Diagnostic, DiagnosticCode, ReleaseRecord, RepoPath, Severity, Sha256Digest, TargetId, UnitId,
+    UtcInstant,
+};
 #[cfg(test)]
-use eqm_domain::{DurationMillis, EvidenceScopeSubject, EvidenceSubject, SelectorText};
-use eqm_domain::{ReleaseRecord, RepoPath, Sha256Digest, TargetId, TrustLevel, UtcInstant};
+use eqm_domain::{DurationMillis, EvidenceScopeSubject, EvidenceSubject, SelectorText, TrustLevel};
 use eqm_engine::{
     FacetStatus, ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus, ReleaseSubject,
     TargetConformance, evaluate_release_gate,
@@ -20,7 +23,7 @@ use eqm_engine::{
 use eqm_engine::{ScopeSubject, VerificationBinding, VerificationObject};
 use eqm_protocol::{
     CommandIdentity, EvaluationModeDto, InvocationContextDto, ReleaseCheckResultDto,
-    ReleaseRecordDto, ReportEnvelope, RuntimeFactDto, RuntimeFactsDto,
+    ReleaseRecordDto, ReportEnvelope,
 };
 #[cfg(test)]
 use eqm_protocol::{EvidencePayloadDto, EvidenceResultDto};
@@ -70,8 +73,52 @@ struct ReleaseOutcome {
     conformance: Option<TargetConformance>,
     exposure: &'static str,
     waivers: BTreeSet<eqm_domain::WaiverId>,
-    runtime: BTreeMap<String, ReleaseCheck>,
+    runtime: BTreeMap<UnitId, ReleaseCheck>,
+    exposure_diagnostics: ExposureDiagnostics,
     unavailability: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct ExposureDiagnostics {
+    groups: BTreeMap<Option<UnitId>, ExposureDiagnosticGroup>,
+    all_codes: BTreeSet<DiagnosticCode>,
+}
+
+#[derive(Default)]
+struct ExposureDiagnosticGroup {
+    findings: Vec<Diagnostic>,
+    codes: BTreeSet<DiagnosticCode>,
+}
+
+impl ExposureDiagnostics {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn insert(&mut self, unit: Option<UnitId>, finding: Diagnostic) {
+        let group = self.groups.entry(unit).or_default();
+        group.codes.insert(finding.code());
+        self.all_codes.insert(finding.code());
+        group.findings.push(finding);
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Diagnostic> {
+        self.groups.values().flat_map(|group| &group.findings)
+    }
+
+    fn extend_codes(&self, row: &eqm_engine::MatrixAxisKey, codes: &mut BTreeSet<DiagnosticCode>) {
+        match row {
+            eqm_engine::MatrixAxisKey::ReleaseGate => codes.extend(&self.all_codes),
+            eqm_engine::MatrixAxisKey::Unit(unit) => {
+                for key in [None, Some(unit.clone())] {
+                    if let Some(group) = self.groups.get(&key) {
+                        codes.extend(&group.codes);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl ReleaseAssessment {
@@ -92,6 +139,7 @@ impl ReleaseAssessment {
                 exposure,
                 waivers: BTreeSet::new(),
                 runtime: BTreeMap::new(),
+                exposure_diagnostics: ExposureDiagnostics::default(),
                 unavailability: Some(reason),
             },
         }
@@ -105,6 +153,33 @@ impl ReleaseAssessment {
         self.outcome
             .unavailability
             .unwrap_or("The exact release assessment lacks required verified input for this cell.")
+    }
+
+    pub(super) fn matrix_exposure_diagnostics(
+        &self,
+        matrix: &eqm_engine::Matrix,
+    ) -> Result<Vec<Diagnostic>, Box<dyn Error>> {
+        let rows: BTreeSet<_> = matrix
+            .cells
+            .iter()
+            .filter(|cell| self.describes_column(&cell.column))
+            .map(|cell| &cell.row)
+            .collect();
+        let diagnostics = &self.outcome.exposure_diagnostics;
+        if rows.contains(&eqm_engine::MatrixAxisKey::ReleaseGate) {
+            return limit_exposure_diagnostics(diagnostics.all());
+        }
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let units = rows.into_iter().filter_map(|row| match row {
+            eqm_engine::MatrixAxisKey::Unit(unit) => Some(Some(unit.clone())),
+            _ => None,
+        });
+        let groups = std::iter::once(None)
+            .chain(units)
+            .filter_map(|key| diagnostics.groups.get(&key));
+        limit_exposure_diagnostics(groups.flat_map(|group| &group.findings))
     }
 
     pub(super) fn protected_projection(
@@ -170,7 +245,7 @@ pub(super) fn project_release_assessment(
                     ReleaseGateStatus::Fail => MatrixStatus::Fail,
                     ReleaseGateStatus::Unknown => MatrixStatus::Unknown,
                 },
-                MatrixAxisKey::Unit(unit) => match assessment.outcome.runtime.get(unit.as_str()) {
+                MatrixAxisKey::Unit(unit) => match assessment.outcome.runtime.get(unit) {
                     Some(ReleaseCheck::Match) => MatrixStatus::Pass,
                     Some(ReleaseCheck::Waived) => MatrixStatus::Conditional,
                     Some(ReleaseCheck::Mismatch) => MatrixStatus::Fail,
@@ -178,6 +253,10 @@ pub(super) fn project_release_assessment(
                 },
                 _ => return Err(MatrixError::UnsupportedResolutionKind),
             };
+            assessment
+                .outcome
+                .exposure_diagnostics
+                .extend_codes(&cell.row, &mut cell.value.diagnostics);
         }
     }
     Ok(matrix)
@@ -216,18 +295,10 @@ pub(super) fn assess_release(
     ))]
     {
         if let Some(snapshot) = authority.evaluate_snapshot(&candidate, &prepared, &identities)? {
-            if !snapshot.matches(&candidate, &identities) {
-                return Err(eqm_application::ProtectedPreparationError::CandidateMismatch.into());
-            }
+            let exposure = candidate.evaluate_exposure(&prepared, &identities, &snapshot)?;
             let profiles = local_acquisition_profiles(prepared.selection())?;
             let (record_dto, record, _) = candidate.into_record();
-            let outcome = project_snapshot(
-                session,
-                &record,
-                &snapshot,
-                &profiles,
-                authority.expected_runtime_facts(),
-            )?;
+            let outcome = project_snapshot(session, &record, &snapshot, &profiles, exposure)?;
             return Ok(ReleaseAssessment {
                 record: record_dto,
                 subject: record,
@@ -257,7 +328,7 @@ fn project_snapshot(
     record: &ReleaseRecord,
     snapshot: &eqm_application::release::ReleaseSnapshot,
     profiles: &[eqm_protocol::ProfileValueDto],
-    expected_runtime: Option<&[RuntimeFactDto]>,
+    assessment: eqm_application::release::ReleaseExposure,
 ) -> Result<ReleaseOutcome, Box<dyn Error>> {
     let participants = snapshot.conformance();
     let participant = participants
@@ -290,14 +361,11 @@ fn project_snapshot(
     let (now, trust) = participants
         .evaluation_context()
         .ok_or("frozen release context required")?;
-    let runtime = snapshot.runtime().filter(|value| {
-        value.target == record.target().as_str() && value.profile_values == profiles
-    });
-    let comparisons = runtime.zip(expected_runtime);
-    let exposure = comparisons.map_or(ReleaseCheck::Unknown, |(value, expected)| {
-        compare_runtime_exposure(value, expected)
-    });
-    let current = snapshot.current_source() && record.released_at() <= now && runtime.is_some();
+    let runtime = snapshot
+        .runtime()
+        .filter(|_| assessment.runtime_matches_context());
+    let exposure = assessment.status();
+    let current = record.released_at() <= now && runtime.is_some();
     let waivers = participant.waivers().clone();
     let release_subject = ReleaseSubject::from(record);
     let expected_context = ReleaseContext {
@@ -329,22 +397,13 @@ fn project_snapshot(
         waivers: waivers.clone(),
         empty_scope_authorized: false,
     });
-    let unavailability = if !current || snapshot.runtime_trust() != Some(TrustLevel::SignedCi) {
-        Some(
-            "Current, independently verified runtime facts for the exact release context are unavailable.",
-        )
-    } else if comparisons.is_none_or(|(_, expected)| expected.is_empty()) {
-        Some("The independently approved runtime expectation is unavailable.")
-    } else if exposure == ReleaseCheck::Unknown {
-        Some("A required runtime fact is absent from the checked observation.")
-    } else {
-        None
-    };
-    let runtime = comparisons
-        .filter(|_| current && snapshot.runtime_trust() == Some(TrustLevel::SignedCi))
-        .map_or_else(BTreeMap::new, |(value, expected)| {
-            compare_runtime_exposure_by_surface(value, expected)
-        });
+    let unavailability = assessment
+        .findings()
+        .iter()
+        .find(|finding| !finding.reason.is_mismatch())
+        .map(|finding| finding.reason.message());
+    let runtime = assessment.unit_statuses().clone();
+    let exposure_diagnostics = exposure_diagnostics(assessment.findings())?;
     Ok(ReleaseOutcome {
         conformance: Some(conformance),
         status,
@@ -355,6 +414,7 @@ fn project_snapshot(
         },
         waivers,
         runtime,
+        exposure_diagnostics,
         unavailability,
     })
 }
@@ -370,6 +430,7 @@ fn release_execution(
         conformance,
         exposure,
         waivers,
+        exposure_diagnostics,
         ..
     } = assessed.outcome;
     let result = ReleaseCheckResultDto {
@@ -386,7 +447,10 @@ fn release_execution(
         Some(session.workspace_digest()),
         context(offline, now)?,
         Some(result),
-        Vec::new(),
+        limit_exposure_diagnostics(exposure_diagnostics.all())?
+            .iter()
+            .map(eqm_protocol::DiagnosticDto::from_domain)
+            .collect(),
     )?;
     Ok(CommandExecution {
         payload: OutputPayload {
@@ -421,66 +485,78 @@ pub(super) trait ReleaseTrustAuthority {
     ) -> Result<Option<eqm_application::release::ReleaseSnapshot>, Box<dyn Error>> {
         Ok(None)
     }
-    fn expected_runtime_facts(&self) -> Option<&[RuntimeFactDto]> {
-        None
-    }
 }
 
 pub(super) struct UnconfiguredTrust;
 
 impl ReleaseTrustAuthority for UnconfiguredTrust {}
 
-fn compare_runtime_exposure(
-    snapshot: &RuntimeFactsDto,
-    expected: &[RuntimeFactDto],
-) -> ReleaseCheck {
-    if expected.is_empty() {
-        return ReleaseCheck::Unknown;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn exposure_diagnostics(
+    findings: &[eqm_application::release::ReleaseExposureFinding],
+) -> Result<ExposureDiagnostics, Box<dyn Error>> {
+    let unknown = DiagnosticCode::from_number(502).ok_or("diagnostic code")?;
+    let mismatch = DiagnosticCode::from_number(503).ok_or("diagnostic code")?;
+    let mut diagnostics = ExposureDiagnostics::default();
+    for finding in findings {
+        let (code, severity) = if finding.reason.is_mismatch() {
+            (mismatch, Severity::Error)
+        } else {
+            (unknown, Severity::Warning)
+        };
+        let reason = finding.reason.message();
+        let message = finding.coordinate.as_ref().map_or_else(
+            || reason.to_owned(),
+            |coordinate| match &coordinate.route {
+                Some(route) => format!(
+                    "Exposure for {} on {} at {}. {reason}",
+                    coordinate.unit,
+                    coordinate.surface,
+                    route.as_str(),
+                ),
+                None => format!(
+                    "Exposure for {} on {}. {reason}",
+                    coordinate.unit, coordinate.surface,
+                ),
+            },
+        );
+        diagnostics.insert(
+            finding
+                .coordinate
+                .as_ref()
+                .map(|coordinate| coordinate.unit.clone()),
+            Diagnostic::new(code, severity, message, None, Vec::new(), None)?,
+        );
     }
-    expected
-        .iter()
-        .map(|wanted| compare_runtime_fact(snapshot, wanted))
-        .fold(ReleaseCheck::Match, summarize_runtime_comparison)
+    Ok(diagnostics)
 }
 
-fn compare_runtime_exposure_by_surface(
-    snapshot: &RuntimeFactsDto,
-    expected: &[RuntimeFactDto],
-) -> BTreeMap<String, ReleaseCheck> {
-    let mut values = BTreeMap::new();
-    for wanted in expected {
-        let comparison = compare_runtime_fact(snapshot, wanted);
-        values
-            .entry(wanted.surface.clone())
-            .and_modify(|existing| *existing = summarize_runtime_comparison(*existing, comparison))
-            .or_insert(comparison);
+fn limit_exposure_diagnostics<'a>(
+    mut findings: impl Iterator<Item = &'a Diagnostic>,
+) -> Result<Vec<Diagnostic>, Box<dyn Error>> {
+    const MAX_FINDINGS: usize = 64;
+    let mut diagnostics: Vec<_> = findings.by_ref().take(MAX_FINDINGS).cloned().collect();
+    let mut omitted = BTreeMap::new();
+    for finding in findings {
+        let (count, _) = omitted
+            .entry(finding.code())
+            .or_insert((0, finding.severity()));
+        *count += 1;
     }
-    values
-}
-
-fn compare_runtime_fact(snapshot: &RuntimeFactsDto, wanted: &RuntimeFactDto) -> ReleaseCheck {
-    let Ok(index) = snapshot.facts.binary_search_by(|value| {
-        (&value.surface, &value.dimension, &value.key).cmp(&(
-            &wanted.surface,
-            &wanted.dimension,
-            &wanted.key,
-        ))
-    }) else {
-        return ReleaseCheck::Unknown;
-    };
-    if snapshot.facts[index].value == wanted.value {
-        ReleaseCheck::Match
-    } else {
-        ReleaseCheck::Mismatch
+    for (code, (count, severity)) in omitted {
+        diagnostics.push(Diagnostic::new(
+            code,
+            severity,
+            format!("{count} additional {code} exposure findings exceeded the reporting limit."),
+            None,
+            Vec::new(),
+            None,
+        )?);
     }
-}
-
-fn summarize_runtime_comparison(left: ReleaseCheck, right: ReleaseCheck) -> ReleaseCheck {
-    match (left, right) {
-        (ReleaseCheck::Unknown, _) | (_, ReleaseCheck::Unknown) => ReleaseCheck::Unknown,
-        (ReleaseCheck::Mismatch, _) | (_, ReleaseCheck::Mismatch) => ReleaseCheck::Mismatch,
-        _ => ReleaseCheck::Match,
-    }
+    Ok(diagnostics)
 }
 
 #[cfg(test)]
@@ -610,6 +686,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::cli::{ParseOutcome, parse};
+    use eqm_protocol::{FactValueDto, RuntimeFactDto, RuntimeFactsDto};
     use serde_json::json;
     use std::fs;
 
@@ -736,7 +813,6 @@ pub(crate) mod tests {
         evaluator_override: Option<eqm_application::authority::EvaluatorIdentity>,
         verifier: Option<std::rc::Rc<FixtureVerifier>>,
         selections: eqm_engine::ExpectedSelectionMap,
-        runtime_expectations: Vec<RuntimeFactDto>,
         #[cfg(any(
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "linux", target_arch = "x86_64")
@@ -803,7 +879,6 @@ pub(crate) mod tests {
             evaluator_override: None,
             verifier: None,
             selections: BTreeMap::new(),
-            runtime_expectations: Vec::new(),
             #[cfg(any(
                 all(target_os = "macos", target_arch = "aarch64"),
                 all(target_os = "linux", target_arch = "x86_64")
@@ -876,9 +951,6 @@ pub(crate) mod tests {
                 &self.additional_required,
             )
         }
-        fn expected_runtime_facts(&self) -> Option<&[RuntimeFactDto]> {
-            Some(&self.runtime_expectations)
-        }
     }
 
     #[test]
@@ -900,10 +972,23 @@ pub(crate) mod tests {
     fn matrix_assessments_share_release_and_runtime_verdicts() -> Result<(), Box<dyn Error>> {
         use eqm_engine::{MatrixKind, MatrixStatus};
 
+        #[derive(Debug)]
+        enum Observation {
+            Complete,
+            OppositeBoolean,
+            MissingRoute,
+            MissingIdentifier,
+            NoAuthoredExposure,
+            LowTrust,
+            NoRuntimeReceipts,
+            Expired,
+        }
+
+        const OTP: &str = "account.create.signup.otp";
+        const IDENTIFIER: &str = "account.create.signup.identifier";
         let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
         let root = repository.path();
         let now = "2026-08-08T12:00:00Z".parse()?;
-        let mut authority = checked_release_authority(root, now)?;
         let invocation = release_invocation("pass")?;
         let path = option(&invocation, "--release-record")
             .ok_or("release fixture path")?
@@ -913,32 +998,140 @@ pub(crate) mod tests {
             &invocation.global.profiles,
             &invocation.global.scenarios,
         )?;
-        let session = prepare(
-            &SessionRequest::at(invocation.global, invocation.command.name, now),
-            root,
-        )?;
-        let unit = "account.create.signup.otp".parse()?;
+        let request = SessionRequest::at(invocation.global, invocation.command.name, now);
+        let session = prepare(&request, root)?;
+        let unit = OTP.parse()?;
         let target = TargetId::new("web")?;
-        let exact_runtime = authority.runtime_expectations.clone();
-        for (check, surface, expected) in [
-            (Some(true), "account.create.signup.otp", MatrixStatus::Pass),
-            (Some(false), "account.create.signup.otp", MatrixStatus::Fail),
+        for (observation, expected_exposure, expected_release) in [
             (
-                Some(true),
-                "account.create.signup.identifier",
+                Observation::Complete,
+                MatrixStatus::Pass,
+                MatrixStatus::Pass,
+            ),
+            (
+                Observation::OppositeBoolean,
+                MatrixStatus::Fail,
+                MatrixStatus::Fail,
+            ),
+            (
+                Observation::MissingRoute,
+                MatrixStatus::Unknown,
                 MatrixStatus::Unknown,
             ),
-            (None, "account.create.signup.otp", MatrixStatus::Unknown),
+            (
+                Observation::MissingIdentifier,
+                MatrixStatus::Pass,
+                MatrixStatus::Unknown,
+            ),
+            (
+                Observation::NoAuthoredExposure,
+                MatrixStatus::Unknown,
+                MatrixStatus::Unknown,
+            ),
+            (
+                Observation::LowTrust,
+                MatrixStatus::Unknown,
+                MatrixStatus::Unknown,
+            ),
+            (
+                Observation::NoRuntimeReceipts,
+                MatrixStatus::Unknown,
+                MatrixStatus::Unknown,
+            ),
+            (
+                Observation::Expired,
+                MatrixStatus::Unknown,
+                MatrixStatus::Unknown,
+            ),
         ] {
-            authority.runtime_expectations = check
-                .into_iter()
-                .map(|expected| {
-                    let mut value = exact_runtime[0].clone();
-                    value.surface = surface.to_owned();
-                    value.value = eqm_protocol::FactValueDto::Boolean(expected);
-                    value
-                })
-                .collect();
+            // Each observation has its own store and immutable attempt history.
+            let repository = release_fixture_with("pass", false, "signed_ci", |root| {
+                each_target_only(root)?;
+                if matches!(observation, Observation::NoAuthoredExposure) {
+                    for (path, surface) in [
+                        ("eqm/bindings/targets.toml", IDENTIFIER),
+                        ("eqm/bindings/web_otp.toml", OTP),
+                    ] {
+                        rewrite_contract(
+                            root,
+                            path,
+                            &format!(
+                                "[[exposures]]\nsurface = \"{surface}\"\nstate = \"required\"\nroute = \"/signup\"\n\n"
+                            ),
+                            "",
+                        )?;
+                    }
+                    return Ok(());
+                }
+                rewrite_contract(
+                    root,
+                    "eqm/bindings/web_otp.toml",
+                    "[[evidence]]\nid = \"otp_behavior\"",
+                    r#"[[exposures]]
+surface = "account.create.signup.identifier"
+state = "required"
+route = "/signup/confirm"
+
+[[exposures]]
+surface = "account.create.signup.otp"
+state = "prohibited"
+route = "/signup/disabled"
+
+[[exposures]]
+surface = "account.create.signup.otp"
+state = "required"
+
+[[evidence]]
+id = "otp_behavior""#,
+                )
+            })?;
+            let root = repository.path();
+            let mut authority =
+                checked_release_authority_with_runtime(root, now, None, |runtime| {
+                    runtime.facts.push(RuntimeFactDto {
+                        surface: OTP.to_owned(),
+                        dimension: "availability".to_owned(),
+                        key: "enabled".to_owned(),
+                        value: FactValueDto::Boolean(true),
+                    });
+                    runtime
+                        .facts
+                        .push(route_fact(OTP, "/signup/disabled", false));
+                    if !matches!(observation, Observation::MissingRoute) {
+                        runtime.facts.push(route_fact(
+                            IDENTIFIER,
+                            "/signup/confirm",
+                            !matches!(observation, Observation::OppositeBoolean),
+                        ));
+                    }
+                    match observation {
+                        Observation::Complete => {
+                            runtime.facts.push(route_fact(OTP, "/unrelated", false))
+                        }
+                        Observation::MissingIdentifier => {
+                            runtime.facts.retain(|fact| {
+                                fact.surface != IDENTIFIER || fact.key == "/signup/confirm"
+                            });
+                        }
+                        Observation::LowTrust => runtime.claimed_trust = "trusted_ci".to_owned(),
+                        Observation::Expired => {
+                            runtime.expires_at = "2026-08-08T12:00:00Z".to_owned()
+                        }
+                        Observation::OppositeBoolean
+                        | Observation::MissingRoute
+                        | Observation::NoAuthoredExposure
+                        | Observation::NoRuntimeReceipts => {}
+                    }
+                })?;
+            if matches!(observation, Observation::NoRuntimeReceipts) {
+                authority
+                    .snapshot
+                    .as_mut()
+                    .ok_or("fixture typed release snapshot")?
+                    .receipts
+                    .retain(|binding, _| !matches!(binding.object, VerificationObject::Runtime(_)));
+            }
+            let session = prepare(&request, root)?;
             let mut assessed = assess_release(&session, &selection, &path, &authority)?;
             let universe = assessed
                 .scope
@@ -966,48 +1159,173 @@ pub(crate) mod tests {
             let [release_cell] = release.cells.as_slice() else {
                 return Err("one release gate cell".into());
             };
-            assert_eq!(exposure_cell.value.status, expected);
-            assert_eq!(release_cell.value.status, expected);
-            if expected == MatrixStatus::Pass {
-                let cli =
-                    execute_with_authority(release_invocation("pass")?, root, now, &authority)?;
-                assert_eq!(cli.exit_code, 0, "{}", cli.payload.json);
-                assert_eq!(cli.payload.json["result"]["status"], "pass");
-                assert_eq!(cli.payload.json["result"]["conformance"], "conformant");
-                assert_eq!(
-                    cli.payload.json["result"]["subject"]["record_digest"],
-                    assessed.record.record_digest
+            assert_eq!(
+                exposure_cell.value.status, expected_exposure,
+                "{observation:?}"
+            );
+            assert_eq!(
+                release_cell.value.status, expected_release,
+                "{observation:?}"
+            );
+            let cli = execute_with_authority(release_invocation("pass")?, root, now, &authority)?;
+            let (status, exit_code, exposure) = match expected_release {
+                MatrixStatus::Pass => ("pass", 0, "runtime_facts:match"),
+                MatrixStatus::Fail => ("fail", 1, "runtime_facts:mismatch"),
+                MatrixStatus::Unknown => ("unknown", 7, "runtime_facts:unknown"),
+                _ => return Err("unexpected release assertion state".into()),
+            };
+            assert_eq!(
+                cli.exit_code, exit_code,
+                "{observation:?}: {}",
+                cli.payload.json
+            );
+            assert_eq!(
+                cli.payload.json["result"]["status"], status,
+                "{observation:?}"
+            );
+            assert_eq!(
+                cli.payload.json["result"]["exposure"],
+                json!([exposure]),
+                "{observation:?}"
+            );
+            assert_eq!(
+                cli.payload.json["result"]["subject"]["record_digest"],
+                assessed.record.record_digest
+            );
+            let reason = match observation {
+                Observation::Complete => None,
+                Observation::OppositeBoolean => Some((
+                    "EQM-E0503",
+                    "The verified runtime disabled a required exposure.",
+                    Some("at /signup/confirm."),
+                )),
+                Observation::MissingRoute => Some((
+                    "EQM-E0502",
+                    "The verified observation omits the required exposure fact.",
+                    Some("at /signup/confirm."),
+                )),
+                Observation::MissingIdentifier => Some((
+                    "EQM-E0502",
+                    "The verified observation omits the required exposure fact.",
+                    Some(IDENTIFIER),
+                )),
+                Observation::NoAuthoredExposure => Some((
+                    "EQM-E0502",
+                    "No applicable authored release exposure is available.",
+                    None,
+                )),
+                Observation::LowTrust | Observation::NoRuntimeReceipts => Some((
+                    "EQM-E0502",
+                    "The runtime observation lacks independent signed CI verification.",
+                    None,
+                )),
+                Observation::Expired => Some((
+                    "EQM-E0502",
+                    "The exact runtime observation has expired.",
+                    None,
+                )),
+            };
+            let diagnostics = cli.payload.json["diagnostics"]
+                .as_array()
+                .ok_or("release diagnostics")?;
+            if let Some((code, reason, coordinate)) = reason {
+                assert!(
+                    diagnostics.iter().any(|diagnostic| {
+                        diagnostic["code"] == code
+                            && diagnostic["message"].as_str().is_some_and(|message| {
+                                message.ends_with(reason)
+                                    && coordinate
+                                        .is_none_or(|coordinate| message.contains(coordinate))
+                            })
+                    }),
+                    "{observation:?}: {diagnostics:?}"
                 );
-                for kind in ["exposure", "release"] {
-                    let crate::cli::ParseOutcome::Run(parsed) = crate::cli::parse([
-                        "--policy",
-                        "consumer.critical_flow@1",
-                        "--profile",
-                        "audience.default@1=region:us",
-                        "matrix",
-                        kind,
-                        "--release-record",
-                        &path,
-                        "--target",
-                        "web",
-                        "--unit",
-                        unit.as_str(),
-                        "--format",
-                        "json",
-                    ])?
-                    else {
-                        return Err("protected matrix CLI fixture".into());
-                    };
-                    let output = super::super::matrix::execute_with_authority(
-                        parsed,
-                        root,
-                        Some(now),
-                        &authority,
-                    )?
-                    .payload
-                    .json;
-                    assert_eq!(output["result"]["cells"][0]["status"], "satisfied");
+            } else {
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            }
+            if expected_release == MatrixStatus::Pass {
+                assert_eq!(cli.payload.json["result"]["conformance"], "conformant");
+            }
+            for (kind, expected) in [
+                ("exposure", expected_exposure),
+                ("release", expected_release),
+            ] {
+                let crate::cli::ParseOutcome::Run(parsed) = crate::cli::parse([
+                    "--policy",
+                    "consumer.critical_flow@1",
+                    "--profile",
+                    "audience.default@1=region:us",
+                    "matrix",
+                    kind,
+                    "--release-record",
+                    &path,
+                    "--target",
+                    "web",
+                    "--unit",
+                    unit.as_str(),
+                    "--format",
+                    "json",
+                ])?
+                else {
+                    return Err("protected matrix CLI fixture".into());
+                };
+                let output = super::super::matrix::execute_with_authority(
+                    parsed,
+                    root,
+                    Some(now),
+                    &authority,
+                )?
+                .payload
+                .json;
+                let expected = match expected {
+                    MatrixStatus::Pass => "satisfied",
+                    MatrixStatus::Fail => "failed",
+                    MatrixStatus::Unknown => "unknown",
+                    _ => return Err("unexpected matrix assertion state".into()),
+                };
+                assert_eq!(
+                    output["result"]["cells"][0]["status"], expected,
+                    "{observation:?}: {kind}"
+                );
+                let codes = &output["result"]["cells"][0]["diagnostic_codes"];
+                if let Some((code, _, _)) = reason.filter(|_| {
+                    kind == "release" || !matches!(observation, Observation::MissingIdentifier)
+                }) {
+                    assert_eq!(codes, &json!([code]), "{observation:?}: {kind}");
+                } else {
+                    assert_eq!(codes, &json!([]), "{observation:?}: {kind}");
                 }
+            }
+            if matches!(observation, Observation::OppositeBoolean) {
+                let reason = assessed
+                    .outcome
+                    .exposure_diagnostics
+                    .all()
+                    .next()
+                    .ok_or("exposure mismatch reason")?
+                    .clone();
+                let unrelated = Diagnostic::new(
+                    DiagnosticCode::from_number(502).ok_or("unknown diagnostic code")?,
+                    Severity::Warning,
+                    "Unrelated exposure finding.".to_owned(),
+                    None,
+                    Vec::new(),
+                    None,
+                )?;
+                let other_unit = UnitId::new(IDENTIFIER)?;
+                for _ in 0..64 {
+                    assessed
+                        .outcome
+                        .exposure_diagnostics
+                        .insert(Some(other_unit.clone()), unrelated.clone());
+                }
+                assert_eq!(
+                    assessed.matrix_exposure_diagnostics(&runtime)?,
+                    vec![reason.clone()]
+                );
+                let release_diagnostics = assessed.matrix_exposure_diagnostics(&release)?;
+                assert_eq!(release_diagnostics.len(), 65);
+                assert_eq!(release_diagnostics[64].code(), reason.code());
             }
             let retained = assessed.subject.clone();
             assessed.subject = ReleaseRecord::new(
@@ -1412,17 +1730,6 @@ pub(crate) mod tests {
         });
         assert_eq!(evaluate(&authority)?.exit_code, 7);
         authority.additional_required.clear();
-        authority.runtime_expectations[0].value = eqm_protocol::FactValueDto::Boolean(false);
-        let mismatch = evaluate(&authority)?;
-        assert_eq!(mismatch.exit_code, 1, "{}", mismatch.payload.json);
-        assert_eq!(
-            mismatch.payload.json["result"]["exposure"][0],
-            "runtime_facts:mismatch"
-        );
-        let expected_runtime = std::mem::take(&mut authority.runtime_expectations);
-        assert_eq!(evaluate(&authority)?.exit_code, 7);
-        authority.runtime_expectations = expected_runtime;
-        authority.runtime_expectations[0].value = eqm_protocol::FactValueDto::Boolean(true);
         let (release_digest, trust_configuration) = authority
             .snapshot
             .as_ref()
@@ -1705,6 +2012,15 @@ key = "/signup"
         now: UtcInstant,
         waiver_fixture: Option<WaiverFixture>,
     ) -> Result<SyntheticReleaseAuthority, Box<dyn Error>> {
+        checked_release_authority_with_runtime(root, now, waiver_fixture, |_| {})
+    }
+
+    fn checked_release_authority_with_runtime(
+        root: &Path,
+        now: UtcInstant,
+        waiver_fixture: Option<WaiverFixture>,
+        configure_runtime: impl FnOnce(&mut RuntimeFactsDto),
+    ) -> Result<SyntheticReleaseAuthority, Box<dyn Error>> {
         use eqm_application::authority::{AuthorityProgram, BaselineMaterial};
         use eqm_application::trust::{
             MaterialValidity, SignerAuthorization, SignerIdentityKind, SignerPurpose,
@@ -1741,10 +2057,22 @@ key = "/signup"
         let [runtime_path] = runtime_paths.as_slice() else {
             return Err("fixture runtime snapshot missing".into());
         };
-        let mut runtime: Value = serde_json::from_slice(&fs::read(runtime_path)?)?;
-        runtime["producer"] = Value::String(producer.as_str().to_owned());
-        runtime["subject"]["target_configuration_digest"] =
-            Value::String(target_configuration.to_string());
+        let mut runtime = RuntimeFactsDto::from_exact_json(&fs::read(runtime_path)?)?;
+        runtime.producer = producer.as_str().to_owned();
+        runtime.subject.target_configuration_digest = target_configuration.to_string();
+        runtime.facts = vec![
+            route_fact("account.create.signup.identifier", "/signup", true),
+            route_fact("account.create.signup.otp", "/signup", true),
+        ];
+        configure_runtime(&mut runtime);
+        runtime.facts.sort_unstable_by(|left, right| {
+            (&left.surface, &left.dimension, &left.key).cmp(&(
+                &right.surface,
+                &right.dimension,
+                &right.key,
+            ))
+        });
+        let mut runtime = serde_json::to_value(runtime)?;
         runtime
             .as_object_mut()
             .ok_or("fixture runtime object")?
@@ -1993,12 +2321,6 @@ key = "/signup"
             )?;
             authority.snapshot = Some(snapshot);
         }
-        authority.runtime_expectations = vec![RuntimeFactDto {
-            surface: "account.create.signup.otp".to_owned(),
-            dimension: "availability".to_owned(),
-            key: "enabled".to_owned(),
-            value: eqm_protocol::FactValueDto::Boolean(true),
-        }];
         Ok(authority)
     }
 
@@ -2470,6 +2792,15 @@ key = "/signup"
         claim: &str,
     ) -> Result<tempfile::TempDir, Box<dyn Error>> {
         release_fixture_with(name, failed, claim, |_| Ok(()))
+    }
+
+    fn route_fact(surface: &str, route: &str, enabled: bool) -> RuntimeFactDto {
+        RuntimeFactDto {
+            surface: surface.to_owned(),
+            dimension: "route".to_owned(),
+            key: route.to_owned(),
+            value: FactValueDto::Boolean(enabled),
+        }
     }
 
     /// Materializes the signup fixture, applies one explicit authored transform,

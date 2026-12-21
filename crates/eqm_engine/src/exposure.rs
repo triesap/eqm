@@ -83,14 +83,19 @@ pub struct ExposureReconciliation {
 pub fn reconcile_exposure(facts: ExposureFacts) -> ExposureReconciliation {
     ExposureReconciliation {
         facts,
-        declared: compare(facts.expected, facts.declared),
-        discovered: compare(facts.expected, facts.discovered),
-        enabled: compare(facts.expected, facts.enabled),
-        released: compare(facts.expected, facts.released),
+        declared: compare_exposure(facts.expected, facts.declared),
+        discovered: compare_exposure(facts.expected, facts.discovered),
+        enabled: compare_exposure(facts.expected, facts.enabled),
+        released: compare_exposure(facts.expected, facts.released),
     }
 }
 
-const fn compare(expected: ExpectedExposure, observed: ObservedExposure) -> ExposureComparison {
+/// Compares one exact observed Boolean with its independent exposure intent.
+#[must_use]
+pub const fn compare_exposure(
+    expected: ExpectedExposure,
+    observed: ObservedExposure,
+) -> ExposureComparison {
     match (expected, observed) {
         (ExpectedExposure::Unknown, _) | (_, ObservedExposure::Unknown) => {
             ExposureComparison::Unknown
@@ -156,7 +161,7 @@ mod tests {
             ),
         ];
         for (expected, observed, result) in cases {
-            assert_eq!(compare(expected, observed), result);
+            assert_eq!(compare_exposure(expected, observed), result);
         }
     }
 

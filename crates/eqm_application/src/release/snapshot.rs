@@ -1,6 +1,7 @@
 //! Read-only evaluation of the independently selected release snapshot.
 
 use super::PreparedReleaseCandidate;
+use super::exposure::{ReleaseExposureReason, runtime_time};
 use crate::PreparedObligationIdentities;
 use crate::evaluation::{
     AdmittedFacetRequest, FrozenVerificationReports, evaluate_decision_snapshot,
@@ -10,6 +11,7 @@ use crate::storage::sqlite::{
     FreezeEvaluationError, FreezeEvaluationRequest, ReadOnlyEvidenceIndex, SupportingRecordError,
     SupportingRecordExpectation, VerificationReceiptError,
 };
+use crate::trust::{checked_runtime_v1, checked_runtime_v2};
 use eqm_domain::{
     EvidenceSubject, RawObjectDigest, ScenarioSubject, Sha256Digest, TargetId, TrustLevel,
 };
@@ -17,7 +19,7 @@ use eqm_engine::{
     CompleteCoverageExpectation, CompleteParticipantConformance, EvaluationMode, ObligationKey,
     ScopeSubject, VerificationObject, VerificationStatus,
 };
-use eqm_protocol::RuntimeFactsDto;
+use eqm_protocol::{RuntimeFactsDto, RuntimeFactsV2Dto};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::PathBuf;
@@ -38,13 +40,19 @@ pub struct ReleaseSnapshot {
     repository_root: PathBuf,
     evaluator: Sha256Digest,
     conformance: CompleteParticipantConformance,
-    runtime: Option<RuntimeFactsDto>,
+    runtime: Result<RuntimeFactsDto, ReleaseExposureReason>,
     record_trust: Option<TrustLevel>,
     runtime_trust: Option<TrustLevel>,
     effective_trust: Option<TrustLevel>,
     current_source: bool,
     evidence_set: Sha256Digest,
     decision_digest: Sha256Digest,
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeFormat {
+    V1,
+    V2,
 }
 
 impl ReleaseSnapshot {
@@ -72,7 +80,14 @@ impl ReleaseSnapshot {
     /// Returns the independently checked current runtime observation.
     #[must_use]
     pub const fn runtime(&self) -> Option<&RuntimeFactsDto> {
-        self.runtime.as_ref()
+        match &self.runtime {
+            Ok(runtime) => Some(runtime),
+            Err(_) => None,
+        }
+    }
+
+    pub(super) fn runtime_observation(&self) -> Result<&RuntimeFactsDto, ReleaseExposureReason> {
+        self.runtime.as_ref().map_err(|reason| *reason)
     }
 
     /// Returns the effective trust of the exact retained release record.
@@ -171,13 +186,17 @@ impl PreparedReleaseCandidate<'_> {
             SupportingRecordExpectation::RuntimeV1 {
                 subject: expected,
                 digest,
-            } if **expected == subject => Some((input.raw, *digest)),
+            } if **expected == subject => Some((input.raw, *digest, RuntimeFormat::V1)),
+            SupportingRecordExpectation::RuntimeV2 {
+                subject: expected,
+                digest,
+            } if **expected == subject => Some((input.raw, *digest, RuntimeFormat::V2)),
             _ => None,
         });
-        let runtime_input = runtime_inputs
-            .next()
-            .filter(|_| runtime_inputs.next().is_none());
-        let runtime_digest = runtime_input.map(|(_, digest)| digest);
+        let runtime_input = runtime_inputs.next();
+        let ambiguous_runtime = runtime_inputs.next().is_some();
+        let runtime_input = runtime_input.filter(|_| !ambiguous_runtime);
+        let runtime_digest = runtime_input.map(|(_, digest, _)| digest);
         let current_source = provenance.clean()
             && provenance.source_commit() == self.record.source_commit()
             && facets.iter().all(|(key, request)| {
@@ -238,27 +257,46 @@ impl PreparedReleaseCandidate<'_> {
             &self.original,
         )
         .map(|trust| trust.min(self.record.claimed_trust()));
-        let mut runtime = None;
         let mut runtime_trust = None;
-        if let Some((raw, digest)) = runtime_input
+        let runtime = if let Some((raw, digest, format)) = runtime_input
             && let Some(original) = frozen
                 .supporting()
                 .iter()
                 .find(|value| value.digest() == raw)
         {
-            let record = RuntimeFactsDto::from_exact_json(original.bytes())?;
-            let observed = record.observed_at.parse::<eqm_domain::UtcInstant>()?;
-            let expires = record.expires_at.parse::<eqm_domain::UtcInstant>()?;
-            if observed <= now && now < expires {
+            let record = match format {
+                RuntimeFormat::V1 => checked_runtime_v1(original.bytes(), &subject, digest)?,
+                RuntimeFormat::V2 => checked_runtime_v2(
+                    RuntimeFactsV2Dto::from_json(original.bytes())?,
+                    &subject,
+                    digest,
+                )?,
+            };
+            if let Some(reason) = runtime_time(&record, now)? {
+                Err(reason)
+            } else {
                 runtime_trust =
                     supporting_trust(VerificationObject::Runtime(digest), original.bytes())
                         .zip(record.claimed_trust.parse::<TrustLevel>().ok())
                         .map(|(trust, claimed)| trust.min(claimed));
-                if runtime_trust.is_some() {
-                    runtime = Some(record);
+                if runtime_trust == Some(TrustLevel::SignedCi) {
+                    Ok(record)
+                } else {
+                    Err(ReleaseExposureReason::UnverifiedObservation)
                 }
             }
-        }
+        } else if ambiguous_runtime {
+            Err(ReleaseExposureReason::AmbiguousObservation)
+        } else if supporting.iter().any(|input| {
+            matches!(&input.expected, SupportingRecordExpectation::RuntimeV1 { subject, .. }
+                | SupportingRecordExpectation::RuntimeV2 { subject, .. }
+                if matches!(subject.scope(), eqm_domain::EvidenceScopeSubject::Target(target)
+                    if target == self.record.target()))
+        }) {
+            Err(ReleaseExposureReason::ForeignContext)
+        } else {
+            Err(ReleaseExposureReason::MissingObservation)
+        };
         // The shared decision checks each selected supporting payload. Apply
         // the release trust floor to the same mandatory checks.
         let effective_trust = record_trust
