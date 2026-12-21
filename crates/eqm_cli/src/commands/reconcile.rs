@@ -44,10 +44,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     {
         return Err(format!("target `{target}` was not found").into());
     }
-    let (selection, derived) =
-        evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)?;
-    let applicability =
-        eqm_application::applicability_context(session.finalized().graph(), &selection)?;
+    let (scope, _) = evaluation::prepare_scope(&session, policy.as_deref(), &profiles, &scenarios)?;
     let observation = inventory_path
         .as_ref()
         .map(|path| {
@@ -85,7 +82,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         })
     {
         for exposure in binding.exposures() {
-            let truth = evaluate_applicability(exposure.applicability(), &applicability)?;
+            let truth = evaluate_applicability(exposure.applicability(), scope.applicability())?;
             let expected = match (truth, exposure.state()) {
                 (TruthValue::True, IntendedExposureState::Required) => ExpectedExposure::Required,
                 (TruthValue::True, IntendedExposureState::Prohibited) => {
@@ -138,7 +135,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         Some(session.workspace_digest()),
         context(offline, session.evaluation_time())?,
         Some(result),
-        evaluation::scope_diagnostics(&derived)?
+        evaluation::scope_diagnostics(scope.derivation())?
             .iter()
             .map(eqm_protocol::DiagnosticDto::from_domain)
             .collect(),

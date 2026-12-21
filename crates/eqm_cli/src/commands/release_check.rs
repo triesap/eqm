@@ -4,6 +4,7 @@ use super::{CommandExecution, attest, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
+use eqm_application::evaluation::local_acquisition_profiles;
 use eqm_domain::{
     DurationMillis, EvidenceScopeSubject, EvidenceSubject, ReleaseRecord, RepoPath, SelectorText,
     Sha256Digest, TargetId, TrustConfigurationDigest, TrustLevel, UtcInstant,
@@ -199,7 +200,7 @@ fn assess_release(
     let evidence = attest::read_evidence_originals(session, &paths)?;
     let evidence_originals = unique_evidence_originals(&evidence);
     let runtime_facts = read_runtime_facts(session)?;
-    let profile_values = super::attest::selected_profile_values(selection)?;
+    let profile_values = local_acquisition_profiles(selection)?;
     let matching = evidence
         .iter()
         .map(|(value, _)| value)
@@ -1031,28 +1032,6 @@ fn evidence_status(
     }
 }
 
-#[cfg(test)]
-fn aggregate_statuses(statuses: &[FacetStatus]) -> FacetStatus {
-    let has = |status| statuses.contains(&status);
-    if has(FacetStatus::Satisfied) && has(FacetStatus::Failed) {
-        FacetStatus::Unstable
-    } else if has(FacetStatus::Unknown) {
-        FacetStatus::Unknown
-    } else if has(FacetStatus::Failed) {
-        FacetStatus::Failed
-    } else if has(FacetStatus::Stale) {
-        FacetStatus::Stale
-    } else if has(FacetStatus::Missing) {
-        FacetStatus::Missing
-    } else if has(FacetStatus::Waived) {
-        FacetStatus::Waived
-    } else if has(FacetStatus::Satisfied) {
-        FacetStatus::Satisfied
-    } else {
-        FacetStatus::NotApplicable
-    }
-}
-
 fn evidence_set_digest(evidence: &[&EvidenceResultDto]) -> Sha256Digest {
     let joined = evidence
         .iter()
@@ -1562,23 +1541,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn facet_aggregation_preserves_terminal_and_ambiguous_outcomes() {
-        assert_eq!(aggregate_statuses(&[]), FacetStatus::NotApplicable);
-        assert_eq!(
-            aggregate_statuses(&[FacetStatus::Satisfied, FacetStatus::Failed]),
-            FacetStatus::Unstable
-        );
-        assert_eq!(
-            aggregate_statuses(&[FacetStatus::Satisfied, FacetStatus::Unknown]),
-            FacetStatus::Unknown
-        );
-        assert_eq!(
-            aggregate_statuses(&[FacetStatus::Satisfied, FacetStatus::Missing]),
-            FacetStatus::Missing
-        );
-    }
-
-    #[test]
     fn prepared_evidence_facts_cannot_promote_missing_or_insufficient_counts() {
         for (statuses, count, expected) in [
             (vec![], 1, FacetStatus::Missing),
@@ -1597,6 +1559,20 @@ pub(crate) mod tests {
             ),
             (
                 vec![FacetStatus::Unknown, FacetStatus::Failed],
+                1,
+                FacetStatus::Unknown,
+            ),
+            (
+                vec![FacetStatus::Satisfied, FacetStatus::Unknown],
+                1,
+                FacetStatus::Unknown,
+            ),
+            (
+                vec![
+                    FacetStatus::Satisfied,
+                    FacetStatus::Failed,
+                    FacetStatus::Unknown,
+                ],
                 1,
                 FacetStatus::Unknown,
             ),
@@ -2202,7 +2178,7 @@ key = "/signup"
             eqm_application::prepare_expected_selections(session.finalized(), &prepared, None)?;
         let identities =
             eqm_application::prepare_obligation_identities(session.finalized(), &frozen)?;
-        let profile_values = attest::selected_profile_values(prepared.selection())?;
+        let profile_values = local_acquisition_profiles(prepared.selection())?;
         let originals = |payload| VerificationOriginals {
             payload,
             payload_digest: Sha256Digest::hash_content(payload),
@@ -2702,9 +2678,9 @@ key = "/signup"
         let parsed = release_invocation(name)?;
         let request = SessionRequest::new(parsed.global, parsed.command.name);
         let session = prepare(&request, repository.path())?;
-        let (selection, obligations) =
-            evaluation::derive_with_policy(&session, None, &["audience.default".to_owned()], &[])?;
-        let profile_values = attest::selected_profile_values(&selection)?;
+        let (scope, _) =
+            evaluation::prepare_scope(&session, None, &["audience.default".to_owned()], &[])?;
+        let profile_values = local_acquisition_profiles(scope.selection())?;
         let profiles = serde_json::to_value(&profile_values)?;
         let commit = git_output(repository.path(), &["rev-parse", "HEAD"])?;
         let repository_identity = repository_identity(repository.path())?;
@@ -2837,7 +2813,7 @@ key = "/signup"
             evidence_dtos.push(EvidenceResultDto::from_json(&evidence_bytes)?);
         }
         let record_dto: ReleaseRecordDto = serde_json::from_value(record)?;
-        for key in obligations.obligations.keys().filter(
+        for key in scope.derivation().obligations.keys().filter(
             |key| matches!(&key.subject, ScopeSubject::Target(target) if target.as_str() == "web"),
         ) {
             if !evidence_dtos.iter().any(|evidence| {

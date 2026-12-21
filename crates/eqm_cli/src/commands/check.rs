@@ -69,7 +69,6 @@ pub(super) fn execute_at(
     let mut findings = BTreeSet::new();
     let mut diagnostics = Vec::new();
     let mut counts = BTreeMap::new();
-    let mut blocking = 0;
 
     let structure = prepare_structural_observations(&session, observer)?;
     for binding in graph.bindings().values() {
@@ -83,7 +82,6 @@ pub(super) fn execute_at(
             let projected = evaluation::structural_finding(binding, finding);
             let structural_status = projected.status;
             *counts.entry(structural_status).or_insert(0) += 1;
-            blocking += 1;
             if !visible {
                 continue;
             }
@@ -109,13 +107,9 @@ pub(super) fn execute_at(
     for (coordinate, decision) in evaluation.conformance().resolution().decisions() {
         let status = evaluation::facet_status(decision.status());
         *counts.entry(status).or_insert(0) += 1;
-        if matches!(
-            status,
-            FacetStatusDto::Satisfied | FacetStatusDto::Waived | FacetStatusDto::NotApplicable
-        ) {
+        if !evaluation::is_blocking_facet_status(status) {
             continue;
         }
-        blocking += 1;
         if !visible(coordinate.unit.as_str(), Some(&coordinate.subject)) {
             continue;
         }
@@ -149,7 +143,6 @@ pub(super) fn execute_at(
         if coordinate.reason == eqm_engine::UnresolvedReason::UnmatchedPolicy {
             continue;
         }
-        blocking += 1;
         *counts.entry(FacetStatusDto::Unknown).or_insert(0) += 1;
         if (units.is_empty() || units.contains(coordinate.unit.as_str()))
             && (targets.is_empty()
@@ -168,10 +161,16 @@ pub(super) fn execute_at(
         }
     }
     diagnostics.extend(evaluation::scope_diagnostics(prepared.derivation())?);
-    let status = if blocking == 0 {
-        ResultStatusDto::Ok
-    } else {
+    let blocking: u64 = counts
+        .iter()
+        .filter_map(|(&status, &count)| {
+            evaluation::is_blocking_facet_status(status).then_some(count)
+        })
+        .sum();
+    let status = if blocking > 0 {
         ResultStatusDto::Error
+    } else {
+        ResultStatusDto::Ok
     };
     let result = CheckResultDto {
         kind: CommandIdentity::Check,

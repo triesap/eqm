@@ -8,7 +8,7 @@ use eqm_application::evaluation::evaluate_stored_development;
 use eqm_application::prepare_development_scope;
 use eqm_application::query::generate_comparison_matrix;
 use eqm_domain::UtcInstant;
-use eqm_engine::{FacetStatus, MatrixAxisKey, MatrixKind, MatrixStatus, generate_evaluated_matrix};
+use eqm_engine::{MatrixAxisKey, MatrixKind, MatrixStatus, generate_evaluated_matrix};
 use eqm_protocol::{
     CommandIdentity, EvaluationModeDto, FacetStatusDto, InvocationContextDto, MatrixAxisDto,
     MatrixCellDto, MatrixResultDto, ReportEnvelope,
@@ -132,10 +132,7 @@ pub(super) fn execute_at(
             else {
                 continue;
             };
-            if matches!(
-                decision.status(),
-                FacetStatus::Satisfied | FacetStatus::NotApplicable | FacetStatus::Waived
-            ) {
+            if !evaluation::is_blocking_facet_status(evaluation::facet_status(decision.status())) {
                 continue;
             }
             let identity = identities

@@ -34,9 +34,9 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     } else {
         explicit
     };
-    let (_, obligations) =
-        evaluation::derive_with_policy(&current, policy.as_deref(), &profiles, &scenarios)?;
-    let indexes = indexes(&current, &obligations);
+    let (scope, identities) =
+        evaluation::prepare_scope(&current, policy.as_deref(), &profiles, &scenarios)?;
+    let indexes = indexes(&current, scope.derivation());
     let changed_files = paths
         .iter()
         .map(|path| {
@@ -58,13 +58,13 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             .obligations
             .iter()
             .map(|key| {
-                let value = obligations
-                    .obligations
+                Ok(identities
+                    .identities()
                     .get(key)
-                    .ok_or("affected obligation")?;
-                evaluation::obligation_id(&obligations, value)
+                    .ok_or("affected obligation")?
+                    .reference())
             })
-            .collect::<Result<_, _>>()?,
+            .collect::<Result<_, Box<dyn Error>>>()?,
         conservative: affected.conservative,
     };
     let envelope = ReportEnvelope::new(
@@ -72,7 +72,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         Some(current.workspace_digest()),
         context(offline)?,
         Some(result),
-        evaluation::scope_diagnostics(&obligations)?
+        evaluation::scope_diagnostics(scope.derivation())?
             .iter()
             .map(eqm_protocol::DiagnosticDto::from_domain)
             .collect(),

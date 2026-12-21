@@ -2,18 +2,17 @@
 
 use crate::session::PreparedSession;
 use eqm_application::{
-    PolicyReference, PolicySelectionRequest, PreparedObligationIdentities, ProfileSelection,
-    prepare_development_scope,
+    PolicyReference, PolicySelectionRequest, PreparedObligationIdentities, PreparedObligations,
+    ProfileSelection, prepare_development_scope,
 };
 use eqm_domain::{
     DimensionId, FullRequirementId, PolicyId, ProfileId, RequirementScenarioBindings, Revision,
     ScenarioId, ScenarioRef, SymbolicValueId,
 };
-use eqm_engine::{Obligation, ObligationDerivation, ScopeSubject, SelectedPolicyProfiles};
+use eqm_engine::{Obligation, ObligationDerivation, ScopeSubject};
 use eqm_protocol::{FacetStatusDto, ObligationDto, ProfileValueDto};
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::ops::Deref;
 
 pub(super) fn validate_scope_filters<'a>(
     graph: &eqm_domain::WorkspaceGraph,
@@ -64,32 +63,6 @@ pub(super) fn evidence_diagnostic(
     )?)
 }
 
-#[cfg(test)]
-use eqm_application::{prepare_obligations, resolve_selection_request};
-#[cfg(test)]
-use eqm_engine::{EvaluationMode, PolicyProfileRequest};
-
-/// Parses CLI policy/profile arguments and resolves them through the shared
-/// application operation.
-///
-/// This adapter only parses transport syntax into a typed
-/// [`PolicySelectionRequest`]; exact revision resolution, ambiguity rejection
-/// and policy membership are owned by
-/// [`eqm_application::resolve_selection_request`] over the one immutable session.
-#[cfg(test)]
-pub fn development_request(
-    session: &PreparedSession,
-    policy: Option<&str>,
-    requested: &[String],
-) -> Result<PolicyProfileRequest, Box<dyn Error>> {
-    let input = selection_request(policy, requested)?;
-    Ok(resolve_selection_request(
-        session.finalized(),
-        EvaluationMode::Development,
-        &input,
-    )?)
-}
-
 /// Parses CLI policy/profile arguments into the shared typed selection request.
 pub fn selection_request(
     policy: Option<&str>,
@@ -131,35 +104,15 @@ pub fn selection_request_with_scopes(
     Ok(input.with_scope_bindings(RequirementScenarioBindings::new(entries)?))
 }
 
-/// Immutable full derivation plus complete shared identity map, before filtering.
-pub struct PreparedQueryDerivation {
-    derivation: ObligationDerivation,
-    identities: PreparedObligationIdentities,
-}
-impl Deref for PreparedQueryDerivation {
-    type Target = ObligationDerivation;
-    fn deref(&self) -> &Self::Target {
-        &self.derivation
-    }
-}
-
-/// Prepares development authority through the shared exact request operation.
-pub fn derive_with_policy<'a>(
+/// Parses CLI selectors and returns the application-owned scope and identities.
+pub(super) fn prepare_scope<'a>(
     session: &'a PreparedSession,
     policy: Option<&str>,
     requested: &[String],
     scenarios: &[String],
-) -> Result<(SelectedPolicyProfiles<'a>, PreparedQueryDerivation), Box<dyn Error>> {
+) -> Result<(PreparedObligations<'a>, PreparedObligationIdentities), Box<dyn Error>> {
     let input = selection_request_with_scopes(policy, requested, scenarios)?;
-    let (prepared, identities) = prepare_development_scope(session.finalized(), &input)?;
-    let (selection, _applicability, derivation, _universe) = prepared.into_parts();
-    Ok((
-        selection,
-        PreparedQueryDerivation {
-            derivation,
-            identities,
-        },
-    ))
+    Ok(prepare_development_scope(session.finalized(), &input)?)
 }
 
 fn parse_policy(value: &str) -> Result<PolicyReference, Box<dyn Error>> {
@@ -279,6 +232,13 @@ pub(super) const fn facet_status(status: eqm_engine::FacetStatus) -> FacetStatus
     }
 }
 
+pub(super) const fn is_blocking_facet_status(status: FacetStatusDto) -> bool {
+    !matches!(
+        status,
+        FacetStatusDto::Satisfied | FacetStatusDto::Waived | FacetStatusDto::NotApplicable
+    )
+}
+
 pub(super) fn structural_finding(
     binding: &eqm_domain::Binding,
     finding: &eqm_engine::StructureFinding,
@@ -295,23 +255,6 @@ pub(super) fn structural_finding(
         evidence: None,
         waiver: None,
     }
-}
-
-/// Returns the complete versioned reference from this immutable prepared query.
-/// A foreign strength/coordinate or absent entry rejects, never a label fallback.
-pub fn obligation_id(
-    prepared: &PreparedQueryDerivation,
-    obligation: &Obligation,
-) -> Result<String, Box<dyn Error>> {
-    if prepared.derivation.obligations.get(&obligation.key) != Some(obligation) {
-        return Err("obligation does not belong to the prepared query".into());
-    }
-    Ok(prepared
-        .identities
-        .identities()
-        .get(&obligation.key)
-        .ok_or("prepared obligation identity is missing")?
-        .reference())
 }
 
 /// Descriptive unresolved coordinate reference; it is not an obligation digest.
@@ -514,7 +457,8 @@ mod tests {
             &SessionRequest::at(global(), CommandName::Obligations, instant),
             repository.path(),
         )?;
-        let (_, prepared) = derive_with_policy(&session, None, &[], &[])?;
+        let (scope, identities) = prepare_scope(&session, None, &[], &[])?;
+        let prepared = scope.derivation();
         let all = query(repository.path(), &["obligations"])?;
         let all_refs = query_references(&all)?;
         assert_eq!(
@@ -526,11 +470,11 @@ mod tests {
             prepared.unresolved.len()
         );
         assert!(!all_refs.is_empty());
-        let prepared_refs = prepared
-            .obligations
+        let prepared_refs = identities
+            .identities()
             .values()
-            .map(|value| obligation_id(&prepared, value))
-            .collect::<Result<BTreeSet<_>, _>>()?;
+            .map(|identity| identity.reference())
+            .collect::<BTreeSet<_>>();
         assert_eq!(all_refs, prepared_refs);
         assert!(
             all_refs
@@ -553,8 +497,14 @@ mod tests {
             .filter(|value| {
                 value.key.unit.as_str() == unit && value.key.subject == first.key.subject
             })
-            .map(|value| obligation_id(&prepared, value))
-            .collect::<Result<BTreeSet<_>, _>>()?;
+            .map(|value| {
+                Ok(identities
+                    .identities()
+                    .get(&value.key)
+                    .ok_or("filtered obligation identity")?
+                    .reference())
+            })
+            .collect::<Result<BTreeSet<_>, Box<dyn Error>>>()?;
         assert!(!subset.is_empty());
         assert!(subset.len() < all_refs.len());
         let filtered = query(
@@ -651,9 +601,14 @@ mod tests {
         let affected_refs = references(&affected["result"]["obligations"], "")?;
         assert!(!affected_refs.is_empty());
         assert!(affected_refs.is_subset(&all_refs));
-        assert!(affected_refs.contains(&obligation_id(&prepared, first)?));
+        let original_reference = identities
+            .identities()
+            .get(&first.key)
+            .ok_or("original obligation identity")?
+            .reference();
+        assert!(affected_refs.contains(&original_reference));
 
-        // Neither hiding pending rows nor rejecting foreign strengths mutates the universe.
+        // Hiding pending rows keeps the prepared universe intact.
         let hidden = query(repository.path(), &["obligations", "--status", "unknown"])?;
         assert!(query_references(&hidden)?.is_empty());
         assert_eq!(
@@ -665,10 +620,24 @@ mod tests {
         assert_eq!(unsupported["error"]["code"], "invalid_request");
         assert!(unsupported.get("result").is_none());
         assert_eq!(prepared.obligations.len(), all_refs.len());
-        let mut foreign = first.clone();
-        foreign.strength.minimum_count =
-            eqm_domain::PositiveCount::new(first.strength.minimum_count.get() + 1)?;
-        assert!(obligation_id(&prepared, &foreign).is_err());
+        let policy = repository
+            .path()
+            .join("eqm/policies/consumer.critical_flow.toml");
+        let original = std::fs::read_to_string(&policy)?;
+        let changed = original.replace("minimum_count = 1", "minimum_count = 2");
+        assert_ne!(original, changed);
+        std::fs::write(policy, changed)?;
+        let revised_session = prepare(
+            &SessionRequest::at(global(), CommandName::Obligations, instant),
+            repository.path(),
+        )?;
+        let (_, revised_identities) = prepare_scope(&revised_session, None, &[], &[])?;
+        let revised_reference = revised_identities
+            .identities()
+            .get(&first.key)
+            .ok_or("revised obligation identity")?
+            .reference();
+        assert_ne!(revised_reference, original_reference);
         Ok(())
     }
 
@@ -681,27 +650,25 @@ mod tests {
             &SessionRequest::at(global(), CommandName::Context, instant),
             repository.path(),
         )?;
-        let error = development_request(
+        let error = prepare_scope(
             &session,
             None,
             &[
                 "audience.default=region:eu".to_owned(),
                 "audience.default=region:us".to_owned(),
             ],
+            &[],
         )
         .err()
         .ok_or("duplicate profile selection was admitted")?;
         assert!(error.to_string().contains("more than once"), "{error}");
 
         // A distinct complete selection still resolves and derives obligations.
-        let single =
-            development_request(&session, None, &["audience.default=region:eu".to_owned()])?;
-        let prepared = prepare_obligations(
-            session.finalized(),
-            EvaluationMode::Development,
-            Some(&single),
+        let (prepared, _) = prepare_scope(
+            &session,
             None,
-            None,
+            &["audience.default=region:eu".to_owned()],
+            &[],
         )?;
         assert!(!prepared.derivation().obligations.is_empty());
         Ok(())
@@ -715,10 +682,11 @@ mod tests {
             &SessionRequest::at(global(), CommandName::Context, instant),
             repository.path(),
         )?;
-        let error = development_request(
+        let error = prepare_scope(
             &session,
             None,
             &["audience.default=region:eu,region:us".to_owned()],
+            &[],
         )
         .err()
         .ok_or("duplicate profile dimension was admitted")?;
@@ -735,32 +703,30 @@ mod tests {
             repository.path(),
         )?;
         // The exact revision resolves through the explicit reference.
-        let request = development_request(
+        let (prepared, _) = prepare_scope(
             &session,
             Some("consumer.critical_flow@1"),
             &["audience.default@1=region:eu".to_owned()],
-        )?;
-        let prepared = prepare_obligations(
-            session.finalized(),
-            EvaluationMode::Development,
-            Some(&request),
-            None,
-            None,
+            &[],
         )?;
         assert!(!prepared.derivation().obligations.is_empty());
 
         // A missing exact revision is not silently replaced by a latest one.
-        let policy_error = development_request(&session, Some("consumer.critical_flow@2"), &[])
+        let policy_error = prepare_scope(&session, Some("consumer.critical_flow@2"), &[], &[])
             .err()
             .ok_or("missing policy revision was admitted")?;
         assert!(
             policy_error.to_string().contains("not found"),
             "{policy_error}"
         );
-        let profile_error =
-            development_request(&session, None, &["audience.default@9=region:eu".to_owned()])
-                .err()
-                .ok_or("missing profile revision was admitted")?;
+        let profile_error = prepare_scope(
+            &session,
+            None,
+            &["audience.default@9=region:eu".to_owned()],
+            &[],
+        )
+        .err()
+        .ok_or("missing profile revision was admitted")?;
         assert!(
             profile_error.to_string().contains("not found"),
             "{profile_error}"
@@ -783,8 +749,8 @@ mod tests {
             repository.path(),
         )?;
         let valid = "account.create.signup.otp#valid_code_advances=scenario.cli@1".to_owned();
-        let (_, positive) = derive_with_policy(&session, None, &[], std::slice::from_ref(&valid))?;
-        assert!(positive.obligations.keys().any(|key| matches!(&key.subject,
+        let (positive, _) = prepare_scope(&session, None, &[], std::slice::from_ref(&valid))?;
+        assert!(positive.derivation().obligations.keys().any(|key| matches!(&key.subject,
             ScopeSubject::Scenario(scope) if scope.participants().len() == 2 && scope.dependencies().len() == 1)));
         for invalid in [
             "account.create.signup.otp#valid_code_advances=scenario.cli",
@@ -795,7 +761,7 @@ mod tests {
             "account.create.signup.identifier#email_default=scenario.cli@1",
         ] {
             assert!(
-                derive_with_policy(&session, None, &[], &[invalid.to_owned()]).is_err(),
+                prepare_scope(&session, None, &[], &[invalid.to_owned()]).is_err(),
                 "{invalid}"
             );
         }
@@ -805,10 +771,14 @@ mod tests {
         ] {
             assert!(selection_request_with_scopes(None, &[], &[valid.clone(), second]).is_err());
         }
-        let (_, omitted) = derive_with_policy(&session, None, &[], &[])?;
+        let (omitted, _) = prepare_scope(&session, None, &[], &[])?;
         assert!(
-            omitted.unresolved.iter().any(|coordinate| coordinate.reason
-                == eqm_engine::UnresolvedReason::MissingScopeAuthority)
+            omitted
+                .derivation()
+                .unresolved
+                .iter()
+                .any(|coordinate| coordinate.reason
+                    == eqm_engine::UnresolvedReason::MissingScopeAuthority)
         );
         Ok(())
     }

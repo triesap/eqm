@@ -4,11 +4,12 @@ use super::{CommandExecution, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
+use eqm_application::evaluation::local_acquisition_profiles;
 use eqm_domain::{RepoPath, Sha256Digest, ToolVersion, UtcInstant};
 use eqm_protocol::{
     AttestResultDto, AttestationPredicateDto, AttestationSubjectDto, CommandIdentity,
     EvaluationModeDto, EvidenceResultDto, EvidenceSubjectDto, InTotoStatementDto,
-    InvocationContextDto, ProfileValueDto, ReportEnvelope, SubjectDigestDto,
+    InvocationContextDto, ReportEnvelope, SubjectDigestDto,
 };
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -27,8 +28,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let requested = option_values(&parsed, "--evidence");
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
-    let (selection, derived) =
-        evaluation::derive_with_policy(&session, policy.as_deref(), &profiles, &scenarios)?;
+    let (scope, _) = evaluation::prepare_scope(&session, policy.as_deref(), &profiles, &scenarios)?;
     let paths = evidence_paths(&session, &requested)?;
     if paths.is_empty() {
         return Err("attestation requires at least one validated evidence result".into());
@@ -59,29 +59,15 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             .map(|value| value.release_record_digest.as_deref()),
         "release record digest",
     )?;
-    let profile_values = selected_profile_values(&selection)?;
+    let profile_values = local_acquisition_profiles(scope.selection())?;
     if evidence
         .iter()
         .any(|value| value.profile_values != profile_values)
     {
         return Err("evidence profile values do not bind the prepared selection".into());
     }
-    let conformance = conformance(&evidence);
-    let targets = evidence
-        .iter()
-        .map(|value| value.target.as_str())
-        .collect::<BTreeSet<_>>();
-    let equivalence = if conformance == "conformant" && targets.len() > 1 {
-        "equivalent"
-    } else {
-        "unknown"
-    };
     let release_status = if release_record_digest.is_some() {
-        if conformance == "conformant" {
-            "pass"
-        } else {
-            "unknown"
-        }
+        "unknown"
     } else {
         "not_applicable"
     };
@@ -117,8 +103,9 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             release_record_digest,
             trust_config_digest: trust_config_digest(&session).to_string(),
             evaluated_at: evaluated_at()?.to_string(),
-            conformance: conformance.to_owned(),
-            equivalence: equivalence.to_owned(),
+            // The unsigned path has no verifier that can establish either verdict.
+            conformance: "unknown".to_owned(),
+            equivalence: "unknown".to_owned(),
             release_status: release_status.to_owned(),
             waivers: session
                 .finalized()
@@ -140,7 +127,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         Some(session.workspace_digest()),
         context(offline)?,
         Some(result),
-        evaluation::scope_diagnostics(&derived)?
+        evaluation::scope_diagnostics(scope.derivation())?
             .iter()
             .map(eqm_protocol::DiagnosticDto::from_domain)
             .collect(),
@@ -329,31 +316,6 @@ fn common_optional<'a>(
     Ok(first)
 }
 
-pub(super) fn selected_profile_values(
-    selection: &eqm_engine::SelectedPolicyProfiles<'_>,
-) -> Result<Vec<ProfileValueDto>, Box<dyn Error>> {
-    let mut values = Vec::new();
-    for selected in selection.profiles().values() {
-        for (dimension, value) in selected.values() {
-            values.push(ProfileValueDto::from_parts(
-                selected.id(),
-                selected.revision(),
-                dimension,
-                value.as_ref().ok_or("unknown selected profile value")?,
-            ));
-        }
-    }
-    values.sort_unstable();
-    Ok(values)
-}
-
-fn conformance(_evidence: &[EvidenceResultDto]) -> &'static str {
-    // Evidence files carry claims, not verification authority. This command has
-    // no configured CI transport or signature verifier in v1, so an unsigned
-    // statement must not promote those claims into a conformance conclusion.
-    "unknown"
-}
-
 pub(super) fn trust_config_digest(session: &PreparedSession) -> Sha256Digest {
     Sha256Digest::hash_content(
         format!("eqm:v1:trust-config\0{}", session.workspace_digest()).as_bytes(),
@@ -476,8 +438,8 @@ mod tests {
         )?;
         let request = SessionRequest::new(Default::default(), crate::cli::CommandName::Attest);
         let session = prepare(&request, root)?;
-        let (selection, _) = evaluation::derive_with_policy(&session, None, &[], &[])?;
-        let profiles = serde_json::to_value(selected_profile_values(&selection)?)?;
+        let (scope, _) = evaluation::prepare_scope(&session, None, &[], &[])?;
+        let profiles = serde_json::to_value(local_acquisition_profiles(scope.selection())?)?;
         let repository = repository_identity(root)?;
         let commit = git_output(root, &["rev-parse", "HEAD"])?;
         let digest = session.workspace_digest().to_string();

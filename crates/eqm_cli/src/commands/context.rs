@@ -149,10 +149,7 @@ pub(crate) fn execute_at(
             .explain(&obligation.key)
             .ok_or("evaluated obligation is unavailable")?;
         let dto = evaluation::evaluated_obligation_dto(obligation, &explanation)?;
-        if !matches!(
-            dto.status,
-            FacetStatusDto::Satisfied | FacetStatusDto::Waived | FacetStatusDto::NotApplicable
-        ) {
+        if evaluation::is_blocking_facet_status(dto.status) {
             findings.insert(FindingDto {
                 diagnostic_code: "EQM-E0500".to_owned(),
                 obligation: Some(dto.id.clone()),
