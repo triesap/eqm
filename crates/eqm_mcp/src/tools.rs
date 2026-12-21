@@ -3,6 +3,7 @@
 use eqm_application::query::{CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE};
 use eqm_domain::{TargetId, UnitId};
 use eqm_protocol::RESULT_SCHEMA;
+use eqm_runner::CancellationToken;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -42,9 +43,30 @@ pub trait McpReadToolHandler {
     /// Invokes one already validated read-only tool.
     fn invoke(&self, tool: ReadTool, input: &Value) -> Result<Value, McpToolError>;
 
+    /// Invokes a read tool with the session's cooperative cancellation signal.
+    fn invoke_cancellable(
+        &self,
+        tool: ReadTool,
+        input: &Value,
+        cancellation: &CancellationToken,
+    ) -> Result<Value, McpToolError> {
+        require_active(cancellation)?;
+        self.invoke(tool, input)
+    }
+
     /// Returns a preview for an admitted verification request.
     fn invoke_verify(&self, _input: &Value) -> Result<Value, McpToolError> {
         Err(McpToolError::Invocation)
+    }
+
+    /// Previews verification with the session's cooperative cancellation signal.
+    fn invoke_verify_cancellable(
+        &self,
+        input: &Value,
+        cancellation: &CancellationToken,
+    ) -> Result<Value, McpToolError> {
+        require_active(cancellation)?;
+        self.invoke_verify(input)
     }
 }
 
@@ -89,8 +111,11 @@ pub fn verify_tool_schema() -> Value {
 pub(super) fn call_verify_tool(
     handler: &impl McpReadToolHandler,
     input: &Value,
+    cancellation: &CancellationToken,
 ) -> Result<McpToolResult, McpToolError> {
-    let structured_content = handler.invoke_verify(input)?;
+    require_active(cancellation)?;
+    let structured_content = handler.invoke_verify_cancellable(input, cancellation)?;
+    require_active(cancellation)?;
     validate_command_envelope("verify", &structured_content)?;
     Ok(McpToolResult { structured_content })
 }
@@ -101,11 +126,29 @@ pub fn call_read_tool(
     name: &str,
     input: &Value,
 ) -> Result<McpToolResult, McpToolError> {
+    call_read_tool_cancellable(handler, name, input, &CancellationToken::default())
+}
+
+pub(super) fn call_read_tool_cancellable(
+    handler: &impl McpReadToolHandler,
+    name: &str,
+    input: &Value,
+    cancellation: &CancellationToken,
+) -> Result<McpToolResult, McpToolError> {
+    require_active(cancellation)?;
     let tool = parse_tool(name)?;
     validate_input(tool, input)?;
-    let structured_content = handler.invoke(tool, input)?;
+    let structured_content = handler.invoke_cancellable(tool, input, cancellation)?;
+    require_active(cancellation)?;
     validate_envelope(tool, &structured_content)?;
     Ok(McpToolResult { structured_content })
+}
+
+fn require_active(cancellation: &CancellationToken) -> Result<(), McpToolError> {
+    if cancellation.is_cancelled() {
+        return Err(McpToolError::Cancelled);
+    }
+    Ok(())
 }
 
 fn parse_tool(name: &str) -> Result<ReadTool, McpToolError> {
@@ -232,6 +275,8 @@ pub enum McpToolError {
     Invocation,
     /// Delegated output is not the corresponding common result envelope.
     InvalidResult,
+    /// The host canceled the active session.
+    Cancelled,
 }
 
 impl Display for McpToolError {
@@ -283,6 +328,13 @@ mod tests {
         assert!(validate_verify_input(&json!({"dry_run":true})).is_ok());
         assert!(validate_verify_input(&json!({})).is_err());
         assert!(validate_verify_input(&json!({"dry_run":false})).is_err());
-        assert!(call_verify_tool(&Handler, &json!({"dry_run":true})).is_err());
+        assert!(
+            call_verify_tool(
+                &Handler,
+                &json!({"dry_run":true}),
+                &CancellationToken::default()
+            )
+            .is_err()
+        );
     }
 }

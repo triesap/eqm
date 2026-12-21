@@ -112,7 +112,7 @@ fn execute_authorized_with_report(
         },
     )?;
     if dry_run {
-        return render_preview(&session, &plan, &request.global);
+        return render_preview(&session, &plan, &request.global, cancellation);
     }
     let diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
     let acquired = execute_verification_plan(
@@ -143,9 +143,10 @@ pub(super) fn render_preview(
     session: &PreparedSession,
     plan: &PreparedVerificationPlan<'_>,
     options: &GlobalOptions,
+    cancellation: &CancellationToken,
 ) -> Result<CommandExecution, Box<dyn Error>> {
     let diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
-    let preview = plan.preview()?;
+    let preview = plan.preview_cancellable(cancellation)?;
     let exit_code = u8::from(!preview.unresolved.is_empty());
     let heading = if preview.invocations.is_empty() && preview.unresolved.is_empty() {
         "Verification dry run\nNo invocations selected\n".to_owned()

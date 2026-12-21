@@ -454,6 +454,7 @@ dependencies = [
  "eqm_engine",
  "eqm_protocol",
  "eqm_runner",
+ "getrandom 0.4.3",
  "serde_json",
 ]
 

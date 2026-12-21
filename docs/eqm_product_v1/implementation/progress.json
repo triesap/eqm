@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S162",
+ "next_step": "S163",
  "implementation": "in_progress",
- "local_verification": "S161 accepted. Native macOS arm64 MCP operation admission, audit and untrusted-data coverage, standard gate and independent review passed. 161 numbered steps accepted.",
+ "local_verification": "S162 accepted. Native macOS arm64 MCP frame and response budgets, generation-bound pages and lifecycle, standard gate and independent review passed. 162 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3061,7 +3061,7 @@
   {
    "id": "S161",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "55e441d3177a6ec31e9934d772f6d3120688afbe",
    "report": "implementation/reports/S161.md",
    "verification": ["MCP operation admission is bound to startup permission and mandatory audit with no execution authority from product text or client claims", "resource labels remain visible and the standalone preview uses the startup selection without acquisition", "native owning and full standard, package structure and independent source and evidence review passed"],
    "baseline_exceptions": [],
@@ -3069,11 +3069,12 @@
   },
   {
    "id": "S162",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S162.md",
+   "verification": ["MCP enforces complete frame and response budgets with bounded errors and one synchronous stdio request", "resource listing continues only within the held generation and shutdown or cancellation leaves unread requests undispatched", "native MCP and CLI owning and full standard, package structure and independent source and evidence review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S163",
@@ -3791,7 +3792,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S161 accepted. S162 pending.",
+ "planning_status": "DEV-037 product scope approved. S162 accepted. S163 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3916,10 +3917,10 @@
    "first_step": "S158",
    "last_step": "S164",
    "status": "in_progress",
-   "completed_steps": 4,
+   "completed_steps": 5,
    "total_steps": 7,
-   "accepted_steps": 4,
-   "next_step": "S162"
+   "accepted_steps": 5,
+   "next_step": "S163"
   },
   {
    "id": "EQM-P12",
@@ -4168,7 +4169,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S162",
+ "next_checkpoint": "S163",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5272,7 +5273,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S162",
+ "first_unfinished_original_step": "S163",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

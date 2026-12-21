@@ -16,6 +16,7 @@ use eqm_protocol::{
     CommandIdentity, CommandResultDto, DiagnosticDto, EvaluationModeDto, InvocationContextDto,
     ReportEnvelope,
 };
+use eqm_runner::CancellationToken;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -235,7 +236,14 @@ impl McpReadToolHandler for CliReadToolHandler<'_, '_> {
         }
     }
 
-    fn invoke_verify(&self, input: &Value) -> Result<Value, McpToolError> {
+    fn invoke_verify_cancellable(
+        &self,
+        input: &Value,
+        cancellation: &CancellationToken,
+    ) -> Result<Value, McpToolError> {
+        if cancellation.is_cancelled() {
+            return Err(McpToolError::Cancelled);
+        }
         if input["dry_run"].as_bool() != Some(true) {
             return Err(McpToolError::Invocation);
         }
@@ -258,7 +266,7 @@ impl McpReadToolHandler for CliReadToolHandler<'_, '_> {
             },
         )
         .map_err(|_| McpToolError::Invocation)?;
-        commands::verify::render_preview(workspace, &plan, &options)
+        commands::verify::render_preview(workspace, &plan, &options, cancellation)
             .map(|execution| execution.payload.json)
             .map_err(|_| McpToolError::Invocation)
     }
@@ -867,9 +875,13 @@ target = "android"
             fn invoke(&self, tool: ReadTool, input: &Value) -> Result<Value, McpToolError> {
                 self.handler.invoke(tool, input)
             }
-            fn invoke_verify(&self, input: &Value) -> Result<Value, McpToolError> {
+            fn invoke_verify_cancellable(
+                &self,
+                input: &Value,
+                cancellation: &CancellationToken,
+            ) -> Result<Value, McpToolError> {
                 self.calls.set(self.calls.get() + 1);
-                self.handler.invoke_verify(input)
+                self.handler.invoke_verify_cancellable(input, cancellation)
             }
         }
         let handler = CountingHandler {
@@ -886,7 +898,8 @@ target = "android"
                 .iter()
                 .map(Value::to_string)
                 .collect::<Vec<_>>()
-                .join("\n");
+                .join("\n")
+                + "\n";
             let mut output = Vec::new();
             eqm_mcp::serve(
                 &mcp,
@@ -933,6 +946,25 @@ target = "android"
         );
         assert_eq!(handler.calls.get(), 0);
 
+        let mut audit = Vec::new();
+        let mut output = Vec::new();
+        let incomplete = input
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        eqm_mcp::serve(
+            &mcp,
+            &handler,
+            Cursor::new(incomplete),
+            &mut output,
+            true,
+            Some(&mut audit),
+        )?;
+        assert_eq!(String::from_utf8(output)?.lines().count(), 2);
+        assert_eq!(handler.calls.get(), 0);
+        assert!(audit.is_empty());
+
         let mut operations = input.to_vec();
         operations.extend([
             json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"eqm_verify","arguments":{"dry_run":true}}}),
@@ -944,7 +976,6 @@ target = "android"
             json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"eqm_verify","arguments":{}}}),
         ]);
         fs::write(root.join("eqm.toml"), b"invalid after startup")?;
-        let mut audit = Vec::new();
         let allowed = run(&operations, true, Some(&mut audit))?;
         assert_eq!(handler.calls.get(), 1);
         assert_eq!(
@@ -983,6 +1014,164 @@ target = "android"
     }
 
     #[test]
+    fn stdio_shutdown_and_backpressure_leave_no_queued_verification() -> Result<(), Box<dyn Error>>
+    {
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        let request = SessionRequest::new(Default::default(), CommandName::McpServe);
+        let workspace = prepare(&request, root)?;
+        let mcp = prepare_snapshot(&workspace, &request.global)?;
+        let handler = CliReadToolHandler::new(root, &mcp, &request);
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":eqm_mcp::MCP_PROTOCOL_VERSION}});
+        let deep = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}0{}}}",
+            "[".repeat(512),
+            "]".repeat(512)
+        );
+        let long_id = json!({"jsonrpc":"2.0","id":"x".repeat(1024),"method":"ping"});
+        let shutdown = json!({"jsonrpc":"2.0","id":3,"method":"eqm/shutdown"});
+        let preview = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"eqm_verify","arguments":{"dry_run":true}}});
+        let frames = format!("{init}\n{deep}\n{long_id}\n{shutdown}\n{preview}\n");
+        let mut output = Vec::new();
+        let mut audit = Vec::new();
+        eqm_mcp::serve(
+            &mcp,
+            &handler,
+            Cursor::new(frames),
+            &mut output,
+            true,
+            Some(&mut audit),
+        )?;
+        let replies = String::from_utf8(output)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(replies.len(), 4);
+        assert_eq!(replies[1]["error"]["code"], -32700);
+        assert_eq!(replies[2]["id"], Value::Null);
+        assert_eq!(replies[2]["error"]["code"], -32600);
+        assert_eq!(replies[3]["id"], 3);
+        assert!(replies[3]["result"].is_object());
+        assert!(audit.is_empty());
+
+        let oversized = "x".repeat(4 * 1024 * 1024 + 2);
+        let frames = format!("{init}\n{oversized}\n{preview}\n");
+        let mut output = Vec::new();
+        eqm_mcp::serve(
+            &mcp,
+            &handler,
+            Cursor::new(frames),
+            &mut output,
+            true,
+            Some(&mut audit),
+        )?;
+        let replies = String::from_utf8(output)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[1]["error"]["code"], -32600);
+        assert!(audit.is_empty());
+
+        struct ClosedClient;
+        impl io::Write for ClosedClient {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len().min(16))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let frames = format!("{init}\n{preview}\n");
+        assert_eq!(
+            eqm_mcp::serve(
+                &mcp,
+                &handler,
+                Cursor::new(frames),
+                ClosedClient,
+                true,
+                Some(&mut audit)
+            ),
+            Err(eqm_mcp::McpServerError::Io)
+        );
+        assert!(audit.is_empty());
+
+        struct CancellingClient<'a> {
+            bytes: Vec<u8>,
+            cancellation: &'a eqm_runner::CancellationToken,
+        }
+        impl io::Write for CancellingClient<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(&bytes[..bytes.len().min(16)])
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.cancellation.cancel();
+                Ok(())
+            }
+        }
+        let cancellation = eqm_runner::CancellationToken::default();
+        let mut client = CancellingClient {
+            bytes: Vec::new(),
+            cancellation: &cancellation,
+        };
+        eqm_mcp::serve_cancellable(
+            &mcp,
+            &handler,
+            Cursor::new(format!("{init}\n{preview}\n")),
+            &mut client,
+            true,
+            Some(&mut audit),
+            &cancellation,
+        )?;
+        let reply: Value = serde_json::from_slice(&client.bytes)?;
+        assert_eq!(reply["id"], 1);
+        assert!(audit.is_empty());
+
+        struct ActivePreview(std::cell::Cell<usize>);
+        impl McpReadToolHandler for ActivePreview {
+            fn invoke(&self, _: ReadTool, _: &Value) -> Result<Value, McpToolError> {
+                Err(McpToolError::Invocation)
+            }
+            fn invoke_verify_cancellable(
+                &self,
+                _: &Value,
+                cancellation: &CancellationToken,
+            ) -> Result<Value, McpToolError> {
+                self.0.set(self.0.get() + 1);
+                std::thread::scope(|scope| scope.spawn(|| cancellation.cancel()).join())
+                    .map_err(|_| McpToolError::Invocation)?;
+                assert!(cancellation.is_cancelled());
+                Ok(json!({"schema":RESULT_SCHEMA.to_string(),"command":"verify","result":{}}))
+            }
+        }
+        let active = ActivePreview(std::cell::Cell::new(0));
+        let cancellation = CancellationToken::default();
+        let mut output = Vec::new();
+        eqm_mcp::serve_cancellable(
+            &mcp,
+            &active,
+            Cursor::new(format!("{init}\n{preview}\n{preview}\n")),
+            &mut output,
+            true,
+            Some(&mut audit),
+            &cancellation,
+        )?;
+        assert_eq!(serde_json::from_slice::<Value>(&output)?["id"], 1);
+        assert_eq!(active.0.get(), 1);
+        let audit = String::from_utf8(audit)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0]["decision"], "admitted");
+        assert_eq!(audit[1]["decision"], "canceled");
+        assert!(!root.join(".eqm").exists());
+        assert!(parse(["mcp", "serve", "--transport", "http"]).is_err());
+        assert!(parse(["mcp", "http"]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn product_description_remains_labeled_in_context_over_stdio() -> Result<(), Box<dyn Error>> {
         let repository = crate::test_support::example_repository()?;
         let root = repository.path();
@@ -1012,7 +1201,8 @@ target = "android"
             .iter()
             .map(Value::to_string)
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n")
+            + "\n";
         let mut output = Vec::new();
         eqm_mcp::serve(&mcp, &handler, Cursor::new(input), &mut output, false, None)?;
         let responses = String::from_utf8(output)?

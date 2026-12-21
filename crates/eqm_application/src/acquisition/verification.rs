@@ -155,11 +155,20 @@ impl PreparedVerificationPlan<'_> {
 
     /// Bounded read-only inspection of this exact plan.
     pub fn preview(&self) -> Result<AcquisitionPreviewDto, Box<dyn Error>> {
+        self.preview_cancellable(&CancellationToken::default())
+    }
+
+    /// Bounded inspection that stops between invocation resolutions when canceled.
+    pub fn preview_cancellable(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<AcquisitionPreviewDto, Box<dyn Error>> {
         prepare_preview(
             self.session,
             &self.selected,
             self.context_digest,
             self.offline,
+            Some(cancellation),
         )
     }
 
@@ -373,7 +382,7 @@ pub fn execute_verification_plan(
     if offline {
         return Err(AcquisitionError::OfflineUnavailable.into());
     }
-    let candidate = prepare_preview(session, plan, context_digest, offline)?;
+    let candidate = prepare_preview(session, plan, context_digest, offline, None)?;
     let mut admitted = Vec::with_capacity(plan.len());
     for &(binding, specification) in plan {
         let definition = selected_runner(session, specification)?;
@@ -490,6 +499,7 @@ pub fn execute_verification_plan(
                 &[(binding, specification)],
                 context_digest,
                 offline,
+                None,
             )?;
             if fresh.invocations.len() != 1 || fresh.invocations.first() != Some(*approved) {
                 return Err(AcquisitionError::Unauthorized.into());
@@ -780,6 +790,7 @@ fn prepare_preview(
     selected: &[(&eqm_domain::Binding, &eqm_domain::EvidenceSpecification)],
     context: Sha256Digest,
     offline: bool,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<AcquisitionPreviewDto, Box<dyn Error>> {
     if selected.len() > MAX_PREVIEW_INVOCATIONS {
         return Err("acquisition preview exceeds the invocation limit".into());
@@ -789,6 +800,9 @@ fn prepare_preview(
     let mut remaining_bytes = 4 * eqm_domain::MAX_RAW_EVIDENCE_BYTES;
     let mut remaining_payload = eqm_domain::MAX_RAW_EVIDENCE_BYTES;
     for (binding, specification) in selected {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err("verification preview canceled".into());
+        }
         let resolved = (|| -> Result<_, Box<dyn Error>> {
             let runner = selected_runner(session, specification)?;
             let target = session
@@ -828,6 +842,9 @@ fn prepare_preview(
                 unresolved.push(failure);
             }
         }
+    }
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err("verification preview canceled".into());
     }
     Ok(AcquisitionPreviewDto::new(
         session.workspace_digest(),

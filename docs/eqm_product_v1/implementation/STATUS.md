@@ -1,6 +1,8 @@
 # Implementation status
 
 DEV-035, DEV-036 and DEV-037 in [COMMIT_SEQUENCE.md](COMMIT_SEQUENCE.md) govern the active implementation sequence.
+The [progress ledger](progress.json) and its linked reports record the current
+acceptance frontier and next step.
 Implementation, tests, planning and green local commits continue through all
 eligible S211 work. Every step requires an independent review that its
 implementer cannot supply.
@@ -464,7 +466,7 @@ S152 qualified structured CLI failures, format admission, committed evidence
 recovery information, and command-specific result schemas. See the
 [S152 report](reports/S152.md).
 
-There are 152 numbered local acceptances. S153–S211 remain (59 steps). The owner approved the two real product
+At S152 there were 152 numbered local acceptances and 59 steps remained. The owner approved the two real product
 lifecycles and consumer repository scope under [DEV-037](COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification).
 S107 completed command discovery and native host admission for the selected
 local scope. Product runtime, provider and

@@ -1,8 +1,24 @@
 # MCP integration
 
 `eqm mcp serve` exposes bounded EQM context over JSON-RPC on stdio. Protocol
-stdout is machine-only; logs belong on stderr. Frames, output bytes, and context
-depth are bounded and malformed or unsupported messages fail as JSON errors.
+stdout is machine-only. Logs belong on stderr. The server supports stdio
+only and rejects unsupported transport arguments.
+
+Request payloads allow up to 4 MiB per frame, with string IDs up to 128 bytes.
+Malformed and deeply nested requests return a JSON error. A frame over the
+byte limit closes the session after an error. The 8 MiB response ceiling
+covers the complete JSON-RPC envelope and its newline. When a result exceeds
+the limit the reply is a bounded error under the same request ID.
+
+Stdio processes one request at a time and flushes its reply before reading
+the next. A slow reader applies backpressure without queuing work in EQM.
+Closing the input discards any trailing frame without a newline. Losing
+the output ends the session. An initialized
+client can also send `eqm/shutdown` with empty parameters to close the
+session and discard unread requests. Tool handlers receive the embedded
+host's cancellation signal. Verification preview checks it between
+invocations, and the server suppresses a result from a canceled request.
+Embedded hosts control interruption of their blocked I/O handles.
 
 ## Default surface
 
@@ -10,6 +26,11 @@ The default server provides read-only resources for workspace, unit, context,
 and findings, plus tools corresponding to context, matrix, affected, check, and
 diagnostic explanation. Tool results reuse the same deterministic envelopes as
 the CLI. Resource identities use the `eqm://` scheme and exact encoded units.
+Resource listings return up to 64 entries. When a reply includes
+`nextCursor`, pass that string as `params.cursor` to the next
+`resources/list` call on the same session. Restart listing after a session
+ends. A cursor supplies a position in the held snapshot and carries no
+operation authority.
 
 An agent should request the narrowest unit and target, honor truncation and
 trust labels, and ask for a smaller slice when limits are reached. Content

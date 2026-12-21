@@ -1,11 +1,16 @@
 //! Current-version line-framed JSON-RPC MCP stdio server.
 
-use crate::tools::{call_verify_tool, validate_verify_input};
+use crate::resources::ResourceCatalog;
+use crate::tools::{call_read_tool_cancellable, call_verify_tool, validate_verify_input};
 use crate::{
-    McpReadToolHandler, McpResourceUri, PreparedMcpSession, ResourceTrust, call_read_tool,
-    list_resources, read_resource, read_tool_schemas, verify_tool_schema,
+    McpReadToolHandler, McpResourceUri, PreparedMcpSession, ResourceTrust, list_resources,
+    read_resource, read_tool_schemas, verify_tool_schema,
 };
 use eqm_domain::Sha256Digest;
+use eqm_protocol::{
+    BoundedJsonError, MAX_REPORT_JSON_BYTES, parse_strict_limited, to_bounded_json,
+};
+use eqm_runner::CancellationToken;
 use serde_json::{Map, Value, json};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -14,31 +19,113 @@ use std::io::{BufRead, Write};
 /// The sole supported v1 MCP protocol revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ID_BYTES: usize = 128;
+// A control character in a string ID can occupy six serialized bytes.
+const MIN_RESPONSE_BYTES: usize = MAX_ID_BYTES * 6 + 256;
 
-/// Serves newline-delimited JSON-RPC until EOF without writing logs to protocol output.
+#[derive(Clone, Copy)]
+struct ResponseBudget(usize);
+
+impl ResponseBudget {
+    fn new(bytes: usize) -> Result<Self, McpServerError> {
+        if !(MIN_RESPONSE_BYTES..=MAX_REPORT_JSON_BYTES).contains(&bytes) {
+            return Err(McpServerError::InvalidBudget);
+        }
+        Ok(Self(bytes))
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Lifecycle {
+    AwaitingInitialization,
+    Active,
+    Stopped,
+}
+
+struct Transport<'a> {
+    catalog: ResourceCatalog,
+    lifecycle: Lifecycle,
+    verification_audit: Option<&'a mut dyn Write>,
+    cancellation: CancellationToken,
+}
+
+/// Serves newline-delimited JSON-RPC without writing logs to protocol output.
 pub fn serve(
+    session: &PreparedMcpSession<'_>,
+    handler: &impl McpReadToolHandler,
+    input: impl BufRead,
+    output: impl Write,
+    allow_verify: bool,
+    audit: Option<&mut dyn Write>,
+) -> Result<(), McpServerError> {
+    serve_cancellable(
+        session,
+        handler,
+        input,
+        output,
+        allow_verify,
+        audit,
+        &CancellationToken::default(),
+    )
+}
+
+/// Serves one stdio generation with cooperative host cancellation.
+/// The host controls interruption of a blocked read or write on its handles.
+pub fn serve_cancellable(
+    session: &PreparedMcpSession<'_>,
+    handler: &impl McpReadToolHandler,
+    input: impl BufRead,
+    output: impl Write,
+    allow_verify: bool,
+    audit: Option<&mut dyn Write>,
+    cancellation: &CancellationToken,
+) -> Result<(), McpServerError> {
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    let catalog = ResourceCatalog::new(list_resources(session)).map_err(|_| McpServerError::Io)?;
+    let transport = Transport {
+        catalog,
+        lifecycle: Lifecycle::AwaitingInitialization,
+        verification_audit: audit.filter(|_| allow_verify),
+        cancellation: cancellation.clone(),
+    };
+    serve_bounded(
+        session,
+        handler,
+        input,
+        output,
+        transport,
+        ResponseBudget::new(MAX_REPORT_JSON_BYTES)?,
+    )
+}
+
+// Stdio owns one active frame and uses response delivery as backpressure.
+// It starts no tasks that could outlive an EOF, shutdown or transport error.
+fn serve_bounded(
     session: &PreparedMcpSession<'_>,
     handler: &impl McpReadToolHandler,
     mut input: impl BufRead,
     mut output: impl Write,
-    allow_verify: bool,
-    audit: Option<&mut dyn Write>,
+    mut transport: Transport<'_>,
+    budget: ResponseBudget,
 ) -> Result<(), McpServerError> {
-    let mut verification_audit = audit.filter(|_| allow_verify);
-    let mut initialized = false;
     let mut frame = Vec::new();
-    loop {
+    while !transport.cancellation.is_cancelled() {
         frame.clear();
-        let (count, oversized) = read_bounded_frame(&mut input, &mut frame)?;
-        if count == 0 {
+        let (count, oversized) =
+            read_bounded_frame(&mut input, &mut frame, &transport.cancellation)?;
+        if count == 0 || transport.cancellation.is_cancelled() {
             break;
         }
         if oversized {
             write_response(
                 &mut output,
                 error(Value::Null, -32600, "frame exceeds v1 limit"),
+                budget,
+                &transport.cancellation,
             )?;
-            continue;
+            break;
         }
         while matches!(frame.last(), Some(b'\n' | b'\r')) {
             frame.pop();
@@ -47,13 +134,20 @@ pub fn serve(
             write_response(
                 &mut output,
                 error(Value::Null, -32700, "empty JSON-RPC frame"),
+                budget,
+                &transport.cancellation,
             )?;
             continue;
         }
-        let request: Value = match serde_json::from_slice(&frame) {
+        let request = match parse_strict_limited(&frame, MAX_FRAME_BYTES) {
             Ok(value) => value,
             Err(_) => {
-                write_response(&mut output, error(Value::Null, -32700, "malformed JSON"))?;
+                write_response(
+                    &mut output,
+                    error(Value::Null, -32700, "malformed JSON"),
+                    budget,
+                    &transport.cancellation,
+                )?;
                 continue;
             }
         };
@@ -61,20 +155,25 @@ pub fn serve(
             write_response(
                 &mut output,
                 error(Value::Null, -32600, "request must be an object"),
+                budget,
+                &transport.cancellation,
             )?;
             continue;
         };
-        let id = object.get("id").cloned();
-        let notification = id.is_none();
-        let response = dispatch(
-            session,
-            handler,
-            object,
-            &mut initialized,
-            &mut verification_audit,
-        );
-        if !notification {
-            write_response(&mut output, response.unwrap_or_else(|response| response))?;
+        let response = dispatch(session, handler, object, &mut transport);
+        if transport.cancellation.is_cancelled() {
+            break;
+        }
+        if object.contains_key("id") {
+            write_response(
+                &mut output,
+                response.unwrap_or_else(|response| response),
+                budget,
+                &transport.cancellation,
+            )?;
+        }
+        if transport.lifecycle == Lifecycle::Stopped {
+            break;
         }
     }
     Ok(())
@@ -83,58 +182,60 @@ pub fn serve(
 fn read_bounded_frame(
     input: &mut impl BufRead,
     frame: &mut Vec<u8>,
+    cancellation: &CancellationToken,
 ) -> Result<(usize, bool), McpServerError> {
-    let mut consumed = 0_usize;
-    let mut oversized = false;
-    loop {
+    while !cancellation.is_cancelled() {
         let available = input.fill_buf().map_err(|_| McpServerError::Io)?;
         if available.is_empty() {
-            oversized |= frame.len() > MAX_FRAME_BYTES;
-            return Ok((consumed, oversized));
+            return Ok(if frame.len() > MAX_FRAME_BYTES {
+                (frame.len(), true)
+            } else {
+                (0, false)
+            });
         }
-        let end = available
+        let remaining = (MAX_FRAME_BYTES + 2) - frame.len();
+        let available = &available[..available.len().min(remaining)];
+        let consumed = available
             .iter()
             .position(|byte| *byte == b'\n')
             .map_or(available.len(), |index| index + 1);
-        consumed = consumed.saturating_add(end);
-        if !oversized {
-            let remaining = (MAX_FRAME_BYTES + 2).saturating_sub(frame.len());
-            let copied = end.min(remaining);
-            frame.extend_from_slice(&available[..copied]);
-            oversized = copied < end;
-        }
-        let ended = available[..end].last() == Some(&b'\n');
-        input.consume(end);
+        let ended = available[..consumed].last() == Some(&b'\n');
+        frame.extend_from_slice(&available[..consumed]);
+        input.consume(consumed);
         if ended {
             let payload_len = frame
                 .strip_suffix(b"\n")
                 .and_then(|value| value.strip_suffix(b"\r").or(Some(value)))
                 .map_or(frame.len(), <[u8]>::len);
-            oversized |= payload_len > MAX_FRAME_BYTES;
-            return Ok((consumed, oversized));
+            return Ok((frame.len(), payload_len > MAX_FRAME_BYTES));
         }
         if frame.len() > MAX_FRAME_BYTES + 1 {
-            oversized = true;
+            return Ok((frame.len(), true));
         }
     }
+    Ok((0, false))
 }
 
 fn dispatch(
     session: &PreparedMcpSession<'_>,
     handler: &impl McpReadToolHandler,
     object: &Map<String, Value>,
-    initialized: &mut bool,
-    verification_audit: &mut Option<&mut dyn Write>,
+    transport: &mut Transport<'_>,
 ) -> Result<Value, Value> {
     let id = object.get("id").cloned().unwrap_or(Value::Null);
+    if transport.cancellation.is_cancelled() {
+        return Err(error(Value::Null, -32000, "session canceled"));
+    }
+    if object.get("id").is_some_and(|value| {
+        !(value.is_number() || value.as_str().is_some_and(|id| id.len() <= MAX_ID_BYTES))
+    }) {
+        return Err(error(Value::Null, -32600, "invalid JSON-RPC request ID"));
+    }
     if object
         .keys()
         .any(|key| !matches!(key.as_str(), "jsonrpc" | "id" | "method" | "params"))
         || object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
         || object.get("method").and_then(Value::as_str).is_none()
-        || object
-            .get("id")
-            .is_some_and(|value| !(value.is_string() || value.is_number()))
     {
         return Err(error(id, -32600, "invalid JSON-RPC request"));
     }
@@ -150,7 +251,7 @@ fn dispatch(
         if version != Some(MCP_PROTOCOL_VERSION) {
             return Err(error(id, -32602, "unsupported MCP protocol version"));
         }
-        *initialized = true;
+        transport.lifecycle = Lifecycle::Active;
         return Ok(success(
             id,
             json!({
@@ -160,16 +261,20 @@ fn dispatch(
             }),
         ));
     }
-    if !*initialized {
+    if transport.lifecycle != Lifecycle::Active {
         return Err(error(id, -32002, "server is not initialized"));
     }
     match method {
         "notifications/initialized" => Ok(success(id, json!({}))),
         "ping" => Ok(success(id, json!({}))),
-        "resources/list" => Ok(success(
-            id,
-            json!({"resources":list_resources(session).into_iter().map(|uri| json!({"uri":uri.to_string(),"name":uri.to_string(),"mimeType":"application/json"})).collect::<Vec<_>>() }),
-        )),
+        "eqm/shutdown" => {
+            if !params.as_object().is_some_and(Map::is_empty) {
+                return Err(error(id, -32602, "shutdown requires empty params"));
+            }
+            transport.lifecycle = Lifecycle::Stopped;
+            Ok(success(id, json!({})))
+        }
+        "resources/list" => list_resource_page(&transport.catalog, id, &params),
         "resources/read" => {
             let uri = params
                 .as_object()
@@ -195,7 +300,10 @@ fn dispatch(
                 .into_iter()
                 .map(|(name, input_schema)| json!({"name":name,"inputSchema":input_schema}))
                 .collect::<Vec<_>>();
-            if verification_audit.is_some() {
+            if !params.as_object().is_some_and(Map::is_empty) {
+                return Err(error(id, -32602, "tools list requires empty params"));
+            }
+            if transport.verification_audit.is_some() {
                 tools.push(json!({"name":"eqm_verify","inputSchema":verify_tool_schema()}));
             }
             Ok(success(id, json!({"tools":tools})))
@@ -222,19 +330,22 @@ fn dispatch(
                 if id.is_null() {
                     return Err(error(id, -32601, "tool not available"));
                 }
-                let audit = verification_audit
+                let audit = transport
+                    .verification_audit
                     .as_deref_mut()
                     .ok_or_else(|| error(id.clone(), -32601, "tool not available"))?;
                 validate_verify_input(&arguments)
                     .map_err(|_| error(id.clone(), -32602, "tool call rejected"))?;
                 write_audit(session, audit, &arguments, "admitted")
                     .map_err(|_| error(id.clone(), -32603, "audit unavailable"))?;
-                let result = call_verify_tool(handler, &arguments);
+                let result = call_verify_tool(handler, &arguments, &transport.cancellation);
                 write_audit(
                     session,
                     audit,
                     &arguments,
-                    if result.is_ok() {
+                    if transport.cancellation.is_cancelled() {
+                        "canceled"
+                    } else if result.is_ok() {
                         "result_returned"
                     } else {
                         "rejected"
@@ -243,7 +354,7 @@ fn dispatch(
                 .map_err(|_| error(id.clone(), -32603, "audit unavailable"))?;
                 result.map_err(|_| error(id.clone(), -32602, "tool call rejected"))?
             } else {
-                call_read_tool(handler, name, &arguments)
+                call_read_tool_cancellable(handler, name, &arguments, &transport.cancellation)
                     .map_err(|_| error(id.clone(), -32602, "tool call rejected"))?
             };
             Ok(success(
@@ -253,6 +364,40 @@ fn dispatch(
         }
         _ => Err(error(id, -32601, "method not found")),
     }
+}
+
+fn list_resource_page(
+    catalog: &ResourceCatalog,
+    id: Value,
+    params: &Value,
+) -> Result<Value, Value> {
+    let params = params
+        .as_object()
+        .filter(|params| params.keys().all(|key| key == "cursor"))
+        .ok_or_else(|| error(id.clone(), -32602, "invalid resource listing options"))?;
+    let cursor = params
+        .get("cursor")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| error(id.clone(), -32602, "invalid resource cursor"))
+        })
+        .transpose()?;
+    let (page, cursor) = catalog
+        .page(cursor)
+        .ok_or_else(|| error(id.clone(), -32602, "invalid or stale resource cursor"))?;
+    let resources: Vec<_> = page
+        .iter()
+        .map(|uri| {
+            let uri = uri.to_string();
+            json!({"uri":uri,"name":uri,"mimeType":"application/json"})
+        })
+        .collect();
+    let mut result = json!({"resources":resources});
+    if let Some(cursor) = cursor {
+        result["nextCursor"] = Value::String(cursor);
+    }
+    Ok(success(id, result))
 }
 
 fn write_audit(
@@ -281,9 +426,26 @@ fn error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn write_response(output: &mut impl Write, response: Value) -> Result<(), McpServerError> {
-    serde_json::to_writer(&mut *output, &response).map_err(|_| McpServerError::Protocol)?;
-    output.write_all(b"\n").map_err(|_| McpServerError::Io)?;
+fn write_response(
+    output: &mut impl Write,
+    response: Value,
+    budget: ResponseBudget,
+    cancellation: &CancellationToken,
+) -> Result<(), McpServerError> {
+    let limit = budget.0 - 1;
+    let mut bytes = match to_bounded_json(&response, limit) {
+        Ok(bytes) => bytes,
+        Err(BoundedJsonError::LimitExceeded) => {
+            let bounded_error = error(response["id"].clone(), -32001, "response exceeds v1 limit");
+            to_bounded_json(&bounded_error, limit).map_err(|_| McpServerError::Protocol)?
+        }
+        Err(BoundedJsonError::Serialize(_)) => return Err(McpServerError::Protocol),
+    };
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    bytes.push(b'\n');
+    output.write_all(&bytes).map_err(|_| McpServerError::Io)?;
     output.flush().map_err(|_| McpServerError::Io)
 }
 
@@ -294,6 +456,8 @@ pub enum McpServerError {
     Io,
     /// A response could not be encoded.
     Protocol,
+    /// A response budget cannot hold even the worst valid error envelope.
+    InvalidBudget,
 }
 impl Display for McpServerError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
@@ -319,8 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_reader_accepts_limit_and_discards_oversized_remainder() -> Result<(), McpServerError>
-    {
+    fn bounded_reader_accepts_limit_and_stops_at_oversized_prefix() -> Result<(), McpServerError> {
         let mut input = vec![b'x'; MAX_FRAME_BYTES];
         input.push(b'\n');
         input.extend_from_slice(&vec![b'y'; MAX_FRAME_BYTES + 1]);
@@ -328,25 +491,109 @@ mod tests {
         input.extend_from_slice(b"{}\n");
         let mut input = Cursor::new(input);
         let mut frame = Vec::new();
+        let cancellation = CancellationToken::default();
 
-        let (_, oversized) = read_bounded_frame(&mut input, &mut frame)?;
+        let (_, oversized) = read_bounded_frame(&mut input, &mut frame, &cancellation)?;
         assert!(!oversized);
         assert_eq!(frame.len(), MAX_FRAME_BYTES + 1);
 
         frame.clear();
-        let (_, oversized) = read_bounded_frame(&mut input, &mut frame)?;
+        let (_, oversized) = read_bounded_frame(&mut input, &mut frame, &cancellation)?;
         assert!(oversized);
         assert_eq!(frame.len(), MAX_FRAME_BYTES + 2);
+        assert_eq!(input.position() as usize, 2 * MAX_FRAME_BYTES + 3);
 
         frame.clear();
-        let (_, oversized) = read_bounded_frame(&mut input, &mut frame)?;
+        let (_, oversized) = read_bounded_frame(&mut input, &mut frame, &cancellation)?;
         assert!(!oversized);
         assert_eq!(frame, b"{}\n");
 
         let mut input = Cursor::new(vec![b'z'; MAX_FRAME_BYTES + 1]);
         frame.clear();
-        let (_, oversized) = read_bounded_frame(&mut input, &mut frame)?;
+        let (_, oversized) = read_bounded_frame(&mut input, &mut frame, &cancellation)?;
         assert!(oversized);
+        Ok(())
+    }
+
+    #[test]
+    fn resource_pages_cover_the_catalog_and_refuse_other_generations() -> Result<(), Box<dyn Error>>
+    {
+        let uris = (0..129)
+            .map(|index| {
+                eqm_domain::UnitId::new(format!("fixture.unit{index:03}")).map(McpResourceUri::Unit)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let catalog = ResourceCatalog::new(uris.clone()).map_err(|_| McpServerError::Io)?;
+        let other = ResourceCatalog::new(uris.clone()).map_err(|_| McpServerError::Io)?;
+        let mut seen = Vec::new();
+        let mut params = json!({});
+        let mut pages = 0;
+        loop {
+            let response = list_resource_page(&catalog, json!(1), &params)
+                .map_err(|error| error.to_string())?;
+            let page = response["result"]["resources"]
+                .as_array()
+                .ok_or("resource page")?;
+            assert!(page.len() <= 64);
+            for resource in page {
+                seen.push(
+                    resource["uri"]
+                        .as_str()
+                        .ok_or("URI")?
+                        .parse::<McpResourceUri>()?,
+                );
+            }
+            pages += 1;
+            let Some(cursor) = response["result"].get("nextCursor") else {
+                break;
+            };
+            params = json!({"cursor":cursor});
+            assert_eq!(
+                list_resource_page(&other, json!(1), &params)
+                    .err()
+                    .ok_or("stale cursor accepted")?["error"]["code"],
+                -32602
+            );
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(seen, uris);
+        Ok(())
+    }
+
+    #[test]
+    fn complete_response_limit_includes_frame_and_escaped_id() -> Result<(), Box<dyn Error>> {
+        assert!(matches!(
+            ResponseBudget::new(MIN_RESPONSE_BYTES - 1),
+            Err(McpServerError::InvalidBudget)
+        ));
+        let budget = ResponseBudget::new(MIN_RESPONSE_BYTES)?;
+        let id = json!("\u{0001}".repeat(MAX_ID_BYTES));
+        let bounded = success(id.clone(), json!({"result":"x".repeat(MIN_RESPONSE_BYTES)}));
+        let mut bytes = Vec::new();
+        let cancellation = CancellationToken::default();
+        write_response(&mut bytes, bounded, budget, &cancellation)?;
+        assert!(bytes.len() <= MIN_RESPONSE_BYTES);
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        let reply = parse_strict_limited(&bytes, MIN_RESPONSE_BYTES)?;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["error"]["code"], -32001);
+        assert!(reply.get("result").is_none());
+
+        let empty = success(json!(1), json!(""));
+        let overhead = serde_json::to_vec(&empty)?.len() + 1;
+        let exact_data = "x".repeat(MIN_RESPONSE_BYTES - overhead);
+        bytes.clear();
+        write_response(
+            &mut bytes,
+            success(json!(1), json!(&exact_data)),
+            budget,
+            &cancellation,
+        )?;
+        assert_eq!(bytes.len(), MIN_RESPONSE_BYTES);
+        assert_eq!(
+            parse_strict_limited(&bytes, MIN_RESPONSE_BYTES)?["result"],
+            exact_data
+        );
         Ok(())
     }
 }

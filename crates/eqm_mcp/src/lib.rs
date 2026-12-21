@@ -10,7 +10,7 @@ mod tools;
 pub use resources::{
     McpResource, McpResourceError, McpResourceUri, ResourceTrust, list_resources, read_resource,
 };
-pub use server::{MCP_PROTOCOL_VERSION, McpServerError, serve};
+pub use server::{MCP_PROTOCOL_VERSION, McpServerError, serve, serve_cancellable};
 pub use session::PreparedMcpSession;
 pub use tools::{
     McpReadToolHandler, McpToolError, McpToolResult, ReadTool, call_read_tool, read_tool_schemas,

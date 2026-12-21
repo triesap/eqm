@@ -13,6 +13,54 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
+const RESOURCE_PAGE_SIZE: usize = 64;
+const MAX_CURSOR_BYTES: usize = 80;
+
+/// Ordered resource inventory and continuation scope for one stdio session.
+pub(super) struct ResourceCatalog {
+    uris: Vec<McpResourceUri>,
+    generation: String,
+}
+
+impl ResourceCatalog {
+    pub(super) fn new(
+        uris: impl IntoIterator<Item = McpResourceUri>,
+    ) -> Result<Self, getrandom::Error> {
+        let mut generation = [0; 16];
+        getrandom::fill(&mut generation)?;
+        Ok(Self {
+            uris: uris.into_iter().collect(),
+            generation: format!("{:032x}", u128::from_be_bytes(generation)),
+        })
+    }
+
+    pub(super) fn page(&self, cursor: Option<&str>) -> Option<(&[McpResourceUri], Option<String>)> {
+        let start = match cursor {
+            None => 0,
+            Some(cursor) => self.position(cursor)?,
+        };
+        let end = (start + RESOURCE_PAGE_SIZE).min(self.uris.len());
+        let next = (end < self.uris.len()).then(|| format!("{}:{end}", self.generation));
+        Some((&self.uris[start..end], next))
+    }
+
+    fn position(&self, cursor: &str) -> Option<usize> {
+        if cursor.len() > MAX_CURSOR_BYTES {
+            return None;
+        }
+        let (generation, position) = cursor.split_once(':')?;
+        if generation != self.generation {
+            return None;
+        }
+        let offset: usize = position.parse().ok()?;
+        (offset > 0
+            && offset.is_multiple_of(RESOURCE_PAGE_SIZE)
+            && offset < self.uris.len()
+            && position == offset.to_string())
+        .then_some(offset)
+    }
+}
+
 /// One closed v1 EQM resource identity.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum McpResourceUri {
