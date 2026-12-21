@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S164",
+ "next_step": "S165",
  "implementation": "in_progress",
- "local_verification": "S163 accepted. Native macOS arm64 structured MCP errors passed schema validation, shared CLI diagnostic parity, standard qualification and independent review. 163 numbered steps accepted.",
+ "local_verification": "S164 and the local EQM-P11 exit accepted. Native macOS arm64 stdio, restart and cursor behavior, least privilege, security matrix, standard gate and independent review passed. 164 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3079,7 +3079,7 @@
   {
    "id": "S163",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "4785ca02ba18b074b80f1d097d5bf11052904f7c",
    "report": "implementation/reports/S163.md",
    "verification": ["actual MCP errors retain exact request identity and bounded shared diagnostic data while excluding raw product text and absolute paths", "generated schema validates query, authority, resource and unavailable snapshot errors with CLI diagnostic parity", "native protocol and MCP owning and full standard, package structure and independent source and evidence review passed"],
    "baseline_exceptions": [],
@@ -3087,11 +3087,12 @@
   },
   {
    "id": "S164",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S164.md",
+   "verification": ["native stdio retains the selected startup workspace and authority through source changes, then captures a fresh generation upon explicit restart and rejects stale cursors", "default tools deny stronger operations and an explicitly enabled native preview writes only the expected audit", "named security, native owning and full standard, package structure and independent local EQM-P11 exit review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S165",
@@ -3793,7 +3794,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S163 accepted. S164 pending.",
+ "planning_status": "DEV-037 product scope approved. S164 and EQM-P11 accepted locally. S165 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3917,11 +3918,10 @@
    "id": "EQM-P11",
    "first_step": "S158",
    "last_step": "S164",
-   "status": "in_progress",
-   "completed_steps": 6,
+   "status": "complete",
+   "completed_steps": 7,
    "total_steps": 7,
-   "accepted_steps": 6,
-   "next_step": "S164"
+   "accepted_steps": 7
   },
   {
    "id": "EQM-P12",
@@ -4054,8 +4054,8 @@
   },
   {
    "id": "RA17",
-   "status": "not_run",
-   "evidence": []
+   "status": "accepted_for_allocated_scope",
+   "evidence": ["implementation/reports/S158.md", "implementation/reports/S159.md", "implementation/reports/S160.md", "implementation/reports/S164.md"]
   },
   {
    "id": "RA18",
@@ -4170,7 +4170,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S164",
+ "next_checkpoint": "S165",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5274,7 +5274,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S164",
+ "first_unfinished_original_step": "S165",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

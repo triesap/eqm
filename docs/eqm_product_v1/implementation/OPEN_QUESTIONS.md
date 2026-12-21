@@ -104,6 +104,11 @@ qualifies the fixture configuration and leaves this gate open.
 
 **Safe behavior:** Implement validated limits/classes and safe bounded failure; do not invent legal retention obligations or numerical SLO claims.
 
+**Local MCP evidence:** [S162](reports/S162.md) measures complete transport
+limits and [S164](reports/S164.md) exercises the held snapshot, explicit
+refresh, and local audit. Operator retention and representative performance
+inputs remain subject to this decision.
+
 ## Q08 — Execution isolation and secrets
 
 **Kind:** Security/operator decision. **Status:** configuration_required.
@@ -191,6 +196,11 @@ libsqlite3-sys 0.41.0. It records the durability and checkpoint policy.
 **Resolution:** Engineering freezes minimal spec-backed symbols/fields/flags using existing command grammar where appropriate; no aliases or duplicate truth paths. Record concrete evidence at the owning step; do not re-request settled direction.
 
 **Safe behavior:** No invented compatibility aliases, duplicated command families or claimed existing symbols.
+
+**Local interface evidence:** [S157](reports/S157.md) records the CLI exit.
+[S163](reports/S163.md) records the versioned MCP error shape, and
+[S164](reports/S164.md) records the native stdio session and permissions exit.
+Later interface and compatibility gates retain their allocated verification.
 
 ## Q15 — Operational ownership and activation evidence
 

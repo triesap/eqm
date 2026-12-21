@@ -86,6 +86,19 @@ metadata. Authorized `verify` may write immutable evidence below `.eqm/results`.
   delete immutable evidence, publish, or alter application source without
   explicit authority for that action.
 
+## MCP sessions
+
+Use the stdio interface for bounded workspace, context, matrix, affected
+analysis, findings, and diagnostic reads. Check the returned workspace digest
+and use the resource cursor within the session that issued it. After an
+authored change, explicitly shut down and restart with the intended startup
+settings to read a fresh generation.
+
+The default MCP process has read authority. Startup opt-in and a dedicated
+audit file permit a verification preview. Evidence acquisition, signing,
+and waivers require their governing separately authorized workflows. See
+the [MCP integration guide](mcp.md) for the exact surface and error shape.
+
 ## Integration workflow
 
 Start from `examples/android-ios/`, replace target roots and owners, model one

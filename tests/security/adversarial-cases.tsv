@@ -12,6 +12,8 @@ subject_substitution	crates/eqm_runner/src/ci.rs	eqm_runner	lib	ci::tests::unexp
 immutable_collision	crates/eqm_runner/src/persistence.rs	eqm_runner	lib	persistence::tests::write_is_atomic_idempotent_and_collision_safe
 symlink_destination_and_digest_mismatch	crates/eqm_runner/src/persistence.rs	eqm_runner	lib	persistence::tests::symlink_destination_and_digest_mismatch_fail_without_partial_write
 execution_authority	crates/eqm_cli/src/commands/mcp.rs	eqm	bin:eqm	commands::mcp::tests::verify_is_default_denied_and_explicit_authority_is_audited
+mcp_snapshot_authority	crates/eqm_cli/tests/mcp_session.rs	eqm	test:mcp_session	native_stdio_retains_snapshot_until_explicit_restart
+mcp_preview_audit	crates/eqm_cli/tests/mcp_session.rs	eqm	test:mcp_session	native_stdio_opt_in_audits_preview_only
 input_after_early_output	crates/eqm_runner/src/adapter.rs	eqm_runner	lib	adapter::tests::request_larger_than_pipe_arrives_after_early_output
 blocked_input_deadline_and_cancellation	crates/eqm_runner/src/adapter.rs	eqm_runner	lib	adapter::tests::blocked_request_delivery_obeys_deadline_and_cancellation
 broken_input_and_overflow	crates/eqm_runner/src/adapter.rs	eqm_runner	lib	adapter::tests::incomplete_input_and_output_overflow_reap_workers

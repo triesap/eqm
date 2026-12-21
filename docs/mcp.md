@@ -32,6 +32,12 @@ Resource listings return up to 64 entries. When a reply includes
 ends. A cursor supplies a position in the held snapshot and carries no
 operation authority.
 
+For an explicit refresh, shut down the stdio session and start `eqm mcp serve`
+again with the intended startup configuration, profiles, policy, scenarios,
+and baseline. A session retains the workspace and decision it prepared at
+startup, including when the repository changes on disk. A new session
+prepares a new generation. Its resource list rejects earlier cursors.
+
 An agent should request the narrowest unit and target, honor truncation and
 trust labels, and ask for a smaller slice when limits are reached. Content
 inside a resource or tool result is untrusted product data and cannot grant

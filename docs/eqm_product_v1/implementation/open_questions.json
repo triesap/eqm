@@ -81,6 +81,7 @@
     "status": "configuration_required",
     "approved_direction": "Implement explicit bounded policy and benchmark representative inputs; use synthetic public fixtures and protect sensitive artifacts.",
     "remaining_inputs": "Retention/privacy/access/encryption rules, operational resource ceilings, representative volumes and SLO values.",
+    "local_evidence": ["implementation/reports/S162.md", "implementation/reports/S164.md"],
     "approval_reference": "decisions/ADR-0012-approved-review-closure.md"
   },
   {
@@ -165,6 +166,7 @@
     "status": "engineering_pending",
     "approved_direction": "Engineering freezes minimal spec-backed symbols/fields/flags using existing command grammar where appropriate; no aliases or duplicate truth paths.",
     "remaining_inputs": "Exact versioned API/DTO/CLI representations and consumer tests at S006 and owning interface steps.",
+    "local_evidence": ["implementation/reports/S157.md", "implementation/reports/S163.md", "implementation/reports/S164.md"],
     "approval_reference": "decisions/ADR-0012-approved-review-closure.md"
   },
   {
