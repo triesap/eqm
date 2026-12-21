@@ -4,15 +4,8 @@ use super::CommandExecution;
 use crate::cli::{CommandName, GlobalOptions, ParsedCli};
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
-use eqm_domain::Revision;
-use eqm_engine::{
-    SemanticChangeKind, SemanticCoordinate, SemanticFieldClass, SemanticProjection, SemanticValue,
-    classify_diffs,
-};
-use eqm_manifest::{
-    project_binding, project_capability, project_fragment, project_journey, project_policy,
-    project_profile, project_runner, project_surface, project_target, project_waiver,
-};
+use eqm_application::query::semantic_projection;
+use eqm_engine::{SemanticChangeKind, SemanticValue, classify_diffs};
 use eqm_protocol::{
     CommandIdentity, DiffResultDto, EvaluationModeDto, InvocationContextDto, ReportEnvelope,
     SemanticChangeDto,
@@ -21,7 +14,7 @@ use serde_json::Value;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Compares exact prepared semantic graphs without evaluating or executing product code.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -30,27 +23,31 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let candidate_identity = option_value(&parsed, "--candidate").map(ToOwned::to_owned);
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let current = prepare(&request, start)?;
-    let baseline = prepare_identity(&baseline_identity, &current, start)?;
+    let config = request.global.config.as_deref();
+    let baseline = prepare_identity(&baseline_identity, &current, config)?;
     let candidate = candidate_identity
         .as_deref()
-        .map(|identity| prepare_identity(identity, &current, start))
+        .map(|identity| prepare_identity(identity, &current, config))
         .transpose()?
         .unwrap_or_else(|| current.clone());
-    let changes = classify_diffs(&projection(&baseline), &projection(&candidate))
-        .into_iter()
-        .map(|change| {
-            Ok(SemanticChangeDto {
-                unit: change.coordinate.unit.map(|value| value.to_string()),
-                requirement: change.coordinate.requirement.map(|value| value.to_string()),
-                target: change.coordinate.target.map(|value| value.to_string()),
-                facet: change.coordinate.facet.map(|value| value.to_string()),
-                kind: change_kind(change.kind).to_owned(),
-                field: change.coordinate.field.to_string(),
-                before: change.before.map(semantic_value).transpose()?,
-                after: change.after.map(semantic_value).transpose()?,
-            })
+    let changes = classify_diffs(
+        &semantic_projection(&baseline),
+        &semantic_projection(&candidate),
+    )
+    .into_iter()
+    .map(|change| {
+        Ok(SemanticChangeDto {
+            unit: change.coordinate.unit.map(|value| value.to_string()),
+            requirement: change.coordinate.requirement.map(|value| value.to_string()),
+            target: change.coordinate.target.map(|value| value.to_string()),
+            facet: change.coordinate.facet.map(|value| value.to_string()),
+            kind: change_kind(change.kind).to_owned(),
+            field: change.coordinate.field.to_string(),
+            before: change.before.map(semantic_value).transpose()?,
+            after: change.after.map(semantic_value).transpose()?,
         })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    })
+    .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     let count = changes.len();
     let result = DiffResultDto {
         kind: CommandIdentity::Diff,
@@ -81,7 +78,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
 pub(super) fn prepare_identity(
     identity: &str,
     current: &PreparedSession,
-    repository: &Path,
+    config: Option<&Path>,
 ) -> Result<PreparedSession, Box<dyn Error>> {
     if identity.starts_with("sha256:") {
         return if identity == current.workspace_digest().to_string() {
@@ -97,184 +94,65 @@ pub(super) fn prepare_identity(
         } else {
             path.as_path()
         };
-        return Ok(prepare(
-            &SessionRequest::new(GlobalOptions::default(), CommandName::Diff),
-            start,
-        )?);
+        return Ok(prepare(&baseline_request(current, None), start)?);
     }
     if !is_full_object_id(identity) {
         return Err(
             "baseline identity must be an exact digest, path, or full commit object ID".into(),
         );
     }
-    prepare_commit(identity, repository)
+    prepare_commit(identity, current, config)
 }
 
-fn prepare_commit(identity: &str, repository: &Path) -> Result<PreparedSession, Box<dyn Error>> {
+pub(super) fn prepare_commit(
+    identity: &str,
+    current: &PreparedSession,
+    config: Option<&Path>,
+) -> Result<PreparedSession, Box<dyn Error>> {
+    if !is_full_object_id(identity) {
+        return Err("baseline commit requires a full object ID".into());
+    }
     let temporary = tempfile::tempdir()?;
+    let repository = current.repository_root();
     let archive = temporary.path().join("repository.tar");
-    let verified = Command::new("git")
-        .args(["cat-file", "-e", &format!("{identity}^{{commit}}")])
-        .current_dir(repository)
-        .status()?;
-    if !verified.success() {
-        return Err("full commit object ID is unavailable locally".into());
-    }
-    let archived = Command::new("git")
-        .args(["archive", "--format=tar", "-o"])
-        .arg(&archive)
-        .arg(identity)
-        .current_dir(repository)
-        .status()?;
-    if !archived.success() {
-        return Err("commit archive failed".into());
-    }
-    let extracted = Command::new("tar")
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout)?;
+    let git = Path::new("/usr/bin/git").canonicalize()?;
+    let commit = identity.parse()?;
+    let tree = eqm_application::source::write_development_commit_archive(
+        repository, &git, &commit, &archive,
+    )?;
+    let extracted = Command::new("/usr/bin/tar")
         .args(["-xf"])
         .arg(&archive)
         .args(["-C"])
-        .arg(temporary.path())
+        .arg(&checkout)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()?;
     if !extracted.success() {
         return Err("commit archive extraction failed".into());
     }
-    fs::create_dir(temporary.path().join(".git"))?;
-    Ok(prepare(
-        &SessionRequest::new(GlobalOptions::default(), CommandName::Diff),
-        temporary.path(),
-    )?)
+    tree.verify_staging(repository, &git, &checkout)?;
+    fs::create_dir(checkout.join(".git"))?;
+    Ok(prepare(&baseline_request(current, config), &checkout)?)
+}
+
+fn baseline_request(current: &PreparedSession, config: Option<&Path>) -> SessionRequest {
+    SessionRequest::at(
+        GlobalOptions {
+            config: config.map(Path::to_path_buf),
+            ..GlobalOptions::default()
+        },
+        CommandName::Diff,
+        current.evaluation_time(),
+    )
 }
 
 pub(super) fn is_full_object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-pub(super) fn projection(session: &PreparedSession) -> SemanticProjection {
-    let graph = session.finalized().graph();
-    let mut result = SemanticProjection::new();
-    for value in graph.capabilities().values() {
-        insert(
-            &mut result,
-            SemanticFieldClass::Entity,
-            "capability",
-            value.id().as_str(),
-            None,
-            project_capability(value),
-        );
-    }
-    for value in graph.journeys().values() {
-        insert(
-            &mut result,
-            SemanticFieldClass::Entity,
-            "journey",
-            value.id().as_str(),
-            Some(value.revision()),
-            project_journey(value),
-        );
-    }
-    for value in graph.surfaces().values() {
-        insert(
-            &mut result,
-            SemanticFieldClass::Requirement,
-            "surface",
-            value.id().as_str(),
-            Some(value.revision()),
-            project_surface(value),
-        );
-    }
-    for value in graph.fragments().values() {
-        insert(
-            &mut result,
-            SemanticFieldClass::Requirement,
-            "fragment",
-            value.id().as_str(),
-            Some(value.revision()),
-            project_fragment(value),
-        );
-    }
-    for value in graph.targets().values() {
-        insert(
-            &mut result,
-            SemanticFieldClass::Target,
-            "target",
-            value.id().as_str(),
-            None,
-            project_target(value),
-        );
-    }
-    for value in graph.bindings().values() {
-        insert(
-            &mut result,
-            SemanticFieldClass::Evidence,
-            "binding",
-            value.id().as_str(),
-            Some(value.revision()),
-            project_binding(value),
-        );
-    }
-    for value in graph.policies().values() {
-        insert(
-            &mut result,
-            SemanticFieldClass::OrderedPolicy,
-            "policy",
-            value.id().as_str(),
-            Some(value.revision()),
-            project_policy(value),
-        );
-    }
-    for value in graph.profiles().values() {
-        insert(
-            &mut result,
-            SemanticFieldClass::Entity,
-            "profile",
-            value.id().as_str(),
-            Some(value.revision()),
-            project_profile(value),
-        );
-    }
-    for value in graph.runners().values() {
-        insert(
-            &mut result,
-            SemanticFieldClass::Evidence,
-            "runner",
-            value.id().as_str(),
-            Some(value.revision()),
-            project_runner(value),
-        );
-    }
-    for value in graph.waivers().values() {
-        insert(
-            &mut result,
-            SemanticFieldClass::Waiver,
-            "waiver",
-            value.id().as_str(),
-            Some(value.revision()),
-            project_waiver(value),
-        );
-    }
-    result
-}
-
-fn insert(
-    projection: &mut SemanticProjection,
-    class: SemanticFieldClass,
-    kind: &str,
-    id: &str,
-    revision: Option<Revision>,
-    value: Value,
-) {
-    let revision = revision.map_or_else(String::new, |value| format!("@{value}"));
-    projection.insert(
-        SemanticCoordinate {
-            unit: None,
-            requirement: None,
-            target: None,
-            facet: None,
-            class,
-            field: format!("{kind}:{id}{revision}").into_boxed_str(),
-        },
-        SemanticValue::Opaque(value.to_string().into_boxed_str()),
-    );
 }
 
 fn semantic_value(value: SemanticValue) -> Result<Value, Box<dyn Error>> {
@@ -316,6 +194,32 @@ fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_checkout_discovers_its_own_configuration() -> Result<(), Box<dyn Error>> {
+        let current = crate::test_support::example_repository()?;
+        let baseline = crate::test_support::example_repository()?;
+        let alternate = Path::new("alternate.toml");
+        let config = fs::read_to_string(current.path().join("eqm.toml"))?;
+        fs::write(
+            current.path().join(alternate),
+            config.replace("framework = \"swiftui\"", "framework = \"sveltekit\""),
+        )?;
+        let request = SessionRequest::new(
+            GlobalOptions {
+                config: Some(alternate.to_owned()),
+                ..GlobalOptions::default()
+            },
+            CommandName::Diff,
+        );
+        let current = prepare(&request, current.path())?;
+        let baseline_identity = baseline.path().to_str().ok_or("fixture baseline path")?;
+        let selected = prepare_identity(baseline_identity, &current, Some(alternate))?;
+        let expected = prepare(&baseline_request(&current, None), baseline.path())?;
+        assert_eq!(selected.workspace_digest(), expected.workspace_digest());
+        assert_ne!(selected.workspace_digest(), current.workspace_digest());
+        Ok(())
+    }
     use crate::cli::{ParseOutcome, parse};
 
     #[test]
@@ -348,11 +252,11 @@ mod tests {
             root,
         )?;
         assert_eq!(
-            prepare_identity(&current.workspace_digest().to_string(), &current, root)?
+            prepare_identity(&current.workspace_digest().to_string(), &current, None)?
                 .workspace_digest(),
             current.workspace_digest()
         );
-        assert!(prepare_identity("master", &current, root).is_err());
+        assert!(prepare_identity("master", &current, None).is_err());
         Ok(())
     }
 }

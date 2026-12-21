@@ -12,8 +12,7 @@ use eqm_domain::{
 use std::error::Error;
 
 pub use eqm_application::query::{
-    evaluated_obligation_dto, evidence_diagnostic, facet_status, is_blocking_facet_status,
-    scope_diagnostics, validate_scope_filters,
+    evaluated_obligation_dto, scope_diagnostics, validate_scope_filters,
 };
 
 /// Parses CLI policy/profile arguments into the shared typed selection request.

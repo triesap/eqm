@@ -6,12 +6,14 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
 use eqm_application::evaluation::evaluate_stored_development;
-use eqm_application::query::{DevelopmentFindings, project_development_findings};
+use eqm_application::query::{
+    DevelopmentFindings, has_policy_coordinates, project_development_findings,
+};
 use eqm_application::{
     StructuralRoleObserver, prepare_development_scope, prepare_structural_observations,
 };
 use eqm_domain::UtcInstant;
-use eqm_engine::{ScopeSubject, diagnostic_registry};
+use eqm_engine::diagnostic_registry;
 use eqm_protocol::{
     CommandIdentity, DiagnosticDto, EvaluationModeDto, InvocationContextDto, ReportEnvelope,
     ResultStatusDto, SarifLogDto,
@@ -50,21 +52,7 @@ pub(super) fn execute_at(
     let selection =
         evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
     let (prepared, identities) = prepare_development_scope(session.finalized(), &selection)?;
-    let scope = prepared.derivation();
-    let visible = |unit: &str, subject: Option<&ScopeSubject>| {
-        (units.is_empty() || units.contains(unit))
-            && (targets.is_empty()
-                || subject.is_none_or(|subject| subject_matches(subject, &targets)))
-    };
-    if !scope
-        .obligations
-        .keys()
-        .any(|key| visible(key.unit.as_str(), Some(&key.subject)))
-        && !scope
-            .unresolved
-            .iter()
-            .any(|key| visible(key.unit.as_str(), key.subject.as_ref()))
-    {
+    if !has_policy_coordinates(prepared.derivation(), &units, &targets) {
         return Err("check selected no policy coordinates".into());
     }
     let structure = prepare_structural_observations(&session, observer)?;
@@ -125,13 +113,6 @@ fn option_values(parsed: &ParsedCli, name: &str) -> BTreeSet<String> {
         .flatten()
         .filter_map(Clone::clone)
         .collect()
-}
-
-fn subject_matches(subject: &ScopeSubject, targets: &BTreeSet<String>) -> bool {
-    subject
-        .targets()
-        .iter()
-        .any(|target| targets.contains(target.as_str()))
 }
 
 fn context(

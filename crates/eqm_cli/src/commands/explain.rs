@@ -4,9 +4,8 @@ use super::{CommandExecution, evaluation};
 use crate::cli::{ParsedCli, parse_capture_time};
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use eqm_application::query::prepare_development_decision;
-use eqm_domain::{DiagnosticCode, UtcInstant};
-use eqm_engine::explain_diagnostic;
+use eqm_application::query::{diagnostic_explanation, prepare_development_decision};
+use eqm_domain::UtcInstant;
 use eqm_protocol::{
     CommandIdentity, EvaluationModeDto, ExplainResultDto, InvocationContextDto, ReportEnvelope,
 };
@@ -125,18 +124,7 @@ pub fn execute(parsed: ParsedCli) -> Result<CommandExecution, Box<dyn Error>> {
         .operands
         .first()
         .ok_or("diagnostic code required")?;
-    let code = raw.parse::<DiagnosticCode>();
-    let descriptor = code
-        .ok()
-        .and_then(|value| explain_diagnostic(value).ok().flatten());
-    let result = descriptor.map(|value| ExplainResultDto {
-        kind: CommandIdentity::Explain,
-        code: value.code.to_string(),
-        title: value.title.to_owned(),
-        authority: value.authority.to_owned(),
-        explanation: value.explanation.to_owned(),
-        remediation: value.remediation.to_owned(),
-    });
+    let result = diagnostic_explanation(raw);
     if result.is_none() && !parsed.global.legacy_mcp_report {
         return Err(crate::cli::usage("unknown diagnostic code").into());
     }

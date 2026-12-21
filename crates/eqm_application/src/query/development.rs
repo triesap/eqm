@@ -18,12 +18,19 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
+mod affected;
 mod context;
 mod findings;
+mod matrix;
 mod projection;
 
-pub use context::DevelopmentContextRequest;
-pub use findings::{DevelopmentFindings, project_development_findings};
+pub use affected::{project_affected, semantic_projection};
+pub use context::{CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE, DevelopmentContextRequest};
+pub use findings::{DevelopmentFindings, has_policy_coordinates, project_development_findings};
+pub use matrix::{
+    DevelopmentMatrixView, parse_matrix_kind, prepare_development_matrix,
+    project_development_matrix, uses_development_evidence,
+};
 pub use projection::{
     evaluated_obligation_dto, evidence_diagnostic, facet_status, is_blocking_facet_status,
     scope_diagnostics, validate_scope_filters,

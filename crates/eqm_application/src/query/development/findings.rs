@@ -25,16 +25,61 @@ pub struct DevelopmentFindings {
 impl PreparedDevelopmentDecision<'_> {
     /// Projects findings without opening evidence or changing the evaluation.
     pub fn findings(&self) -> Result<DevelopmentFindings, Box<dyn Error>> {
+        self.project_findings(&BTreeSet::new(), &BTreeSet::new())
+    }
+
+    /// Filters a captured findings view without narrowing its decision scope.
+    pub fn findings_for(
+        &self,
+        units: &BTreeSet<String>,
+        targets: &BTreeSet<String>,
+    ) -> Result<DevelopmentFindings, Box<dyn Error>> {
+        projection::validate_scope_filters(
+            self.workspace.finalized().graph(),
+            units.iter().map(String::as_str),
+            targets.iter().map(String::as_str),
+        )?;
+        if !has_policy_coordinates(self.scope.derivation(), units, targets) {
+            return Err("check selected no policy coordinates".into());
+        }
+        self.project_findings(units, targets)
+    }
+
+    fn project_findings(
+        &self,
+        units: &BTreeSet<String>,
+        targets: &BTreeSet<String>,
+    ) -> Result<DevelopmentFindings, Box<dyn Error>> {
         project_development_findings(
             self.workspace,
             &self.scope,
             &self.identities,
             &self.evaluated,
             &self.structure,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            units,
+            targets,
         )
     }
+}
+
+/// Tests the requested check view against the prepared policy coordinates.
+#[must_use]
+pub fn has_policy_coordinates(
+    scope: &eqm_engine::ObligationDerivation,
+    units: &BTreeSet<String>,
+    targets: &BTreeSet<String>,
+) -> bool {
+    let visible = |unit: &str, subject: Option<&ScopeSubject>| {
+        visible_coordinate(unit, subject, units, targets)
+    };
+    scope
+        .obligations
+        .keys()
+        .any(|key| visible(key.unit.as_str(), Some(&key.subject)))
+        || scope
+            .unresolved
+            .iter()
+            .any(|key| visible(key.unit.as_str(), key.subject.as_ref()))
 }
 
 /// Projects an evaluated development scope and its structural observations.
@@ -51,9 +96,7 @@ pub fn project_development_findings(
     let graph = workspace.finalized().graph();
     let scope = prepared.derivation();
     let visible = |unit: &str, subject: Option<&ScopeSubject>| {
-        (units.is_empty() || units.contains(unit))
-            && (targets.is_empty()
-                || subject.is_none_or(|subject| subject_matches(subject, targets)))
+        visible_coordinate(unit, subject, units, targets)
     };
     let mut findings = BTreeSet::new();
     let mut diagnostics = Vec::new();
@@ -172,6 +215,16 @@ pub fn project_development_findings(
         diagnostics,
         blocking,
     })
+}
+
+fn visible_coordinate(
+    unit: &str,
+    subject: Option<&ScopeSubject>,
+    units: &BTreeSet<String>,
+    targets: &BTreeSet<String>,
+) -> bool {
+    (units.is_empty() || units.contains(unit))
+        && (targets.is_empty() || subject.is_none_or(|subject| subject_matches(subject, targets)))
 }
 
 fn subject_matches(subject: &ScopeSubject, targets: &BTreeSet<String>) -> bool {

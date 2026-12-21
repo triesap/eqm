@@ -6,14 +6,12 @@ use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
 use eqm_application::evaluation::evaluate_stored_development;
 use eqm_application::prepare_development_scope;
-use eqm_application::query::generate_comparison_matrix;
-use eqm_domain::UtcInstant;
-use eqm_engine::{MatrixAxisKey, MatrixKind, MatrixStatus, generate_evaluated_matrix};
-use eqm_protocol::{
-    CommandIdentity, EvaluationModeDto, FacetStatusDto, InvocationContextDto, MatrixAxisDto,
-    MatrixCellDto, MatrixResultDto, ReportEnvelope,
+use eqm_application::query::{
+    DevelopmentMatrixView, parse_matrix_kind, prepare_development_matrix,
+    project_development_matrix, uses_development_evidence,
 };
-use std::collections::BTreeSet;
+use eqm_domain::UtcInstant;
+use eqm_protocol::{CommandIdentity, EvaluationModeDto, InvocationContextDto, ReportEnvelope};
 use std::error::Error;
 use std::path::Path;
 
@@ -43,7 +41,7 @@ pub(super) fn execute_at(
         evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
     let (prepared, identities) = prepare_development_scope(session.finalized(), &selection)?;
     let derived = prepared.derivation();
-    let kind = parse_kind(&kind_name)?;
+    let kind = parse_matrix_kind(&kind_name)?;
     evaluation::validate_scope_filters(
         session.finalized().graph(),
         unit_filter.as_deref(),
@@ -51,10 +49,7 @@ pub(super) fn execute_at(
     )?;
     let unit = unit_filter.as_deref().map(str::parse).transpose()?;
     let target = target_filter.as_deref().map(str::parse).transpose()?;
-    let evaluated = matches!(
-        kind,
-        MatrixKind::Conformance | MatrixKind::Evidence | MatrixKind::Equivalence
-    );
+    let evaluated = uses_development_evidence(kind);
     let stored = evaluated
         .then(|| evaluate_stored_development(&session, &prepared))
         .transpose()?;
@@ -62,14 +57,7 @@ pub(super) fn execute_at(
         .as_deref()
         .map(|path| release_check::assess_release_for_matrix(&session, &selection, path))
         .transpose()?;
-    let mut matrix = if let Some(stored) = &stored {
-        let resolution = stored.conformance().resolution();
-        if kind == MatrixKind::Equivalence {
-            generate_comparison_matrix(resolution, None, unit.as_ref(), target.as_ref())?
-        } else {
-            generate_evaluated_matrix(kind, resolution, unit.as_ref(), target.as_ref())?
-        }
-    } else {
+    let matrix = if stored.is_none() && assessed.is_some() {
         release_check::project_release_assessment(
             kind,
             prepared.universe(),
@@ -77,124 +65,37 @@ pub(super) fn execute_at(
             unit.as_ref(),
             target.as_ref(),
         )?
+    } else {
+        prepare_development_matrix(
+            kind,
+            prepared.universe(),
+            stored.as_ref(),
+            unit.as_ref(),
+            target.as_ref(),
+        )?
     };
-    let mut diagnostics = if assessed.is_some() {
+    let diagnostics = if assessed.is_some() {
         Vec::new()
     } else {
         evaluation::scope_diagnostics(derived)?
     };
-    if matches!(
+    let DevelopmentMatrixView {
+        result,
+        diagnostics,
+    } = project_development_matrix(
+        matrix,
         kind,
-        MatrixKind::Exposure | MatrixKind::Release | MatrixKind::Equivalence
-    ) {
-        let code = eqm_domain::DiagnosticCode::from_number(502).ok_or("diagnostic code")?;
-        let mut reasons = BTreeSet::new();
-        for cell in &mut matrix.cells {
-            if cell.value.status != MatrixStatus::Unknown {
-                continue;
-            }
-            let reason = if kind == MatrixKind::Equivalence {
-                "An independently checked comparison for the complete target cohort is unavailable."
-            } else if let Some(assessment) = assessed
+        &identities,
+        stored.as_ref(),
+        diagnostics,
+        |column| {
+            assessed
                 .as_ref()
-                .filter(|assessment| assessment.describes_column(&cell.column))
-            {
-                assessment.unavailable_reason()
-            } else {
-                "An exact release record was not selected for this target."
-            };
-            cell.value.diagnostics.insert(code);
-            reasons.insert(reason);
-        }
-        for reason in reasons {
-            diagnostics.push(eqm_domain::Diagnostic::new(
-                code,
-                eqm_domain::Severity::Warning,
-                reason,
-                None,
-                Vec::new(),
-                Some("Supply the exact subject and current independent assessment inputs.".into()),
-            )?);
-        }
-    }
-    if let Some(stored) = &stored {
-        let coordinates: BTreeSet<_> = matrix
-            .cells
-            .iter()
-            .flat_map(|cell| cell.value.obligations.iter())
-            .collect();
-        for coordinate in coordinates {
-            let Some(decision) = stored
-                .conformance()
-                .resolution()
-                .decisions()
-                .get(coordinate)
-            else {
-                continue;
-            };
-            if !evaluation::is_blocking_facet_status(evaluation::facet_status(decision.status())) {
-                continue;
-            }
-            let identity = identities
-                .identities()
-                .get(coordinate)
-                .ok_or("matrix obligation identity")?;
-            diagnostics.push(evaluation::evidence_diagnostic(
-                &identity.reference(),
-                decision,
-                stored.evidence(coordinate).is_some(),
-            )?);
-        }
-    }
-    let result = MatrixResultDto {
-        kind: CommandIdentity::Matrix,
-        matrix_kind: kind_name.clone(),
-        rows: matrix
-            .rows
-            .iter()
-            .map(|axis| MatrixAxisDto {
-                id: axis_id(&axis.key),
-                label: axis.label.to_string(),
-            })
-            .collect(),
-        columns: matrix
-            .columns
-            .iter()
-            .map(|axis| MatrixAxisDto {
-                id: axis_id(&axis.key),
-                label: axis.label.to_string(),
-            })
-            .collect(),
-        cells: matrix
-            .cells
-            .iter()
-            .map(|cell| {
-                Ok(MatrixCellDto {
-                    row: axis_id(&cell.row),
-                    column: axis_id(&cell.column),
-                    status: status(cell.value.status),
-                    obligations: cell
-                        .value
-                        .obligations
-                        .iter()
-                        .map(|key| {
-                            identities
-                                .identities()
-                                .get(key)
-                                .map(|identity| identity.reference())
-                                .ok_or("matrix obligation identity")
-                        })
-                        .collect::<Result<_, _>>()?,
-                    diagnostic_codes: cell
-                        .value
-                        .diagnostics
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                })
-            })
-            .collect::<Result<BTreeSet<_>, Box<dyn Error>>>()?,
-    };
+                .filter(|assessment| assessment.describes_column(column))
+                .map(release_check::ReleaseAssessment::unavailable_reason)
+        },
+    )?;
+    let cell_count = result.cells.len();
     let envelope = ReportEnvelope::new(
         CommandIdentity::Matrix,
         Some(session.workspace_digest()),
@@ -207,7 +108,7 @@ pub(super) fn execute_at(
     )?;
     Ok(CommandExecution {
         payload: OutputPayload {
-            human: format!("{kind_name} matrix: {} cells", matrix.cells.len()),
+            human: format!("{kind_name} matrix: {cell_count} cells"),
             json: serde_json::from_slice(&crate::renderer::result_bytes(
                 &envelope,
                 legacy_mcp_report,
@@ -218,40 +119,6 @@ pub(super) fn execute_at(
         },
         exit_code: 0,
     })
-}
-
-fn parse_kind(value: &str) -> Result<MatrixKind, Box<dyn Error>> {
-    Ok(match value {
-        "conformance" => MatrixKind::Conformance,
-        "evidence" => MatrixKind::Evidence,
-        "exposure" => MatrixKind::Exposure,
-        "release" => MatrixKind::Release,
-        "equivalence" => MatrixKind::Equivalence,
-        _ => return Err("matrix kind".into()),
-    })
-}
-
-fn axis_id(value: &MatrixAxisKey) -> String {
-    match value {
-        MatrixAxisKey::Unit(value) => format!("unit:{value}"),
-        MatrixAxisKey::Target(value) => format!("target:{value}"),
-        MatrixAxisKey::Facet(value) => format!("facet:{value}"),
-        MatrixAxisKey::RequiredCohort => "cohort:required-targets".to_owned(),
-        MatrixAxisKey::ReleaseGate => "gate:release".to_owned(),
-    }
-}
-
-const fn status(value: MatrixStatus) -> FacetStatusDto {
-    match value {
-        MatrixStatus::NotApplicable => FacetStatusDto::NotApplicable,
-        MatrixStatus::Pass => FacetStatusDto::Satisfied,
-        MatrixStatus::Conditional => FacetStatusDto::Waived,
-        MatrixStatus::Fail => FacetStatusDto::Failed,
-        MatrixStatus::Stale => FacetStatusDto::Stale,
-        MatrixStatus::Missing => FacetStatusDto::Missing,
-        MatrixStatus::Unstable => FacetStatusDto::Unstable,
-        MatrixStatus::Unknown => FacetStatusDto::Unknown,
-    }
 }
 
 fn option_value<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
@@ -281,6 +148,8 @@ fn context(
 mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
+    use eqm_application::query::generate_comparison_matrix;
+    use eqm_engine::MatrixStatus;
     use std::fs;
 
     #[test]

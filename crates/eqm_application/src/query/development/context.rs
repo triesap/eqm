@@ -16,6 +16,11 @@ use std::error::Error;
 
 type ContextResult = ContextResultDto<Value, Value, Value, Value>;
 
+/// Valid input range for a context byte budget.
+pub const CONTEXT_BYTE_BUDGET_RANGE: std::ops::RangeInclusive<u64> = 1_024..=1_048_576;
+/// Valid input range for the authored context depth.
+pub const CONTEXT_DEPTH_RANGE: std::ops::RangeInclusive<u64> = 1..=16;
+
 /// An exact presentation request for a frozen development context.
 pub struct DevelopmentContextRequest<'a> {
     /// Exact semantic unit name.

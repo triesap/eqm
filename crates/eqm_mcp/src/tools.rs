@@ -1,5 +1,6 @@
 //! Closed read-only tool schemas and delegation boundary.
 
+use eqm_application::query::{CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE};
 use eqm_protocol::RESULT_SCHEMA;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -35,7 +36,7 @@ impl ReadTool {
     }
 }
 
-/// CLI-owned delegation that reuses existing command orchestration.
+/// Adapter for shared snapshot queries and separately authorized verification.
 pub trait McpReadToolHandler {
     /// Invokes one already validated read-only tool.
     fn invoke(&self, tool: ReadTool, input: &Value) -> Result<Value, McpToolError>;
@@ -94,7 +95,7 @@ pub fn call_verify_tool(
     Ok(McpToolResult { structured_content })
 }
 
-/// Validates a closed input, delegates to shared CLI orchestration, and validates its envelope.
+/// Validates a closed input, delegates to the shared read adapter, and checks its envelope.
 pub fn call_read_tool(
     handler: &impl McpReadToolHandler,
     name: &str,
@@ -136,7 +137,12 @@ fn validate_input(tool: ReadTool, input: &Value) -> Result<(), McpToolError> {
     }
     for (key, value) in object {
         let valid = match key.as_str() {
-            "max_bytes" | "max_depth" => value.as_u64().is_some(),
+            "max_bytes" => value
+                .as_u64()
+                .is_some_and(|value| CONTEXT_BYTE_BUDGET_RANGE.contains(&value)),
+            "max_depth" => value
+                .as_u64()
+                .is_some_and(|value| CONTEXT_DEPTH_RANGE.contains(&value)),
             "paths" | "units" | "targets" => value
                 .as_array()
                 .is_some_and(|values| values.iter().all(Value::is_string)),
@@ -199,7 +205,10 @@ fn schema(required: &[&str], allowed: &[&str]) -> Value {
         .iter()
         .map(|name| {
             let property = match *name {
-                "max_bytes" | "max_depth" => json!({"type":"integer","minimum":1}),
+                "max_bytes" => json!({"type":"integer","minimum":CONTEXT_BYTE_BUDGET_RANGE.start(),
+                    "maximum":CONTEXT_BYTE_BUDGET_RANGE.end()}),
+                "max_depth" => json!({"type":"integer","minimum":CONTEXT_DEPTH_RANGE.start(),
+                    "maximum":CONTEXT_DEPTH_RANGE.end()}),
                 "affected" | "dry_run" => json!({"type":"boolean"}),
                 "paths" | "units" | "targets" => {
                     json!({"type":"array","items":{"type":"string"},"uniqueItems":true})
@@ -219,7 +228,7 @@ pub enum McpToolError {
     UnknownTool,
     /// Tool input is not a closed valid projection.
     InvalidInput,
-    /// CLI orchestration rejected the call.
+    /// The application read operation was unavailable.
     Invocation,
     /// Delegated output is not the corresponding common result envelope.
     InvalidResult,

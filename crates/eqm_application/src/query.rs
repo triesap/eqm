@@ -18,15 +18,33 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
+/// Looks up the stable protocol explanation for a registered diagnostic code.
+#[must_use]
+pub fn diagnostic_explanation(raw: &str) -> Option<ExplainResultDto> {
+    let code = raw.parse::<eqm_domain::DiagnosticCode>().ok()?;
+    let descriptor = eqm_engine::explain_diagnostic(code).ok().flatten()?;
+    Some(ExplainResultDto {
+        kind: CommandIdentity::Explain,
+        code: descriptor.code.to_string(),
+        title: descriptor.title.to_owned(),
+        authority: descriptor.authority.to_owned(),
+        explanation: descriptor.explanation.to_owned(),
+        remediation: descriptor.remediation.to_owned(),
+    })
+}
+
 mod assurance;
 pub use assurance::generate_comparison_matrix;
 mod development;
 pub use development::{
-    DevelopmentContextRequest, DevelopmentDecisionError, DevelopmentExplanation,
-    DevelopmentFindings, PreparedDevelopmentDecision, contributing_waiver,
-    evaluated_obligation_dto, evidence_diagnostic, facet_status, is_blocking_facet_status,
-    prepare_development_decision, prepare_development_decision_with_observer,
-    project_development_findings, scope_diagnostics, validate_scope_filters,
+    CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE, DevelopmentContextRequest,
+    DevelopmentDecisionError, DevelopmentExplanation, DevelopmentFindings, DevelopmentMatrixView,
+    PreparedDevelopmentDecision, contributing_waiver, evaluated_obligation_dto,
+    evidence_diagnostic, facet_status, has_policy_coordinates, is_blocking_facet_status,
+    parse_matrix_kind, prepare_development_decision, prepare_development_decision_with_observer,
+    prepare_development_matrix, project_affected, project_development_findings,
+    project_development_matrix, scope_diagnostics, semantic_projection, uses_development_evidence,
+    validate_scope_filters,
 };
 
 #[cfg(any(

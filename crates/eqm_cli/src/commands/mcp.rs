@@ -2,43 +2,250 @@
 
 use crate::cli::{GlobalOptions, ParseOutcome, ParsedCli, parse};
 use crate::commands;
-use crate::session::PreparedSession;
+use crate::commands::{affected::git_changed_paths, diff};
+use crate::session::{PreparedSession, SessionRequest};
+use eqm_application::evaluation::local_acquisition_profiles;
+use eqm_application::query::{
+    CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE, DevelopmentContextRequest,
+    diagnostic_explanation, parse_matrix_kind, scope_diagnostics,
+};
+use eqm_domain::{Diagnostic, RepoPath, SchemaVersion};
 use eqm_mcp::{McpReadToolHandler, McpToolError, PreparedMcpSession, ReadTool};
+use eqm_protocol::{
+    CommandIdentity, CommandResultDto, DiagnosticDto, EvaluationModeDto, InvocationContextDto,
+    ReportEnvelope,
+};
+use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeSet;
+use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader};
 use std::path::Path;
 
-/// Reuses the exact CLI parse and command implementation paths for MCP reads.
-pub struct CliReadToolHandler<'a> {
+/// Routes MCP reads to the captured application session and its source inputs.
+pub struct CliReadToolHandler<'a, 'workspace> {
     start: &'a Path,
+    snapshot: &'a PreparedMcpSession<'workspace>,
+    request: &'a SessionRequest,
+    affected_baseline: Option<PreparedAffectedBaseline>,
 }
 
-impl<'a> CliReadToolHandler<'a> {
-    /// Creates a handler rooted at the current CLI workspace location.
+struct PreparedAffectedBaseline {
+    workspace: PreparedSession,
+    changed_paths: BTreeSet<String>,
+}
+
+fn prepare_affected_baseline(
+    snapshot: &PreparedMcpSession<'_>,
+    startup: &SessionRequest,
+) -> Result<PreparedAffectedBaseline, Box<dyn Error>> {
+    let commit = startup
+        .global
+        .baseline
+        .as_deref()
+        .filter(|identity| diff::is_full_object_id(identity))
+        .ok_or("no pinned historical baseline was selected at startup")?;
+    let repository = snapshot.repository_root();
+    let changed_paths = git_changed_paths(repository, commit)?;
+    let workspace = diff::prepare_commit(
+        commit,
+        snapshot.workspace(),
+        startup.global.config.as_deref(),
+    )?;
+    Ok(PreparedAffectedBaseline {
+        workspace,
+        changed_paths,
+    })
+}
+
+impl<'a, 'workspace> CliReadToolHandler<'a, 'workspace> {
+    /// Retains the snapshot and prepares the explicitly selected historical baseline.
     #[must_use]
-    pub const fn new(start: &'a Path) -> Self {
-        Self { start }
+    pub fn new(
+        start: &'a Path,
+        snapshot: &'a PreparedMcpSession<'workspace>,
+        request: &'a SessionRequest,
+    ) -> Self {
+        Self {
+            start,
+            snapshot,
+            request,
+            affected_baseline: prepare_affected_baseline(snapshot, request).ok(),
+        }
+    }
+
+    fn report<R: CommandResultDto + Serialize>(
+        &self,
+        command: CommandIdentity,
+        result: Option<R>,
+        diagnostics: &[Diagnostic],
+    ) -> Result<Value, Box<dyn Error>> {
+        let profiles = self
+            .snapshot
+            .decision()
+            .ok()
+            .and_then(|decision| local_acquisition_profiles(decision.scope().selection()).ok())
+            .unwrap_or_default();
+        let invocation = InvocationContextDto::<(), ()>::new(
+            EvaluationModeDto::Development,
+            profiles,
+            None,
+            None,
+            self.request.global.offline,
+            self.snapshot.workspace().evaluation_time(),
+        )?;
+        let envelope = ReportEnvelope::new(
+            command,
+            Some(self.snapshot.workspace_digest()),
+            invocation,
+            result,
+            diagnostics.iter().map(DiagnosticDto::from_domain).collect(),
+        )?;
+        Ok(serde_json::from_slice(&envelope.to_json()?)?)
+    }
+
+    fn affected(&self, identity: &str, paths: BTreeSet<String>) -> Result<Value, Box<dyn Error>> {
+        if self
+            .request
+            .global
+            .baseline
+            .as_deref()
+            .is_some_and(|baseline| baseline != identity)
+        {
+            return Err("affected baseline differs from the startup selection".into());
+        }
+        let paths = paths
+            .into_iter()
+            .map(|path| RepoPath::new(&path).map(|path| path.to_string()))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let root = self.snapshot.repository_root();
+        let decision = self.snapshot.decision().map_err(ToString::to_string)?;
+        let (baseline, paths) = if identity == self.snapshot.workspace_digest().to_string()
+            || Path::new(identity) == root
+            || Path::new(identity) == self.start
+        {
+            if paths.is_empty() {
+                return Err(
+                    "affected paths are required for the current workspace baseline".into(),
+                );
+            }
+            (self.snapshot.workspace(), paths)
+        } else {
+            let captured = self
+                .affected_baseline
+                .as_ref()
+                .ok_or("the historical baseline was not prepared at startup")?;
+            let paths = if paths.is_empty() {
+                captured.changed_paths.clone()
+            } else {
+                paths
+            };
+            (&captured.workspace, paths)
+        };
+        let result = decision.affected_view(baseline, paths)?;
+        self.report(
+            CommandIdentity::Affected,
+            Some(result),
+            &scope_diagnostics(decision.scope().derivation())?,
+        )
     }
 }
 
-impl McpReadToolHandler for CliReadToolHandler<'_> {
+impl McpReadToolHandler for CliReadToolHandler<'_, '_> {
     fn invoke(&self, tool: ReadTool, input: &Value) -> Result<Value, McpToolError> {
-        let arguments = arguments(tool, input)?;
-        let ParseOutcome::Run(parsed) = parse(arguments).map_err(|_| McpToolError::InvalidInput)?
-        else {
-            return Err(McpToolError::InvalidInput);
+        let object = input.as_object().ok_or(McpToolError::InvalidInput)?;
+        let field = |name| object.get(name).and_then(Value::as_str);
+        let require = |name| field(name).ok_or(McpToolError::InvalidInput);
+        let number = |name, default, range: std::ops::RangeInclusive<u64>| match object.get(name) {
+            Some(value) => value
+                .as_u64()
+                .filter(|value| range.contains(value))
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or(McpToolError::InvalidInput),
+            None => Ok(default),
         };
-        execute(parsed, self.start).map_err(|_| McpToolError::Invocation)
+        let strings = |name| {
+            object.get(name).map_or_else(
+                || Ok(BTreeSet::new()),
+                |value| {
+                    value
+                        .as_array()
+                        .ok_or(McpToolError::InvalidInput)?
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .map(str::to_owned)
+                                .ok_or(McpToolError::InvalidInput)
+                        })
+                        .collect()
+                },
+            )
+        };
+        let decision = || {
+            self.snapshot
+                .decision()
+                .map_err(|_| McpToolError::Invocation)
+        };
+        match tool {
+            ReadTool::Context => {
+                let bytes = decision()?
+                    .context_json(DevelopmentContextRequest {
+                        unit: require("unit")?,
+                        target: field("target"),
+                        depth: number("max_depth", 4, CONTEXT_DEPTH_RANGE)?,
+                        maximum_bytes: number("max_bytes", 65_536, CONTEXT_BYTE_BUDGET_RANGE)?,
+                        offline: self.request.global.offline,
+                        version: SchemaVersion::V1,
+                        include_authority_only: false,
+                    })
+                    .map_err(|_| McpToolError::Invocation)?;
+                serde_json::from_slice(&bytes).map_err(|_| McpToolError::Invocation)
+            }
+            ReadTool::Matrix => {
+                let kind =
+                    parse_matrix_kind(require("kind")?).map_err(|_| McpToolError::InvalidInput)?;
+                let view = decision()?
+                    .matrix_view(kind, field("unit"), field("target"))
+                    .map_err(|_| McpToolError::Invocation)?;
+                self.report(
+                    CommandIdentity::Matrix,
+                    Some(view.result),
+                    &view.diagnostics,
+                )
+                .map_err(|_| McpToolError::Invocation)
+            }
+            ReadTool::Affected => self
+                .affected(require("baseline")?, strings("paths")?)
+                .map_err(|_| McpToolError::Invocation),
+            ReadTool::Check => {
+                let view = decision()?
+                    .findings_for(&strings("units")?, &strings("targets")?)
+                    .map_err(|_| McpToolError::Invocation)?;
+                self.report(CommandIdentity::Check, Some(view.result), &view.diagnostics)
+                    .map_err(|_| McpToolError::Invocation)
+            }
+            ReadTool::Explain => self
+                .report(
+                    CommandIdentity::Explain,
+                    diagnostic_explanation(require("code")?),
+                    &[],
+                )
+                .map_err(|_| McpToolError::Invocation),
+        }
     }
 
     fn invoke_verify(&self, input: &Value) -> Result<Value, McpToolError> {
         let arguments = verify_arguments(input)?;
-        let ParseOutcome::Run(parsed) = parse(arguments).map_err(|_| McpToolError::InvalidInput)?
+        let ParseOutcome::Run(mut parsed) =
+            parse(arguments).map_err(|_| McpToolError::InvalidInput)?
         else {
             return Err(McpToolError::InvalidInput);
         };
-        execute(parsed, self.start).map_err(|_| McpToolError::Invocation)
+        parsed.global.legacy_mcp_report = true;
+        commands::verify::execute(parsed, self.start)
+            .map(|execution| execution.payload.json)
+            .map_err(|_| McpToolError::Invocation)
     }
 }
 
@@ -55,7 +262,7 @@ pub fn serve_stdio(parsed: ParsedCli, start: &Path) -> Result<(), Box<dyn std::e
     let request = crate::session::SessionRequest::new(parsed.global, parsed.command.name);
     let session = crate::session::prepare(&request, start)?;
     let mcp = prepare_snapshot(&session, &request.global)?;
-    let handler = CliReadToolHandler::new(start);
+    let handler = CliReadToolHandler::new(start, &mcp, &request);
     let mut audit = audit_path
         .as_deref()
         .map(|path| open_audit(mcp.repository_root(), path))
@@ -83,21 +290,6 @@ fn prepare_snapshot<'a>(
         &global.scenarios,
     )?;
     Ok(PreparedMcpSession::new(workspace, &selection))
-}
-
-fn execute(mut parsed: ParsedCli, start: &Path) -> Result<Value, Box<dyn std::error::Error>> {
-    parsed.global.legacy_mcp_report = true;
-    let command = parsed.command.name;
-    let execution = match command {
-        crate::cli::CommandName::Context => commands::context::execute(parsed, start)?,
-        crate::cli::CommandName::Matrix => commands::matrix::execute(parsed, start)?,
-        crate::cli::CommandName::Affected => commands::affected::execute(parsed, start)?,
-        crate::cli::CommandName::Check => commands::check::execute(parsed, start)?,
-        crate::cli::CommandName::Explain => commands::explain::execute(parsed)?,
-        crate::cli::CommandName::Verify => commands::verify::execute(parsed, start)?,
-        _ => return Err("unsupported command reached MCP handler".into()),
-    };
-    Ok(execution.payload.json)
 }
 
 fn verify_arguments(input: &Value) -> Result<Vec<String>, McpToolError> {
@@ -142,69 +334,10 @@ fn open_audit(root: &Path, relative: &str) -> Result<std::fs::File, Box<dyn std:
     Ok(OpenOptions::new().create(true).append(true).open(path)?)
 }
 
-fn arguments(tool: ReadTool, input: &Value) -> Result<Vec<String>, McpToolError> {
-    let object = input.as_object().ok_or(McpToolError::InvalidInput)?;
-    let string = |name| object.get(name).and_then(Value::as_str).map(str::to_owned);
-    let mut arguments = match tool {
-        ReadTool::Context => vec![
-            "context".to_owned(),
-            string("unit").ok_or(McpToolError::InvalidInput)?,
-        ],
-        ReadTool::Matrix => vec![
-            "matrix".to_owned(),
-            string("kind").ok_or(McpToolError::InvalidInput)?,
-        ],
-        ReadTool::Affected => vec![
-            "--baseline".to_owned(),
-            string("baseline").ok_or(McpToolError::InvalidInput)?,
-            "affected".to_owned(),
-        ],
-        ReadTool::Check => vec!["check".to_owned()],
-        ReadTool::Explain => vec![
-            "explain".to_owned(),
-            string("code").ok_or(McpToolError::InvalidInput)?,
-        ],
-    };
-    for (field, option) in [
-        ("target", "--target"),
-        ("unit", "--unit"),
-        ("max_bytes", "--max-bytes"),
-        ("max_depth", "--max-depth"),
-    ] {
-        if (tool == ReadTool::Context && field == "unit")
-            || (tool == ReadTool::Matrix && field == "kind")
-        {
-            continue;
-        }
-        if let Some(value) = object.get(field) {
-            let value = value
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| value.as_u64().map(|value| value.to_string()))
-                .ok_or(McpToolError::InvalidInput)?;
-            arguments.extend([option.to_owned(), value]);
-        }
-    }
-    for (field, option) in [
-        ("paths", "--path"),
-        ("units", "--unit"),
-        ("targets", "--target"),
-    ] {
-        if let Some(values) = object.get(field).and_then(Value::as_array) {
-            for value in values {
-                arguments.extend([
-                    option.to_owned(),
-                    value.as_str().ok_or(McpToolError::InvalidInput)?.to_owned(),
-                ]);
-            }
-        }
-    }
-    Ok(arguments)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::CommandName;
     use crate::session::{SessionRequest, prepare};
     use eqm_application::query::{DevelopmentDecisionError, prepare_development_decision};
     use eqm_mcp::{
@@ -235,6 +368,7 @@ target = "android"
         )?;
         let ParseOutcome::Run(parsed) = parse(
             [
+                "--offline",
                 "--config",
                 "alternate.toml",
                 "--policy",
@@ -275,6 +409,7 @@ target = "android"
             "scenario.mcp@1"
         );
 
+        let handler = CliReadToolHandler::new(root, &mcp, &request);
         fs::write(root.join("alternate.toml"), b"invalid workspace")?;
         assert!(prepare(&request, root).is_err());
         assert!(std::ptr::eq(
@@ -294,6 +429,72 @@ target = "android"
             );
             assert_eq!(payload["context"]["evaluated_at"], instant);
         }
+        let unit = "account.create.signup.identifier";
+        let context_uri = McpResourceUri::Context(eqm_domain::UnitId::new(unit)?);
+        for (name, arguments, uri) in [
+            ("eqm_context", json!({"unit":unit}), context_uri),
+            ("eqm_check", json!({}), McpResourceUri::Findings),
+        ] {
+            let tool = call_read_tool(&handler, name, &arguments)?.structured_content;
+            let resource = read_resource(&mcp, &uri)?;
+            assert_eq!(tool, serde_json::from_str::<Value>(&resource.text)?);
+        }
+        let digest = workspace.workspace_digest().to_string();
+        for (name, arguments) in [
+            ("eqm_matrix", json!({"kind":"conformance","unit":unit})),
+            (
+                "eqm_affected",
+                json!({"baseline":digest,"paths":["README.md"]}),
+            ),
+            ("eqm_explain", json!({"code":"EQM-E0300"})),
+        ] {
+            let result = call_read_tool(&handler, name, &arguments)?.structured_content;
+            assert_eq!(result["workspace_digest"], digest);
+            assert_eq!(result["context"]["evaluated_at"], instant);
+            assert_eq!(result["context"]["profiles"][0]["value"], "eu");
+            assert!(result["result"].is_object());
+        }
+        assert!(matches!(
+            call_read_tool(&handler, "eqm_check", &json!({"execute":true})),
+            Err(McpToolError::InvalidInput)
+        ));
+        for (field, value) in [
+            ("max_depth", 0),
+            ("max_depth", 17),
+            ("max_bytes", 1_023),
+            ("max_bytes", 1_048_577),
+        ] {
+            assert!(matches!(
+                call_read_tool(&handler, "eqm_context", &json!({"unit":unit,(field):value})),
+                Err(McpToolError::InvalidInput)
+            ));
+        }
+        for value in [1, 16] {
+            assert!(
+                call_read_tool(
+                    &handler,
+                    "eqm_context",
+                    &json!({"unit":unit,"max_depth":value}),
+                )
+                .is_ok()
+            );
+        }
+        assert!(!matches!(
+            call_read_tool(
+                &handler,
+                "eqm_context",
+                &json!({"unit":unit,"max_bytes":1_024}),
+            ),
+            Err(McpToolError::InvalidInput)
+        ));
+        assert!(
+            call_read_tool(
+                &handler,
+                "eqm_context",
+                &json!({"unit":unit,"max_bytes":1_048_576}),
+            )
+            .is_ok()
+        );
         assert!(!root.join(".eqm").exists());
         Ok(())
     }
@@ -377,7 +578,10 @@ target = "android"
             .output()?
             .stdout;
         let baseline = root.to_string_lossy().into_owned();
-        let handler = CliReadToolHandler::new(root);
+        let request = SessionRequest::new(Default::default(), CommandName::McpServe);
+        let session = prepare(&request, root)?;
+        let mcp = prepare_snapshot(&session, &request.global)?;
+        let handler = CliReadToolHandler::new(root, &mcp, &request);
         for (name, input) in [
             (
                 "eqm_context",
@@ -408,6 +612,128 @@ target = "android"
     }
 
     #[test]
+    fn affected_tool_uses_startup_paths_and_local_pinned_baselines()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        let git = |arguments: &[&str]| -> Result<String, Box<dyn Error>> {
+            let output = Command::new("git")
+                .args(arguments)
+                .current_dir(root)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+        };
+        let commit = |message| {
+            git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                message,
+            ])
+        };
+        let default_config = fs::read_to_string(root.join("eqm.toml"))?;
+        fs::write(
+            root.join("alternate.toml"),
+            default_config.replace("framework = \"swiftui\"", "framework = \"sveltekit\""),
+        )?;
+        git(&["init", "-q"])?;
+        git(&["add", "."])?;
+        commit("baseline")?;
+        let baseline = git(&["rev-parse", "HEAD"])?;
+        fs::write(root.join("before startup.txt"), b"startup changed path")?;
+
+        let request = SessionRequest::at(
+            GlobalOptions {
+                baseline: Some(baseline.clone()),
+                config: Some("alternate.toml".into()),
+                offline: true,
+                ..GlobalOptions::default()
+            },
+            CommandName::McpServe,
+            "2026-08-08T00:00:00Z".parse()?,
+        );
+        let session = prepare(&request, root)?;
+        let default_request = SessionRequest::new(GlobalOptions::default(), CommandName::McpServe);
+        assert_ne!(
+            prepare(&default_request, root)?.workspace_digest(),
+            session.workspace_digest()
+        );
+        let mcp = prepare_snapshot(&session, &request.global)?;
+        let handler = CliReadToolHandler::new(root, &mcp, &request);
+        let tool = |input: &Value| call_read_tool(&handler, "eqm_affected", input);
+        let input = json!({"baseline":baseline});
+        let unpinned_request = SessionRequest::new(GlobalOptions::default(), CommandName::McpServe);
+        let unpinned = CliReadToolHandler::new(root, &mcp, &unpinned_request);
+        assert!(matches!(
+            call_read_tool(&unpinned, "eqm_affected", &input),
+            Err(McpToolError::Invocation)
+        ));
+        let before = tool(&input)?;
+        assert_eq!(
+            before.structured_content["result"]["changed_paths"],
+            json!(["before startup.txt"])
+        );
+        assert_eq!(
+            before.structured_content["result"]["baseline_digest"],
+            session.workspace_digest().to_string()
+        );
+        let ParseOutcome::Run(mut cli) = parse([
+            "--offline",
+            "--config",
+            "alternate.toml",
+            "--baseline",
+            &baseline,
+            "affected",
+        ])?
+        else {
+            return Err("affected CLI fixture invocation".into());
+        };
+        cli.global.legacy_mcp_report = true;
+        assert_eq!(
+            before.structured_content["result"],
+            commands::affected::execute(cli, root)?.payload.json["result"]
+        );
+        fs::write(
+            root.join(".git/info/attributes"),
+            "eqm/policies/consumer.critical_flow.toml export-ignore\n",
+        )?;
+        let changed_archive =
+            diff::prepare_commit(&baseline, &session, request.global.config.as_deref())
+                .err()
+                .ok_or("archive omitted a pinned policy without failing")?;
+        assert_eq!(
+            changed_archive.downcast_ref::<eqm_application::source::SourceProvenanceError>(),
+            Some(&eqm_application::source::SourceProvenanceError::GitArchiveMismatch)
+        );
+        fs::write(root.join("later change.txt"), b"after snapshot")?;
+        git(&["add", "."])?;
+        commit("new HEAD")?;
+        assert_ne!(git(&["rev-parse", "HEAD"])?, baseline);
+        fs::rename(root.join(".git"), root.join("displaced-git"))?;
+        assert_eq!(tool(&input)?, before);
+        assert!(matches!(
+            tool(&json!({"baseline":baseline,"paths":["../elsewhere"]})),
+            Err(McpToolError::Invocation)
+        ));
+
+        let foreign = crate::test_support::example_repository()?;
+        assert!(matches!(
+            tool(&json!({"baseline":foreign.path(),"paths":["README.md"]})),
+            Err(McpToolError::Invocation)
+        ));
+        assert!(!root.join(".eqm").exists());
+        Ok(())
+    }
+
+    #[test]
     fn stdio_handshake_lists_and_calls_are_json_only() -> Result<(), Box<dyn std::error::Error>> {
         let repository = crate::test_support::example_repository()?;
         let root = repository.path();
@@ -419,7 +745,7 @@ target = "android"
         );
         let session = prepare(&request, root)?;
         let mcp = prepare_snapshot(&session, &request.global)?;
-        let handler = CliReadToolHandler::new(root);
+        let handler = CliReadToolHandler::new(root, &mcp, &request);
         let workspace_uri = McpResourceUri::Workspace.to_string();
         let frames = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":eqm_mcp::MCP_PROTOCOL_VERSION}}),
@@ -510,7 +836,7 @@ target = "android"
         );
         let session = crate::session::prepare(&request, root)?;
         let mcp = prepare_snapshot(&session, &request.global)?;
-        let handler = CliReadToolHandler::new(root);
+        let handler = CliReadToolHandler::new(root, &mcp, &request);
         let input = |id| {
             [
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":eqm_mcp::MCP_PROTOCOL_VERSION}}),

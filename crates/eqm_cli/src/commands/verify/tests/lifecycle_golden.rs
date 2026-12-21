@@ -233,6 +233,14 @@ fn mcp_findings_distinguish_unmatched_blank_and_not_applicable_scope() -> Result
     assert_eq!(blank["status"], "partial");
     assert_eq!(blank["obligation_counts"], json!({}));
     assert_eq!(blank["findings"], json!([]));
+    let workspace = crate::session::prepare(&request, root)?;
+    let selection = eqm_application::PolicySelectionRequest::development(None, Vec::new());
+    let mcp = eqm_mcp::PreparedMcpSession::new(&workspace, &selection);
+    let tool = crate::commands::mcp::CliReadToolHandler::new(root, &mcp, &request);
+    assert!(matches!(
+        eqm_mcp::call_read_tool(&tool, "eqm_check", &json!({})),
+        Err(eqm_mcp::McpToolError::Invocation)
+    ));
     assert!(!root.join(".eqm").exists());
     Ok(())
 }
@@ -243,13 +251,46 @@ fn mcp_snapshot_retains_checked_evidence_after_store_moves() -> Result<(), Box<d
     let root = repository.path();
     let published = acquire(root, "passed", "conformant", 0)?;
     let request = crate::session::SessionRequest::at(
-        Default::default(),
+        crate::cli::GlobalOptions {
+            offline: true,
+            ..Default::default()
+        },
         crate::cli::CommandName::McpServe,
         published.observed,
     );
     let workspace = crate::session::prepare(&request, root)?;
     let selection = eqm_application::PolicySelectionRequest::development(None, Vec::new());
     let mcp = eqm_mcp::PreparedMcpSession::new(&workspace, &selection);
+    let handler = crate::commands::mcp::CliReadToolHandler::new(root, &mcp, &request);
+    let tool_calls = [
+        ("eqm_context", json!({"unit":UNIT})),
+        ("eqm_check", json!({})),
+        ("eqm_matrix", json!({"kind":"evidence","unit":UNIT})),
+    ];
+    let tool_results = tool_calls
+        .iter()
+        .map(|(name, input)| eqm_mcp::call_read_tool(&handler, name, input))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut cli_context = parsed(["--offline", "context", UNIT])?;
+    let mut cli_check = parsed(["--offline", "check"])?;
+    let mut cli_matrix = parsed(["--offline", "matrix", "evidence", "--unit", UNIT])?;
+    for cli in [&mut cli_context, &mut cli_check, &mut cli_matrix] {
+        cli.global.legacy_mcp_report = true;
+    }
+    for (tool, cli) in tool_results.iter().zip([
+        context::execute_at(cli_context, root, Some(published.observed))?,
+        check::execute_at(cli_check, root, Some(published.observed), None)?,
+        matrix::execute_at(cli_matrix, root, Some(published.observed))?,
+    ]) {
+        assert_eq!(
+            tool.structured_content["result"],
+            cli.payload.json["result"]
+        );
+        assert_eq!(
+            tool.structured_content["diagnostics"],
+            cli.payload.json["diagnostics"]
+        );
+    }
     let decision = mcp.decision().map_err(ToString::to_string)?;
     let uris = [
         eqm_mcp::McpResourceUri::Workspace,
@@ -293,6 +334,9 @@ fn mcp_snapshot_retains_checked_evidence_after_store_moves() -> Result<(), Box<d
     );
     for (uri, before) in uris.iter().zip(resources) {
         assert_eq!(eqm_mcp::read_resource(&mcp, uri)?, before);
+    }
+    for ((name, input), before) in tool_calls.iter().zip(tool_results) {
+        assert_eq!(eqm_mcp::call_read_tool(&handler, name, input)?, before);
     }
     assert!(!root.join(".eqm").exists());
     Ok(())

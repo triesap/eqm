@@ -1,5 +1,6 @@
 //! Closed v1 command-line grammar and usage validation.
 
+use eqm_application::query::{CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -799,15 +800,15 @@ fn validate_command(
             ));
         }
     }
-    for (option, minimum, maximum) in [
-        ("--max-bytes", 1_024u64, 1_048_576u64),
-        ("--max-depth", 1, 16),
+    for (option, range) in [
+        ("--max-bytes", CONTEXT_BYTE_BUDGET_RANGE),
+        ("--max-depth", CONTEXT_DEPTH_RANGE),
     ] {
         if let Some(value) = one(options, option) {
             let number = value
                 .parse::<u64>()
                 .map_err(|_| usage(format!("`{option}` must be an integer")))?;
-            if number < minimum || number > maximum {
+            if !range.contains(&number) {
                 return Err(usage(format!("`{option}` is out of range")));
             }
         }
