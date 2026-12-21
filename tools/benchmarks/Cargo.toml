@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+eqm_application.workspace = true
 eqm_domain.workspace = true
 eqm_engine.workspace = true
 eqm_manifest.workspace = true

@@ -1,7 +1,7 @@
 //! Closed current-version MCP resource URI and payload mapping.
 
 use crate::PreparedMcpSession;
-use eqm_domain::{SourceLocation, SourceName, SourcePosition, UnitId, UtcInstant};
+use eqm_domain::{SourceLocation, SourceName, SourcePosition, UnitId};
 use eqm_protocol::{
     CheckResultDto, CommandIdentity, ContextResultDto, EntityReferenceDto, EvaluationModeDto,
     FacetStatusDto, InvocationContextDto, ReportEnvelope, ResultStatusDto, ShowResultDto,
@@ -106,7 +106,6 @@ pub fn list_resources(session: &PreparedMcpSession<'_>) -> BTreeSet<McpResourceU
 pub fn read_resource(
     session: &PreparedMcpSession<'_>,
     uri: &McpResourceUri,
-    evaluated_at: UtcInstant,
 ) -> Result<McpResource, McpResourceError> {
     let context = || {
         InvocationContextDto::<(), ()>::new(
@@ -115,7 +114,7 @@ pub fn read_resource(
             None,
             None,
             true,
-            evaluated_at,
+            session.workspace().evaluation_time(),
         )
         .map_err(|_| McpResourceError::Protocol)
     };
@@ -181,6 +180,9 @@ pub fn read_resource(
         }
         McpResourceUri::Context(id) => {
             let authority = entity(session, id)?;
+            session
+                .decision()
+                .map_err(|_| McpResourceError::DecisionUnavailable)?;
             let result = ContextResultDto {
                 kind: CommandIdentity::Context,
                 unit: id.to_string(),
@@ -209,6 +211,9 @@ pub fn read_resource(
             )
         }
         McpResourceUri::Findings => {
+            session
+                .decision()
+                .map_err(|_| McpResourceError::DecisionUnavailable)?;
             let result = CheckResultDto {
                 kind: CommandIdentity::Check,
                 status: ResultStatusDto::Partial,
@@ -350,6 +355,8 @@ pub enum McpResourceError {
     InvalidUri,
     /// Exact semantic unit is absent.
     NotFound,
+    /// The session did not capture an evaluation for this resource.
+    DecisionUnavailable,
     /// A common result envelope could not be constructed.
     Protocol,
 }

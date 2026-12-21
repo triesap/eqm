@@ -1,8 +1,9 @@
 //! CLI-owned handler for thin MCP read-tool delegation.
 
-use crate::cli::{ParseOutcome, ParsedCli, parse};
+use crate::cli::{GlobalOptions, ParseOutcome, ParsedCli, parse};
 use crate::commands;
-use eqm_mcp::{McpReadToolHandler, McpToolError, ReadTool};
+use crate::session::PreparedSession;
+use eqm_mcp::{McpReadToolHandler, McpToolError, PreparedMcpSession, ReadTool};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader};
@@ -53,7 +54,7 @@ pub fn serve_stdio(parsed: ParsedCli, start: &Path) -> Result<(), Box<dyn std::e
         .map(str::to_owned);
     let request = crate::session::SessionRequest::new(parsed.global, parsed.command.name);
     let session = crate::session::prepare(&request, start)?;
-    let mcp = crate::session::mcp_session(&session)?;
+    let mcp = prepare_snapshot(&session, &request.global)?;
     let handler = CliReadToolHandler::new(start);
     let mut audit = audit_path
         .as_deref()
@@ -70,6 +71,18 @@ pub fn serve_stdio(parsed: ParsedCli, start: &Path) -> Result<(), Box<dyn std::e
         audit.as_mut().map(|file| file as &mut dyn io::Write),
     )?;
     Ok(())
+}
+
+fn prepare_snapshot<'a>(
+    workspace: &'a PreparedSession,
+    global: &GlobalOptions,
+) -> Result<PreparedMcpSession<'a>, Box<dyn std::error::Error>> {
+    let selection = commands::evaluation::selection_request_with_scopes(
+        global.policy.as_deref(),
+        &global.profiles,
+        &global.scenarios,
+    )?;
+    Ok(PreparedMcpSession::new(workspace, &selection))
 }
 
 fn execute(mut parsed: ParsedCli, start: &Path) -> Result<Value, Box<dyn std::error::Error>> {
@@ -192,10 +205,166 @@ fn arguments(tool: ReadTool, input: &Value) -> Result<Vec<String>, McpToolError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eqm_mcp::call_read_tool;
+    use crate::session::{SessionRequest, prepare};
+    use eqm_application::query::{DevelopmentDecisionError, prepare_development_decision};
+    use eqm_mcp::{
+        McpResourceError, McpResourceUri, call_read_tool, list_resources, read_resource,
+    };
+    use eqm_protocol::RESULT_SCHEMA;
     use serde_json::json;
     use std::io::Cursor;
     use std::process::Command;
+
+    #[test]
+    fn snapshot_retains_explicit_startup_selection_and_instant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        fs::rename(root.join("eqm.toml"), root.join("alternate.toml"))?;
+        fs::write(
+            root.join("eqm/contracts/scenario.mcp.toml"),
+            r#"schema = "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/manifest/scenario.schema.json"
+id = "scenario.mcp"
+revision = 1
+[[participants]]
+id = "actor"
+role = "edge"
+[participants.subject]
+target = "android"
+"#,
+        )?;
+        let ParseOutcome::Run(parsed) = parse(
+            [
+                "--config",
+                "alternate.toml",
+                "--policy",
+                "consumer.critical_flow@1",
+                "--profile",
+                "audience.default@1=region:eu",
+                "--scenario",
+                "account.create.signup.otp#valid_code_advances=scenario.mcp@1",
+                "mcp",
+                "serve",
+            ]
+            .map(str::to_owned),
+        )?
+        else {
+            return Err("expected MCP startup invocation".into());
+        };
+        let instant = "2026-08-08T00:00:00.125Z";
+        let request = SessionRequest::at(parsed.global, parsed.command.name, instant.parse()?);
+        let workspace = prepare(&request, root)?;
+        let mcp = prepare_snapshot(&workspace, &request.global)?;
+        let decision = mcp.decision().map_err(ToString::to_string)?;
+        let selection = commands::evaluation::selection_request_with_scopes(
+            request.global.policy.as_deref(),
+            &request.global.profiles,
+            &request.global.scenarios,
+        )?;
+        let application_decision = prepare_development_decision(&workspace, &selection)?;
+        assert!(std::ptr::eq(mcp.workspace(), &workspace));
+        assert!(std::ptr::eq(mcp.finalized(), workspace.finalized()));
+        assert!(std::ptr::eq(mcp.source_map(), workspace.source_map()));
+        assert_eq!(mcp.workspace_digest(), workspace.workspace_digest());
+        assert_eq!(decision.capture(), application_decision.capture());
+        assert_eq!(decision.capture()["evaluated_at"], instant);
+        assert_eq!(decision.capture()["policy"], "consumer.critical_flow@1");
+        assert_eq!(decision.capture()["profiles"][0]["values"]["region"], "eu");
+        assert_eq!(
+            decision.capture()["scenarios"]["account.create.signup.otp#valid_code_advances"],
+            "scenario.mcp@1"
+        );
+
+        fs::write(root.join("alternate.toml"), b"invalid workspace")?;
+        assert!(prepare(&request, root).is_err());
+        assert!(std::ptr::eq(
+            decision,
+            mcp.decision().map_err(ToString::to_string)?
+        ));
+        let resources = list_resources(&mcp);
+        assert!(resources.contains(&McpResourceUri::Workspace));
+        assert!(resources.contains(&McpResourceUri::Findings));
+        for uri in resources {
+            let resource = read_resource(&mcp, &uri)?;
+            let payload: Value = serde_json::from_str(&resource.text)?;
+            assert_eq!(payload["schema"], RESULT_SCHEMA.to_string());
+            assert_eq!(
+                payload["workspace_digest"],
+                workspace.workspace_digest().to_string()
+            );
+            assert_eq!(payload["context"]["evaluated_at"], instant);
+        }
+        assert!(!root.join(".eqm").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_decision_preserves_static_resource_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        let request = SessionRequest::at(
+            GlobalOptions::default(),
+            crate::cli::CommandName::McpServe,
+            "2026-08-08T00:00:00Z".parse()?,
+        );
+        let workspace = prepare(&request, root)?;
+        let mcp = prepare_snapshot(&workspace, &request.global)?;
+        assert!(mcp.decision().is_ok());
+        assert!(!root.join(".eqm").exists());
+
+        let explicit = GlobalOptions {
+            policy: Some("consumer.critical_flow@999".to_owned()),
+            ..GlobalOptions::default()
+        };
+        let unselected = prepare_snapshot(&workspace, &explicit)?;
+        assert!(matches!(
+            unselected.decision(),
+            Err(DevelopmentDecisionError::Scope(_))
+        ));
+        let malformed = GlobalOptions {
+            policy: Some("consumer.critical_flow@invalid".to_owned()),
+            ..GlobalOptions::default()
+        };
+        assert!(prepare_snapshot(&workspace, &malformed).is_err());
+
+        let store = root.join(".eqm");
+        fs::write(&store, b"not a store directory")?;
+        let unavailable = prepare_snapshot(&workspace, &request.global)?;
+        assert!(matches!(
+            unavailable.decision(),
+            Err(DevelopmentDecisionError::Evidence(_))
+        ));
+        assert_eq!(fs::read(&store)?, b"not a store directory");
+        fs::rename(&store, root.join("displaced-store"))?;
+        assert!(unavailable.decision().is_err());
+        assert!(mcp.decision().is_ok());
+
+        fs::remove_file(root.join("eqm/policies/consumer.critical_flow.toml"))?;
+        fs::remove_file(root.join("eqm/waivers/android.signup_email.toml"))?;
+        let unconfigured_workspace = prepare(&request, root)?;
+        let unconfigured = prepare_snapshot(&unconfigured_workspace, &request.global)?;
+        assert!(matches!(
+            unconfigured.decision(),
+            Err(DevelopmentDecisionError::Scope(_))
+        ));
+        let id = eqm_domain::UnitId::new("account.create.signup.identifier")?;
+        for session in [&unselected, &unavailable, &unconfigured] {
+            assert!(read_resource(session, &McpResourceUri::Workspace).is_ok());
+            assert!(read_resource(session, &McpResourceUri::Unit(id.clone())).is_ok());
+            for resource in [
+                McpResourceUri::Findings,
+                McpResourceUri::Context(id.clone()),
+            ] {
+                assert!(matches!(
+                    read_resource(session, &resource),
+                    Err(McpResourceError::DecisionUnavailable)
+                ));
+            }
+        }
+        assert!(!store.exists());
+        Ok(())
+    }
 
     #[test]
     fn every_read_tool_reuses_cli_envelopes_without_writes()
@@ -242,19 +411,24 @@ mod tests {
     fn stdio_handshake_lists_and_calls_are_json_only() -> Result<(), Box<dyn std::error::Error>> {
         let repository = crate::test_support::example_repository()?;
         let root = repository.path();
-        let request = crate::session::SessionRequest::new(
+        let instant = "2026-08-08T00:00:00.125Z";
+        let request = SessionRequest::at(
             Default::default(),
             crate::cli::CommandName::McpServe,
+            instant.parse()?,
         );
-        let session = crate::session::prepare(&request, root)?;
-        let mcp = crate::session::mcp_session(&session)?;
+        let session = prepare(&request, root)?;
+        let mcp = prepare_snapshot(&session, &request.global)?;
         let handler = CliReadToolHandler::new(root);
+        let workspace_uri = McpResourceUri::Workspace.to_string();
         let frames = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":eqm_mcp::MCP_PROTOCOL_VERSION}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
             json!({"jsonrpc":"2.0","id":2,"method":"resources/list","params":{}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"eqm_explain","arguments":{"code":"EQM-E0300"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":workspace_uri}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":workspace_uri}}),
         ];
         let input = frames
             .iter()
@@ -269,7 +443,13 @@ mod tests {
             .lines()
             .map(serde_json::from_str::<Value>)
             .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(responses.len(), 4);
+        assert_eq!(responses.len(), 6);
+        let first = &responses[4]["result"]["contents"][0]["text"];
+        assert_eq!(first, &responses[5]["result"]["contents"][0]["text"]);
+        let content: Value =
+            serde_json::from_str(first.as_str().ok_or("workspace resource text")?)?;
+        assert_eq!(content["context"]["evaluated_at"], instant);
+        assert_eq!(content["schema"], RESULT_SCHEMA.to_string());
         assert_eq!(
             responses[0]["result"]["protocolVersion"],
             eqm_mcp::MCP_PROTOCOL_VERSION
@@ -329,7 +509,7 @@ mod tests {
             crate::cli::CommandName::McpServe,
         );
         let session = crate::session::prepare(&request, root)?;
-        let mcp = crate::session::mcp_session(&session)?;
+        let mcp = prepare_snapshot(&session, &request.global)?;
         let handler = CliReadToolHandler::new(root);
         let input = |id| {
             [

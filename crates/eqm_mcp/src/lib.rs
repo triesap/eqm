@@ -11,7 +11,7 @@ pub use resources::{
     McpResource, McpResourceError, McpResourceUri, ResourceTrust, list_resources, read_resource,
 };
 pub use server::{MCP_PROTOCOL_VERSION, McpServerError, serve};
-pub use session::{McpSessionError, PreparedMcpSession};
+pub use session::PreparedMcpSession;
 pub use tools::{
     McpReadToolHandler, McpToolError, McpToolResult, ReadTool, call_read_tool, call_verify_tool,
     read_tool_schemas, verify_tool_schema,
@@ -28,6 +28,7 @@ mod tests {
     {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for name in [
+            "eqm_application",
             "eqm_domain",
             "eqm_engine",
             "eqm_manifest",

@@ -1,11 +1,10 @@
 //! Deterministic performance checks for EQM's production paths.
 
+use eqm_application::PolicySelectionRequest;
+use eqm_application::session::{SessionRequest, prepare};
 use eqm_domain::{TargetId, UnitId};
-use eqm_engine::{
-    AffectedIndexes, ChangedFile, FragmentDigestMap, analyze_affected_set, expand_fragments,
-    resolve_graph,
-};
-use eqm_manifest::{canonicalize_fragment, canonicalize_graph, load_workspace};
+use eqm_engine::{AffectedIndexes, ChangedFile, analyze_affected_set};
+use eqm_manifest::canonicalize_graph;
 use eqm_mcp::{McpResourceUri, PreparedMcpSession, read_resource};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,21 +105,12 @@ fn require_below(metrics: &Value, name: &str, limit: u64) -> Result<(), Box<dyn 
 
 fn worker() -> Result<(), Box<dyn Error>> {
     let repository = materialize_scale_fixture()?;
+    let evaluated_at = "2026-08-08T00:00:00Z".parse()?;
     let cold_started = Instant::now();
-    let loaded = load_workspace(repository.path(), None)?;
-    let source_map = loaded.source_map().clone();
-    let graph = resolve_graph(loaded.into_graph_input(), &source_map)?;
-    let fragment_digests: FragmentDigestMap = graph
-        .fragments()
-        .iter()
-        .map(|(key, fragment)| {
-            canonicalize_fragment(fragment).map(|value| (key.clone(), value.digest()))
-        })
-        .collect::<Result<_, _>>()?;
-    let finalized = expand_fragments(graph, &fragment_digests, &source_map)?;
+    let workspace = prepare(&SessionRequest::new(None, evaluated_at), repository.path())?;
     let cold_validate_ms = duration_millis(cold_started.elapsed())?;
 
-    let graph = finalized.graph();
+    let graph = workspace.finalized().graph();
     let unit_count = graph.capabilities().len() + graph.journeys().len() + graph.surfaces().len();
     let requirement_count = graph
         .surfaces()
@@ -134,20 +124,17 @@ fn worker() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let canonical_started = Instant::now();
-    let canonical = canonicalize_graph(finalized.graph())?;
-    let canonical_ms = duration_millis(canonical_started.elapsed())?;
-    let session = PreparedMcpSession::new(
-        repository.path(),
-        &finalized,
-        &source_map,
-        canonical.digest(),
-    )?;
+    let (canonical_bytes, canonical_ms) = {
+        let started = Instant::now();
+        let canonical = canonicalize_graph(graph)?;
+        (canonical.bytes().len(), duration_millis(started.elapsed())?)
+    };
+    let selection = PolicySelectionRequest::development(None, Vec::new());
+    let session = PreparedMcpSession::new(&workspace, &selection);
     let context_uri = McpResourceUri::Context(UnitId::new("bench.scale.flow.unit05000")?);
-    let evaluated_at = "2026-08-08T00:00:00Z".parse()?;
-    let _ = read_resource(&session, &context_uri, evaluated_at)?;
+    let _ = read_resource(&session, &context_uri)?;
     let context_started = Instant::now();
-    let context = read_resource(&session, &context_uri, evaluated_at)?;
+    let context = read_resource(&session, &context_uri)?;
     let warm_context_us = duration_micros(context_started.elapsed())?;
     if !context.text.contains("bench.scale.flow.unit05000") {
         return Err("warm context did not return the requested production unit".into());
@@ -186,8 +173,8 @@ fn worker() -> Result<(), Box<dyn Error>> {
             "warm_context_us": warm_context_us,
             "affected_ms": affected_ms,
             "canonical_ms": canonical_ms,
-            "canonical_bytes": canonical.bytes().len(),
-            "fixture_digest": canonical.digest().to_string(),
+            "canonical_bytes": canonical_bytes,
+            "fixture_digest": workspace.workspace_digest().to_string(),
             "logical_cpus": logical_cpus,
             "memory_measurement": "supervisor sampled child RSS with ps",
         }))?

@@ -5,7 +5,6 @@ use crate::{
     list_resources, read_resource, read_tool_schemas, verify_tool_schema,
 };
 use eqm_domain::Sha256Digest;
-use eqm_domain::UtcInstant;
 use serde_json::{Map, Value, json};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -180,12 +179,8 @@ fn dispatch(
             let uri: McpResourceUri = uri
                 .parse()
                 .map_err(|_| error(id.clone(), -32602, "invalid resource URI"))?;
-            let resource = read_resource(
-                session,
-                &uri,
-                evaluated_at().map_err(|_| error(id.clone(), -32603, "clock unavailable"))?,
-            )
-            .map_err(|_| error(id.clone(), -32602, "resource unavailable"))?;
+            let resource = read_resource(session, &uri)
+                .map_err(|_| error(id.clone(), -32602, "resource unavailable"))?;
             Ok(success(
                 id,
                 json!({"contents":[{"uri":resource.uri.to_string(),"mimeType":"application/json","text":resource.text}]}),
@@ -282,12 +277,6 @@ fn write_response(output: &mut impl Write, response: Value) -> Result<(), McpSer
     serde_json::to_writer(&mut *output, &response).map_err(|_| McpServerError::Protocol)?;
     output.write_all(b"\n").map_err(|_| McpServerError::Io)?;
     output.flush().map_err(|_| McpServerError::Io)
-}
-
-fn evaluated_at() -> Result<UtcInstant, McpServerError> {
-    let instant = UtcInstant::from_system_time(std::time::SystemTime::now())
-        .map_err(|_| McpServerError::Protocol)?;
-    UtcInstant::from_unix_parts(instant.unix_seconds(), 0).map_err(|_| McpServerError::Protocol)
 }
 
 /// Stdio transport or frame-construction failure.

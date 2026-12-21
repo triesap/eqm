@@ -28,6 +28,58 @@ const VERIFY: [&str; 8] = [
 ];
 
 #[test]
+fn mcp_snapshot_retains_checked_evidence_after_store_moves() -> Result<(), Box<dyn Error>> {
+    let repository = lifecycle_repository("untrusted_local", "passed")?;
+    let root = repository.path();
+    let published = acquire(root, "passed", "conformant", 0)?;
+    let request = crate::session::SessionRequest::at(
+        Default::default(),
+        crate::cli::CommandName::McpServe,
+        published.observed,
+    );
+    let workspace = crate::session::prepare(&request, root)?;
+    let selection = eqm_application::PolicySelectionRequest::development(None, Vec::new());
+    let mcp = eqm_mcp::PreparedMcpSession::new(&workspace, &selection);
+    let decision = mcp.decision().map_err(ToString::to_string)?;
+    let uri = eqm_mcp::McpResourceUri::Workspace;
+    let read = eqm_mcp::read_resource(&mcp, &uri)?;
+    let capture = decision.capture().clone();
+    let digest = published.digest.parse()?;
+    let explanation = decision
+        .scope()
+        .universe()
+        .coordinates()
+        .iter()
+        .filter_map(|key| decision.explain(key))
+        .find(|explanation| {
+            explanation
+                .observations
+                .is_some_and(|receipts| receipts.keys().any(|receipt| receipt.digest == digest))
+        })
+        .ok_or("snapshot should retain the checked original")?;
+    let reference = explanation.reference;
+
+    fs::rename(root.join(".eqm"), root.join("displaced-store"))?;
+    let fresh = eqm_application::query::prepare_development_decision(&workspace, &selection)?;
+    assert_ne!(fresh.capture()["identity"], capture["identity"]);
+    let current = mcp.decision().map_err(ToString::to_string)?;
+    assert!(std::ptr::eq(decision, current));
+    assert_eq!(current.capture(), &capture);
+    assert!(
+        current
+            .explain_reference(&reference)
+            .and_then(|explanation| explanation.observations)
+            .is_some_and(|receipts| receipts
+                .iter()
+                .any(|(receipt, disposition)| receipt.digest == digest
+                    && disposition.as_str() == "admitted"))
+    );
+    assert_eq!(eqm_mcp::read_resource(&mcp, &uri)?.text, read.text);
+    assert!(!root.join(".eqm").exists());
+    Ok(())
+}
+
+#[test]
 fn actual_cli_evidence_lifecycle_matches_reviewed_views() -> Result<(), Box<dyn Error>> {
     let mut golden = BTreeMap::new();
     let passing = lifecycle_repository("untrusted_local", "passed")?;

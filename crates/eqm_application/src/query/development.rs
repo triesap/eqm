@@ -1,5 +1,6 @@
 //! Read-only views over one captured development evaluation.
 
+use super::DevelopmentScopeError;
 use crate::evaluation::{
     StoredDevelopmentEvaluation, StoredEvidenceDisposition, StoredEvidenceReceipt,
     capture_stored_development,
@@ -14,7 +15,41 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
+
+/// Why a workspace does not provide a complete development decision.
+#[derive(Debug)]
+pub enum DevelopmentDecisionError {
+    /// The requested scope could not be prepared.
+    Scope(DevelopmentScopeError),
+    /// Existing evidence could not be read or evaluated.
+    Evidence(Box<dyn Error>),
+    /// Structural observations could not be captured.
+    Structure(crate::StructurePreparationError),
+    /// The exact capture identity could not be completed.
+    Capture(Box<dyn Error>),
+}
+
+impl Display for DevelopmentDecisionError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Scope(error) => Display::fmt(error, formatter),
+            Self::Evidence(error) | Self::Capture(error) => Display::fmt(error, formatter),
+            Self::Structure(error) => Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl Error for DevelopmentDecisionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(match self {
+            Self::Scope(error) => error,
+            Self::Evidence(error) | Self::Capture(error) => error.as_ref(),
+            Self::Structure(error) => error,
+        })
+    }
+}
 
 /// The exact selection, canonical identities and captured evaluation used by
 /// development context and obligation explanations.
@@ -105,10 +140,13 @@ impl PreparedDevelopmentDecision<'_> {
 pub fn prepare_development_decision<'a>(
     session: &'a PreparedSession,
     request: &PolicySelectionRequest,
-) -> Result<PreparedDevelopmentDecision<'a>, Box<dyn Error>> {
-    let (scope, identities) = super::prepare_development_scope(session.finalized(), request)?;
-    let evaluated = capture_stored_development(session, &scope)?;
-    let structure = prepare_structural_observations(session, None)?;
+) -> Result<PreparedDevelopmentDecision<'a>, DevelopmentDecisionError> {
+    let (scope, identities) = super::prepare_development_scope(session.finalized(), request)
+        .map_err(DevelopmentDecisionError::Scope)?;
+    let evaluated =
+        capture_stored_development(session, &scope).map_err(DevelopmentDecisionError::Evidence)?;
+    let structure = prepare_structural_observations(session, None)
+        .map_err(DevelopmentDecisionError::Structure)?;
     let mut decision = PreparedDevelopmentDecision {
         scope,
         identities,
@@ -116,7 +154,8 @@ pub fn prepare_development_decision<'a>(
         structure,
         capture: Value::Null,
     };
-    decision.capture = capture_metadata(session, &decision)?;
+    decision.capture =
+        capture_metadata(session, &decision).map_err(DevelopmentDecisionError::Capture)?;
     Ok(decision)
 }
 

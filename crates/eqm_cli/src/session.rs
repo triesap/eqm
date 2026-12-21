@@ -1,9 +1,8 @@
 //! Transport adapter over the shared application session boundary.
 //!
 //! Workspace loading, resolution, expansion, and canonicalization live in
-//! `eqm_application::session`. This module only maps CLI options into the
-//! application request and adapts a prepared session to the MCP transport; it
-//! never re-derives conformance or reloads the workspace.
+//! `eqm_application::session`. This module maps CLI options into the
+//! application request and reports preparation diagnostics.
 
 use crate::cli::{CommandName, GlobalOptions};
 use eqm_domain::{Diagnostic, DiagnosticCode, RepoPath, Severity, SourceLocation, UtcInstant};
@@ -119,49 +118,5 @@ fn manifest_error_location(error: &LoadError) -> Option<&SourceLocation> {
     match error {
         LoadError::Config(ConfigError::Parse(ParseError::Syntax(error))) => error.location(),
         _ => None,
-    }
-}
-
-/// Borrows an already finalized session through the thin MCP transport adapter.
-pub fn mcp_session(
-    session: &PreparedSession,
-) -> Result<eqm_mcp::PreparedMcpSession<'_>, eqm_mcp::McpSessionError> {
-    eqm_mcp::PreparedMcpSession::new(
-        session.repository_root(),
-        session.finalized(),
-        session.source_map(),
-        session.workspace_digest(),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finalized_cli_session_is_borrowed_without_reloading_for_mcp() -> Result<(), Box<dyn Error>> {
-        let repository = crate::test_support::example_repository()?;
-        let root = repository.path();
-        let request = SessionRequest::new(Default::default(), CommandName::Validate);
-        let session = prepare(&request, root)?;
-        let mcp = mcp_session(&session)?;
-        assert_eq!(mcp.workspace_digest(), session.workspace_digest());
-        assert!(std::ptr::eq(mcp.finalized(), session.finalized()));
-        assert!(std::ptr::eq(mcp.source_map(), session.source_map()));
-        let resources = eqm_mcp::list_resources(&mcp);
-        assert!(resources.contains(&eqm_mcp::McpResourceUri::Workspace));
-        assert!(resources.contains(&eqm_mcp::McpResourceUri::Findings));
-        let evaluated_at = "2026-08-08T00:00:00Z".parse()?;
-        for uri in resources {
-            let resource = eqm_mcp::read_resource(&mcp, &uri, evaluated_at)?;
-            let payload: serde_json::Value = serde_json::from_str(&resource.text)?;
-            assert_eq!(
-                payload.get("schema").and_then(serde_json::Value::as_str),
-                Some(
-                    "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/result.schema.json"
-                )
-            );
-        }
-        Ok(())
     }
 }

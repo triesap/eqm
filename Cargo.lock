@@ -378,6 +378,7 @@ dependencies = [
 name = "eqm-benchmarks"
 version = "0.0.0"
 dependencies = [
+ "eqm_application",
  "eqm_domain",
  "eqm_engine",
  "eqm_manifest",
@@ -448,6 +449,7 @@ dependencies = [
 name = "eqm_mcp"
 version = "0.1.0"
 dependencies = [
+ "eqm_application",
  "eqm_domain",
  "eqm_engine",
  "eqm_protocol",
