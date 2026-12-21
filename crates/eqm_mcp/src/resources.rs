@@ -1,13 +1,13 @@
 //! Closed current-version MCP resource URI and payload mapping.
 
 use crate::PreparedMcpSession;
-use eqm_domain::{SourceLocation, SourceName, SourcePosition, UnitId};
+use eqm_application::evaluation::local_acquisition_profiles;
+use eqm_application::query::DevelopmentContextRequest;
+use eqm_domain::{SchemaVersion, SourceLocation, SourceName, SourcePosition, UnitId};
 use eqm_protocol::{
-    CheckResultDto, CommandIdentity, ContextResultDto, EntityReferenceDto, EvaluationModeDto,
-    FacetStatusDto, InvocationContextDto, ReportEnvelope, ResultStatusDto, ShowResultDto,
-    SourceLocationDto, ValidateResultDto,
+    CommandIdentity, DiagnosticDto, EntityReferenceDto, EvaluationModeDto, InvocationContextDto,
+    ReportEnvelope, ShowResultDto, SourceLocationDto, ValidateResultDto,
 };
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -179,59 +179,58 @@ pub fn read_resource(
             )
         }
         McpResourceUri::Context(id) => {
-            let authority = entity(session, id)?;
-            session
+            entity(session, id)?;
+            let decision = session
                 .decision()
                 .map_err(|_| McpResourceError::DecisionUnavailable)?;
-            let result = ContextResultDto {
-                kind: CommandIdentity::Context,
-                unit: id.to_string(),
-                target: None,
-                authority,
-                product_data: json!({"records":[],"trust":"untrusted_product_data"}),
-                obligations: BTreeSet::new(),
-                evidence: json!({"records":[],"trust":"untrusted_tool_output"}),
-                findings: BTreeSet::new(),
-                waivers: json!({"records":[],"trust":"protected_authority_required"}),
-                truncated: false,
-                omitted_bytes: 0,
-            };
+            let text = decision
+                .context_json(DevelopmentContextRequest {
+                    unit: id.as_str(),
+                    target: None,
+                    depth: 4,
+                    maximum_bytes: 65_536,
+                    offline: true,
+                    version: SchemaVersion::V1,
+                    include_authority_only: true,
+                })
+                .map_err(|_| McpResourceError::Protocol)?;
+            (text, ResourceTrust::Mixed)
+        }
+        McpResourceUri::Findings => {
+            let decision = session
+                .decision()
+                .map_err(|_| McpResourceError::DecisionUnavailable)?;
+            let view = decision
+                .findings()
+                .map_err(|_| McpResourceError::Protocol)?;
+            let profiles =
+                local_acquisition_profiles(decision.scope().selection()).unwrap_or_default();
+            let invocation = InvocationContextDto::<(), ()>::new(
+                EvaluationModeDto::Development,
+                profiles,
+                None,
+                None,
+                true,
+                session.workspace().evaluation_time(),
+            )
+            .map_err(|_| McpResourceError::Protocol)?;
+            let diagnostics = view
+                .diagnostics
+                .iter()
+                .map(DiagnosticDto::from_domain)
+                .collect();
             (
                 ReportEnvelope::new(
-                    CommandIdentity::Context,
+                    CommandIdentity::Check,
                     Some(session.workspace_digest()),
-                    context()?,
-                    Some(result),
-                    Vec::new(),
+                    invocation,
+                    Some(view.result),
+                    diagnostics,
                 )
                 .map_err(|_| McpResourceError::Protocol)?
                 .to_json()
                 .map_err(|_| McpResourceError::Protocol)?,
                 ResourceTrust::Mixed,
-            )
-        }
-        McpResourceUri::Findings => {
-            session
-                .decision()
-                .map_err(|_| McpResourceError::DecisionUnavailable)?;
-            let result = CheckResultDto {
-                kind: CommandIdentity::Check,
-                status: ResultStatusDto::Partial,
-                obligation_counts: BTreeMap::from([(FacetStatusDto::Unknown, 0)]),
-                findings: BTreeSet::new(),
-            };
-            (
-                ReportEnvelope::new(
-                    CommandIdentity::Check,
-                    Some(session.workspace_digest()),
-                    context()?,
-                    Some(result),
-                    Vec::new(),
-                )
-                .map_err(|_| McpResourceError::Protocol)?
-                .to_json()
-                .map_err(|_| McpResourceError::Protocol)?,
-                ResourceTrust::TrustedAuthority,
             )
         }
     };

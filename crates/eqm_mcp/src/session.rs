@@ -27,6 +27,15 @@ impl<'a> PreparedMcpSession<'a> {
         }
     }
 
+    /// Adapts a decision already prepared by the host without reopening evidence.
+    #[must_use]
+    pub fn from_decision(decision: PreparedDevelopmentDecision<'a>) -> Self {
+        Self {
+            workspace: decision.workspace(),
+            decision: Ok(decision),
+        }
+    }
+
     /// Borrows the exact shared application session used for preparation.
     #[must_use]
     pub const fn workspace(&self) -> &'a PreparedSession {

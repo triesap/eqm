@@ -7,7 +7,7 @@ use crate::evaluation::{
 };
 use crate::{
     PolicySelectionRequest, PreparedObligationIdentities, PreparedObligations, PreparedSession,
-    PreparedStructuralObservations, prepare_structural_observations,
+    PreparedStructuralObservations, StructuralRoleObserver, prepare_structural_observations,
 };
 use eqm_domain::{DigestDomain, Sha256Digest};
 use eqm_engine::{FacetDecision, ObligationKey};
@@ -17,6 +17,17 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
+
+mod context;
+mod findings;
+mod projection;
+
+pub use context::DevelopmentContextRequest;
+pub use findings::{DevelopmentFindings, project_development_findings};
+pub use projection::{
+    evaluated_obligation_dto, evidence_diagnostic, facet_status, is_blocking_facet_status,
+    scope_diagnostics, validate_scope_filters,
+};
 
 /// Why a workspace does not provide a complete development decision.
 #[derive(Debug)]
@@ -54,6 +65,7 @@ impl Error for DevelopmentDecisionError {
 /// The exact selection, canonical identities and captured evaluation used by
 /// development context and obligation explanations.
 pub struct PreparedDevelopmentDecision<'a> {
+    workspace: &'a PreparedSession,
     scope: PreparedObligations<'a>,
     identities: PreparedObligationIdentities,
     evaluated: StoredDevelopmentEvaluation,
@@ -82,7 +94,13 @@ pub fn contributing_waiver(decision: &FacetDecision) -> Option<&eqm_domain::Waiv
     decision.waiver()?.contributing.as_ref()
 }
 
-impl PreparedDevelopmentDecision<'_> {
+impl<'a> PreparedDevelopmentDecision<'a> {
+    /// Returns the exact workspace used to capture this decision.
+    #[must_use]
+    pub const fn workspace(&self) -> &'a PreparedSession {
+        self.workspace
+    }
+
     /// Immutable, bounded capture metadata shared by both renderers.
     #[must_use]
     pub const fn capture(&self) -> &Value {
@@ -141,13 +159,23 @@ pub fn prepare_development_decision<'a>(
     session: &'a PreparedSession,
     request: &PolicySelectionRequest,
 ) -> Result<PreparedDevelopmentDecision<'a>, DevelopmentDecisionError> {
+    prepare_development_decision_with_observer(session, request, None)
+}
+
+/// Captures the same decision with independent structural observations supplied by the host.
+pub fn prepare_development_decision_with_observer<'a>(
+    session: &'a PreparedSession,
+    request: &PolicySelectionRequest,
+    observer: Option<&dyn StructuralRoleObserver>,
+) -> Result<PreparedDevelopmentDecision<'a>, DevelopmentDecisionError> {
     let (scope, identities) = super::prepare_development_scope(session.finalized(), request)
         .map_err(DevelopmentDecisionError::Scope)?;
     let evaluated =
         capture_stored_development(session, &scope).map_err(DevelopmentDecisionError::Evidence)?;
-    let structure = prepare_structural_observations(session, None)
+    let structure = prepare_structural_observations(session, observer)
         .map_err(DevelopmentDecisionError::Structure)?;
     let mut decision = PreparedDevelopmentDecision {
+        workspace: session,
         scope,
         identities,
         evaluated,

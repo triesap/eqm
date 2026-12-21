@@ -22,8 +22,11 @@ mod assurance;
 pub use assurance::generate_comparison_matrix;
 mod development;
 pub use development::{
-    DevelopmentDecisionError, DevelopmentExplanation, PreparedDevelopmentDecision,
-    contributing_waiver, prepare_development_decision,
+    DevelopmentContextRequest, DevelopmentDecisionError, DevelopmentExplanation,
+    DevelopmentFindings, PreparedDevelopmentDecision, contributing_waiver,
+    evaluated_obligation_dto, evidence_diagnostic, facet_status, is_blocking_facet_status,
+    prepare_development_decision, prepare_development_decision_with_observer,
+    project_development_findings, scope_diagnostics, validate_scope_filters,
 };
 
 #[cfg(any(

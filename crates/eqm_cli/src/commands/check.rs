@@ -6,16 +6,17 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
 use eqm_application::evaluation::evaluate_stored_development;
+use eqm_application::query::{DevelopmentFindings, project_development_findings};
 use eqm_application::{
     StructuralRoleObserver, prepare_development_scope, prepare_structural_observations,
 };
-use eqm_domain::{Diagnostic, DiagnosticCode, Severity, UtcInstant};
+use eqm_domain::UtcInstant;
 use eqm_engine::{ScopeSubject, diagnostic_registry};
 use eqm_protocol::{
-    CheckResultDto, CommandIdentity, DiagnosticDto, EvaluationModeDto, FacetStatusDto, FindingDto,
-    InvocationContextDto, ReportEnvelope, ResultStatusDto, SarifLogDto,
+    CommandIdentity, DiagnosticDto, EvaluationModeDto, InvocationContextDto, ReportEnvelope,
+    ResultStatusDto, SarifLogDto,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::Path;
 
@@ -66,119 +67,23 @@ pub(super) fn execute_at(
     {
         return Err("check selected no policy coordinates".into());
     }
-    let mut findings = BTreeSet::new();
-    let mut diagnostics = Vec::new();
-    let mut counts = BTreeMap::new();
-
     let structure = prepare_structural_observations(&session, observer)?;
-    for binding in graph.bindings().values() {
-        let report = structure
-            .reports()
-            .get(binding.id())
-            .ok_or("binding structure")?;
-        let visible = (units.is_empty() || units.contains(binding.unit().as_str()))
-            && (targets.is_empty() || targets.contains(binding.target().as_str()));
-        for finding in &report.findings {
-            let projected = evaluation::structural_finding(binding, finding);
-            let structural_status = projected.status;
-            *counts.entry(structural_status).or_insert(0) += 1;
-            if !visible {
-                continue;
-            }
-            let coordinate = projected
-                .obligation
-                .as_deref()
-                .ok_or("structural finding coordinate")?;
-            diagnostics.push(Diagnostic::new(
-                DiagnosticCode::from_number(200).ok_or("diagnostic code")?,
-                Severity::Error,
-                format!("{coordinate} is {structural_status:?}: {:?}", finding.kind),
-                None,
-                Vec::new(),
-                Some(
-                    "Correct artifact structure and provide independent role observations.".into(),
-                ),
-            )?);
-            findings.insert(projected);
-        }
-    }
-
-    let evaluation = evaluate_stored_development(&session, &prepared)?;
-    for (coordinate, decision) in evaluation.conformance().resolution().decisions() {
-        let status = evaluation::facet_status(decision.status());
-        *counts.entry(status).or_insert(0) += 1;
-        if !evaluation::is_blocking_facet_status(status) {
-            continue;
-        }
-        if !visible(coordinate.unit.as_str(), Some(&coordinate.subject)) {
-            continue;
-        }
-        let id = identities
-            .identities()
-            .get(coordinate)
-            .ok_or("prepared obligation identity")?
-            .reference();
-        let evidence = evaluation
-            .evidence(coordinate)
-            .and_then(|references| references.first())
-            .map(ToString::to_string);
-        diagnostics.push(evaluation::evidence_diagnostic(
-            &id,
-            decision,
-            evidence.is_some(),
-        )?);
-        findings.insert(FindingDto {
-            diagnostic_code: "EQM-E0500".to_owned(),
-            obligation: Some(id),
-            status,
-            evidence,
-            waiver: None,
-        });
-    }
-    for coordinate in &prepared.derivation().unresolved {
-        if coordinate.reason == eqm_engine::UnresolvedReason::NotApplicable {
-            *counts.entry(FacetStatusDto::NotApplicable).or_insert(0) += 1;
-            continue;
-        }
-        if coordinate.reason == eqm_engine::UnresolvedReason::UnmatchedPolicy {
-            continue;
-        }
-        *counts.entry(FacetStatusDto::Unknown).or_insert(0) += 1;
-        if (units.is_empty() || units.contains(coordinate.unit.as_str()))
-            && (targets.is_empty()
-                || coordinate.subject.as_ref().is_none_or(|subject| {
-                    subject_matches(subject, &targets)
-                        || coordinate.reason == eqm_engine::UnresolvedReason::UnknownParticipation
-                }))
-        {
-            findings.insert(FindingDto {
-                diagnostic_code: "EQM-E0501".to_owned(),
-                obligation: Some(evaluation::unresolved_label(coordinate)),
-                status: FacetStatusDto::Unknown,
-                evidence: None,
-                waiver: None,
-            });
-        }
-    }
-    diagnostics.extend(evaluation::scope_diagnostics(prepared.derivation())?);
-    let blocking: u64 = counts
-        .iter()
-        .filter_map(|(&status, &count)| {
-            evaluation::is_blocking_facet_status(status).then_some(count)
-        })
-        .sum();
-    let status = if blocking > 0 {
-        ResultStatusDto::Error
-    } else {
-        ResultStatusDto::Ok
-    };
-    let result = CheckResultDto {
-        kind: CommandIdentity::Check,
-        status,
-        obligation_counts: counts,
-        findings,
-    };
+    let evaluated = evaluate_stored_development(&session, &prepared)?;
+    let DevelopmentFindings {
+        result,
+        diagnostics,
+        blocking,
+    } = project_development_findings(
+        &session,
+        &prepared,
+        &identities,
+        &evaluated,
+        &structure,
+        &units,
+        &targets,
+    )?;
     let domain_diagnostics = diagnostics.clone();
+    let status = result.status;
     let envelope = ReportEnvelope::new(
         CommandIdentity::Check,
         Some(session.workspace_digest()),
@@ -193,10 +98,12 @@ pub(super) fn execute_at(
     )?)?;
     Ok(CommandExecution {
         payload: OutputPayload {
-            human: if blocking == 0 {
-                "check passed".to_owned()
-            } else {
+            human: if blocking > 0 {
                 format!("check found {blocking} blocking findings")
+            } else if status == ResultStatusDto::Partial {
+                "check incomplete because no policy coordinates were evaluated".to_owned()
+            } else {
+                "check passed".to_owned()
             },
             json,
             sarif: Some(serde_json::to_value(SarifLogDto::from_diagnostics(

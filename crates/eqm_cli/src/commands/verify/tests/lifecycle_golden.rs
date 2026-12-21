@@ -28,6 +28,216 @@ const VERIFY: [&str; 8] = [
 ];
 
 #[test]
+fn mcp_resources_match_cli_evaluated_findings_and_context() -> Result<(), Box<dyn Error>> {
+    type ContextReport = eqm_protocol::ReportEnvelope<
+        eqm_protocol::ContextResultDto<Value, Value, Value, Value>,
+        (),
+        (),
+    >;
+    type FindingsReport = eqm_protocol::ReportEnvelope<eqm_protocol::CheckResultDto, (), ()>;
+    for (minimum_trust, conformance, exit, status, disposition) in [
+        ("untrusted_local", "conformant", 0, "satisfied", "admitted"),
+        (
+            "trusted_ci",
+            "nonconformant",
+            7,
+            "failed",
+            "insufficient_trust",
+        ),
+    ] {
+        let repository = lifecycle_repository(minimum_trust, "passed")?;
+        let root = repository.path();
+        let published = acquire(root, "passed", conformance, exit)?;
+        let before = snapshot_generated(root)?;
+
+        let request = crate::session::SessionRequest::at(
+            Default::default(),
+            crate::cli::CommandName::McpServe,
+            published.observed,
+        );
+        let workspace = crate::session::prepare(&request, root)?;
+        let selection = eqm_application::PolicySelectionRequest::development(None, Vec::new());
+        let default_mcp = eqm_mcp::PreparedMcpSession::new(&workspace, &selection);
+        let decision = eqm_application::query::prepare_development_decision_with_observer(
+            &workspace,
+            &selection,
+            Some(&FixtureRoleObserver),
+        )?;
+        let mcp = eqm_mcp::PreparedMcpSession::from_decision(decision);
+        let context_uri = eqm_mcp::McpResourceUri::Context(eqm_domain::UnitId::new(UNIT)?);
+        let context_resource = eqm_mcp::read_resource(&mcp, &context_uri)?;
+        let findings_resource = eqm_mcp::read_resource(&mcp, &eqm_mcp::McpResourceUri::Findings)?;
+        assert_eq!(context_resource.trust, eqm_mcp::ResourceTrust::Mixed);
+        assert_eq!(findings_resource.trust, eqm_mcp::ResourceTrust::Mixed);
+        let context_payload: Value = serde_json::from_str(&context_resource.text)?;
+        let findings_payload: Value = serde_json::from_str(&findings_resource.text)?;
+        assert_eq!(
+            ContextReport::from_json(context_resource.text.as_bytes())?.to_json()?,
+            context_resource.text.as_bytes()
+        );
+        assert_eq!(
+            FindingsReport::from_json(findings_resource.text.as_bytes())?.to_json()?,
+            findings_resource.text.as_bytes()
+        );
+
+        let mut cli_context = parsed(["--offline", "context", UNIT, "--format", "json"])?;
+        cli_context.global.legacy_mcp_report = true;
+        let cli_context = context::execute_at(cli_context, root, Some(published.observed))?;
+        let default_context = eqm_mcp::read_resource(&default_mcp, &context_uri)?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&default_context.text)?,
+            cli_context.payload.json
+        );
+        for field in ["obligations", "evidence", "waivers", "product_data"] {
+            assert_eq!(
+                context_payload["result"][field],
+                cli_context.payload.json["result"][field]
+            );
+        }
+        let mut cli_check = parsed(["--offline", "check", "--format", "json"])?;
+        cli_check.global.legacy_mcp_report = true;
+        let cli_check = check::execute_at(
+            cli_check,
+            root,
+            Some(published.observed),
+            Some(&FixtureRoleObserver),
+        )?;
+        assert_eq!(findings_payload["result"], cli_check.payload.json["result"]);
+        assert_eq!(
+            findings_payload["diagnostics"],
+            cli_check.payload.json["diagnostics"]
+        );
+        assert_eq!(
+            findings_payload["context"]["evaluated_at"],
+            published.observed.to_string()
+        );
+        assert_eq!(
+            findings_payload["context"]["profiles"],
+            context_payload["context"]["profiles"]
+        );
+        assert_eq!(cli_check.exit_code, u8::from(disposition != "admitted"));
+
+        let result = &context_payload["result"];
+        assert_eq!(result["obligations"][0]["status"], status);
+        assert!(
+            result["evidence"]["records"]
+                .as_array()
+                .ok_or("evidence records")?
+                .iter()
+                .any(|receipt| receipt["digest"] == published.digest
+                    && receipt["disposition"] == disposition
+                    && receipt["trust"] == "untrusted_local")
+        );
+        assert_eq!(result["waivers"]["records"], json!([]));
+        if disposition == "admitted" {
+            assert_eq!(findings_payload["result"]["status"], "ok");
+            assert_eq!(findings_payload["result"]["findings"], json!([]));
+        } else {
+            assert_eq!(findings_payload["result"]["status"], "error");
+            assert!(
+                findings_payload["result"]["findings"]
+                    .as_array()
+                    .ok_or("blocking findings")?
+                    .iter()
+                    .any(
+                        |finding| finding["obligation"] == result["obligations"][0]["id"]
+                            && finding["status"] == status
+                    )
+            );
+        }
+        assert_eq!(snapshot_generated(root)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn mcp_findings_distinguish_unmatched_blank_and_not_applicable_scope() -> Result<(), Box<dyn Error>>
+{
+    let repository = lifecycle_repository("untrusted_local", "passed")?;
+    let root = repository.path();
+    let request = crate::session::SessionRequest::at(
+        Default::default(),
+        crate::cli::CommandName::McpServe,
+        "2026-08-07T12:00:00Z".parse()?,
+    );
+    let findings =
+        |expected_reason: Option<eqm_engine::UnresolvedReason>| -> Result<Value, Box<dyn Error>> {
+            let workspace = crate::session::prepare(&request, root)?;
+            let selection = eqm_application::PolicySelectionRequest::development(None, Vec::new());
+            let decision = eqm_application::query::prepare_development_decision_with_observer(
+                &workspace,
+                &selection,
+                Some(&FixtureRoleObserver),
+            )?;
+            let derived = decision.scope().derivation();
+            assert!(derived.obligations.is_empty());
+            match expected_reason {
+                Some(reason) => {
+                    assert!(!derived.unresolved.is_empty());
+                    assert!(derived.unresolved.iter().all(|row| row.reason == reason));
+                }
+                None => assert!(derived.unresolved.is_empty()),
+            }
+            let mcp = eqm_mcp::PreparedMcpSession::from_decision(decision);
+            let resource = eqm_mcp::read_resource(&mcp, &eqm_mcp::McpResourceUri::Findings)?;
+            Ok(serde_json::from_str::<Value>(&resource.text)?["result"].clone())
+        };
+    let surface = root.join("eqm/contracts/auth.signup.identifier.toml");
+    let contract = fs::read_to_string(&surface)?;
+    fs::write(
+        &surface,
+        format!("{contract}\n[requirements.applicability]\nalways = false\n"),
+    )?;
+    let inapplicable = findings(Some(eqm_engine::UnresolvedReason::NotApplicable))?;
+    assert_eq!(inapplicable["status"], "ok");
+    assert_eq!(inapplicable["obligation_counts"]["not_applicable"], 1);
+    assert_eq!(inapplicable["findings"], json!([]));
+
+    fs::write(
+        &surface,
+        contract.replace("level = \"required\"", "level = \"optional\""),
+    )?;
+    let policy = root.join("eqm/policies/consumer.critical_flow.toml");
+    let policy_source = fs::read_to_string(&policy)?;
+    fs::write(
+        &policy,
+        policy_source.replace(&format!("units = [\"{UNIT}\"]"), "risk_classes = [\"low\"]"),
+    )?;
+    let unmatched = findings(Some(eqm_engine::UnresolvedReason::UnmatchedPolicy))?;
+    assert_eq!(unmatched["status"], "partial");
+    assert_eq!(unmatched["obligation_counts"], json!({}));
+    assert_eq!(unmatched["findings"], json!([]));
+    let cli = check::execute_at(
+        parsed(["check"])?,
+        root,
+        Some("2026-08-07T12:00:00Z".parse()?),
+        Some(&FixtureRoleObserver),
+    )?;
+    assert_eq!(cli.exit_code, 0);
+    assert_eq!(cli.payload.json["result"]["status"], "partial");
+    assert_eq!(
+        cli.payload.human,
+        "check incomplete because no policy coordinates were evaluated"
+    );
+
+    for path in [
+        "eqm/contracts/auth.signup.toml",
+        "eqm/contracts/auth.signup.identifier.toml",
+        "eqm/contracts/participation.signup.identifier.toml",
+        "eqm/bindings/android.auth_signup.toml",
+        "eqm/waivers/android.signup_email.toml",
+    ] {
+        fs::remove_file(root.join(path))?;
+    }
+    let blank = findings(None)?;
+    assert_eq!(blank["status"], "partial");
+    assert_eq!(blank["obligation_counts"], json!({}));
+    assert_eq!(blank["findings"], json!([]));
+    assert!(!root.join(".eqm").exists());
+    Ok(())
+}
+
+#[test]
 fn mcp_snapshot_retains_checked_evidence_after_store_moves() -> Result<(), Box<dyn Error>> {
     let repository = lifecycle_repository("untrusted_local", "passed")?;
     let root = repository.path();
@@ -41,8 +251,15 @@ fn mcp_snapshot_retains_checked_evidence_after_store_moves() -> Result<(), Box<d
     let selection = eqm_application::PolicySelectionRequest::development(None, Vec::new());
     let mcp = eqm_mcp::PreparedMcpSession::new(&workspace, &selection);
     let decision = mcp.decision().map_err(ToString::to_string)?;
-    let uri = eqm_mcp::McpResourceUri::Workspace;
-    let read = eqm_mcp::read_resource(&mcp, &uri)?;
+    let uris = [
+        eqm_mcp::McpResourceUri::Workspace,
+        eqm_mcp::McpResourceUri::Context(eqm_domain::UnitId::new(UNIT)?),
+        eqm_mcp::McpResourceUri::Findings,
+    ];
+    let resources = uris
+        .iter()
+        .map(|uri| eqm_mcp::read_resource(&mcp, uri))
+        .collect::<Result<Vec<_>, _>>()?;
     let capture = decision.capture().clone();
     let digest = published.digest.parse()?;
     let explanation = decision
@@ -74,7 +291,9 @@ fn mcp_snapshot_retains_checked_evidence_after_store_moves() -> Result<(), Box<d
                 .any(|(receipt, disposition)| receipt.digest == digest
                     && disposition.as_str() == "admitted"))
     );
-    assert_eq!(eqm_mcp::read_resource(&mcp, &uri)?.text, read.text);
+    for (uri, before) in uris.iter().zip(resources) {
+        assert_eq!(eqm_mcp::read_resource(&mcp, uri)?, before);
+    }
     assert!(!root.join(".eqm").exists());
     Ok(())
 }
