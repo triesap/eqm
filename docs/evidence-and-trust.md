@@ -3,9 +3,11 @@
 ## Evidence flow
 
 Policy derives exact obligations. Bindings select evidence producers. Runners
-produce normalized results. EQM then checks coordinate identity, result shape,
+produce normalized results. EQM checks coordinate identity, result shape,
 counts, freshness, retries, trust, and conflicts before evidence can satisfy an
-obligation.
+obligation. `obligations` describes required and unresolved scope before
+evidence. `check`, `matrix conformance`, and `context` evaluate retained
+evidence over that scope. A display filter preserves the complete denominator.
 
 ```text
 runner output -> normalized evidence -> identity/freshness/trust checks
@@ -19,21 +21,26 @@ not become success.
 
 ## Runner safety
 
-Runner programs and adapters are exact local pins. EQM launches direct argv,
-not a shell, and validates typed substitutions as single arguments. Execution
-uses a confined working directory, an allowlisted environment, timeout,
-maximum output bytes, and bounded concurrency. Symlink or path escape,
-inherited environment, output flood, timeout, and cancellation fail terminally.
-Declared secret values are redacted from retained output.
+Verification claims bind exact runner programs, typed arguments, approved
+environment sources, and resource limits. EQM invokes the program directly.
+Native development execution uses the host's ordinary process permissions.
+The working-directory and file checks enforce configured path boundaries.
+For configured secret-bearing runs, EQM suppresses retained streams and
+rejects results containing configured secret values.
 
-Always inspect `eqm verify --dry-run` before authorizing execution. A plan
-should name every selector, target, executable, argv element, environment input,
-limit, and output destination.
+Inspect `eqm verify --dry-run` before authorizing execution. A resolved plan
+identifies its selectors, targets, executables, arguments, environment
+references, limits, and output destinations. Unresolved work is explicit.
+An application integration supplies host policy and approval for the exact
+plan. The standalone CLI is the preview entry point. An authorized execution
+result separates acquisition, retained original digests, and development
+policy conformance.
 
 ## Effective trust
 
-Trust is computed from independent authority. A producer claim is only a claim;
-it cannot raise effective trust. Imported CI evidence must bind the exact
+Trust is computed from independent authority. A development acquisition
+currently has effective trust `untrusted_local`. A policy can require a
+higher trust level even after a successful worker run. Imported CI evidence must bind the exact
 repository, target, source commit, build, artifact, profile, schema, and digest,
 and its configured signature profile must verify. Replay, subject substitution,
 signature tampering, and immutable-result collision are rejected.
@@ -46,16 +53,20 @@ See the [trust operations runbook](eqm_product_v1/runbooks/TRUST_OPERATIONS.md)
 for the validated offline fixture and the activation, rotation and
 revocation procedures.
 
-Inventory completeness is equally important. Only complete, current, trusted
-inventory can prove that a product unit is absent. Partial or missing inventory
-produces unknown.
+Inventory completeness is reported separately from eligibility. Static
+`discover --inventory` reads a confined target claim with an exact adapter
+pin. Executable discovery requires separate approval of the plan digest.
+`reconcile` shows the assessment alongside the authored expectation.
+Absence requires complete current inventory independently verified for the
+expected subject. Partial, missing, or unverified observations leave absence Unknown.
 
 ## Generated state
 
-Generated consumer state lives under ignored `.eqm/`. Evidence results are
-immutable and collision-safe: writing the same identity and bytes is
-idempotent; writing different bytes to an existing identity fails. Authored
-contracts and generated evidence never share a directory.
+Generated consumer state lives under ignored `.eqm/`. The local index retains
+acquisition receipts, and `.eqm/results/` holds immutable originals. Publishing
+the same identity and bytes is idempotent. A conflicting original fails
+publication. A failed report delivery preserves committed receipts and reports
+their exact digests when available.
 
 ## Waivers
 
@@ -73,8 +84,9 @@ claimed trust. Runtime facts and all evidence must bind the same exact subject.
 The release gate reports pass, fail, conditional, or unknown based on explicit
 preconditions; unknown is never pass.
 
-`eqm attest` emits an in-toto statement binding the workspace, policy,
-profiles, evidence, runtime facts, release record, and evaluation subject.
-Unsigned output says it is unsigned. Signing requires an explicitly selected
-signer and external key governance; EQM does not invent identity, approval, or
-publication authority.
+`eqm attest` needs at least one validated evidence result for a common exact
+subject. It emits an unsigned in-toto statement that records the workspace,
+policy, profiles, subject, and evidence digests. Optional runtime-fact and
+release-record digests come from the supplied results. The statement reports
+Unknown for verdicts without independent verification. The standalone command
+currently has no signer authority.

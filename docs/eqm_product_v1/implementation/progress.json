@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S157",
+ "next_step": "S158",
  "implementation": "in_progress",
- "local_verification": "S156 accepted. Native macOS arm64 shared CLI evaluation paths, unchanged goldens, full standard gate and independent review passed. 156 numbered steps accepted.",
+ "local_verification": "S157 accepted and EQM-P10 closed for local CLI scope. Native macOS arm64 offline example, lifecycle and format, named security, schemas, standard gate and independent review passed. 157 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3016,7 +3016,7 @@
   {
    "id": "S156",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "9eed7cdbb18475d52f55918310fb1689e1730587",
    "report": "implementation/reports/S156.md",
    "verification": ["CLI paths reuse application scope, applicability, canonical references and retained profile projection", "blocking counts share one presentation rule and the stale release test calculator is replaced by production-path aggregation coverage", "unchanged lifecycle and public goldens, native owning and full standard, package structure and independent source and evidence review passed"],
    "baseline_exceptions": [],
@@ -3024,11 +3024,12 @@
   },
   {
    "id": "S157",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S157.md",
+   "verification": ["documented example commands run offline against a fresh consumer and report the exact read, unresolved, and unavailable outcomes without creating generated state", "Q14 CLI evidence includes scope, output schemas, format/error, consumer doctor, and native lifecycle checks", "schema parity, named security, full standard, package structure and independent local EQM-P10 exit review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S158",
@@ -3786,7 +3787,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S156 accepted. S157 pending.",
+ "planning_status": "DEV-037 product scope approved. S157 accepted and EQM-P10 local CLI exit passed. S158 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3901,11 +3902,10 @@
    "id": "EQM-P10",
    "first_step": "S144",
    "last_step": "S157",
-   "status": "in_progress",
-   "completed_steps": 13,
+   "status": "complete",
+   "completed_steps": 14,
    "total_steps": 14,
-   "accepted_steps": 13,
-   "next_step": "S157"
+   "accepted_steps": 14
   },
   {
    "id": "EQM-P11",
@@ -4162,7 +4162,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S157",
+ "next_checkpoint": "S158",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5266,7 +5266,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S157",
+ "first_unfinished_original_step": "S158",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

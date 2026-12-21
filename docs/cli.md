@@ -7,8 +7,8 @@ Global options may appear before or after the command. Important options are
 ID[@REVISION]`, repeatable
 `--scenario FULL_REQUIREMENT=SCENARIO_ID@REVISION`, `--format human|json|sarif|markdown`, `--offline`,
 `--no-progress`, `--color auto|always|never`, `--baseline ID`, and `--output
-PATH`. `--output -` means stdout. Machine formats emit one deterministic
-document on stdout; progress and diagnostics belong on stderr.
+PATH`. `--output -` selects stdout. Machine formats emit one document
+with their structured diagnostics. Progress goes to stderr.
 
 Development selections allow omitted revisions only when exactly one stored
 revision exists. Ambiguous or missing selections never resolve to a latest
@@ -45,8 +45,9 @@ scenario or checked provider scope.
 | `fmt [PATH ...] [--check|--dry-run]` | Deterministically format manifests |
 | `lock update [--import PIN] [--adapter PIN] [--dry-run]` | Review or write exact pins |
 
-Only these commands mutate authored EQM metadata, and dry-run modes do not
-write. Collision checks and writes are atomic.
+These commands can apply changes to authored EQM metadata. Dry runs preview
+the proposed changes. An explicit `--output` selects a separate destination
+for the report.
 
 ## Read and analysis commands
 
@@ -127,8 +128,8 @@ missing, wrongly typed or forbidden symlinked artifacts remain blocking findings
 | --- | --- |
 | `discover --adapter ID --target ID [--inventory PATH \| --approve-plan DIGEST]` | Read a static inventory, preview executable discovery, or run the approved plan |
 | `reconcile --target ID [--unit ID] [--inventory PATH]` | Compare inventory with authored exposure |
-| `verify [--unit ID] [--target ID] [--affected] [--dry-run]` | Plan or execute bounded evidence runners |
-| `attest [--evidence PATH] [--signer PATH]` | Build an in-toto statement; signing is explicit |
+| `verify [--unit ID] [--target ID] --dry-run` | Preview bounded evidence runners in the standalone CLI |
+| `attest [--evidence PATH]` | Build an unsigned in-toto statement for an exact subject |
 | `release check --release-record PATH` | Evaluate one exact release subject |
 | `mcp serve [--allow-verify --audit-output PATH]` | Serve the bounded MCP surface over stdio |
 
@@ -139,6 +140,12 @@ native input boundaries and displays environment sources and secret provider
 references. An unresolved invocation has a reason and leaves the plan without
 an approval fingerprint. An empty dry run is a valid preview. Executing an
 empty selection returns an error before any worker activity.
+
+An application integration can supply the exact approval and host execution
+policy. The standalone CLI supports preview and returns exit 5 for a
+verification execution request.
+`--affected` is rejected for verification. Use `affected` to inspect
+change impact and pass an exact unit or target into the verification command.
 
 Executing `verify` reports the exact invocation selection and the committed
 evidence digests under `schemas/v2/protocol/verification-result.schema.json`.
@@ -196,8 +203,8 @@ verify tool require separate authority. To run native discovery, inspect the
 plan digest reported by `discover` and rerun with `--approve-plan DIGEST` after
 reviewing the exact adapter and target. Approval permits ordinary local
 development execution with ambient OS permissions and network access. Native
-discovery declines `--offline`. `attest` without a signer remains explicitly
-unsigned.
+discovery declines `--offline`. Standalone `attest` emits an unsigned
+statement and refuses `--signer` while signer authority is unavailable.
 
 ## Output and exit behavior
 
@@ -251,11 +258,20 @@ except for `validate` and the dedicated v2 obligation query and verification
 execution reports. The command result schema describes each command's payload.
 Existing inventory, release record, and attestation documents embedded in a
 report keep their own versioned representation.
-Consumers must preserve result categories instead of treating every nonzero
-exit identically. The stable high-level meanings are success, conformance or
-validation failure, usage error, unavailable/invalid external execution, and
-release unknown. In particular, release pass, fail, and unknown are distinct;
-inspect the structured envelope rather than guessing from prose.
+Read the command's structured status together with its process code.
+
+| Command | Process status |
+| --- | --- |
+| `validate` | 0 for a valid authored graph, 3 for validation failure |
+| `doctor` | 0 for `ok` or `partial`, 1 for an error |
+| `check` | 0 for a check with no blocking findings, 1 when findings block it |
+| `matrix`, `obligations`, `context` | 0 when the view is emitted; inspect cells, scope records, or findings for the decision |
+| `verify --dry-run` | 0 for a resolved or explicit empty plan, 1 for unresolved work |
+| `verify` | 0 for a passing acquisition and acceptable development decision, 1 for blocking results, 5 for execution errors, 7 for insufficient trust |
+| `release check` | 0 for pass, 1 for conditional or fail, 7 for unknown |
+
+Usage failures use exit 2, output delivery failures use exit 6, and
+acquisition cancellation uses exit 130.
 
 Diagnostics have stable `EQM-` codes, severity, message, optional source and
 related locations, remediation, and a canonical documentation path. Use `eqm
