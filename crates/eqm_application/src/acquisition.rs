@@ -30,9 +30,10 @@ use std::time::Instant;
 
 mod verification;
 pub use verification::{
-    PreparedVerificationPlan, VerificationExecution, VerificationExecutionRequest,
-    VerificationPublication, VerificationReceiptPending, VerificationScope,
-    execute_verification_plan, prepare_verification_plan,
+    PreparedVerificationPlan, VerificationBatchError, VerificationExecution,
+    VerificationExecutionRequest, VerificationPublication, VerificationReceiptPending,
+    VerificationScope, VerificationWorkerError, execute_verification_plan,
+    prepare_verification_plan,
 };
 
 /// Operator-selected time and cancellation limits for material acquisition.
@@ -655,6 +656,12 @@ impl AcquisitionReceipt {
 pub enum AcquisitionError {
     /// An executing verification request selected no worker invocations.
     EmptySelection,
+    /// The verification unit filter names no workspace unit.
+    UnknownUnit,
+    /// The verification target filter names no workspace target.
+    UnknownTarget,
+    /// The selected native backend cannot provide the requested offline boundary.
+    OfflineUnavailable,
     /// No executor was configured.
     MissingExecutor,
     /// The request was not authorized for execution.
@@ -669,6 +676,11 @@ impl Display for AcquisitionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::EmptySelection => "verify selected no executable invocations",
+            Self::UnknownUnit => "verify selected an unknown unit",
+            Self::UnknownTarget => "verify selected an unknown target",
+            Self::OfflineUnavailable => {
+                "offline runner execution requires a network-enforced backend"
+            }
             Self::MissingExecutor => "acquisition executor is not configured",
             Self::Unauthorized => "acquisition is not authorized",
             Self::Failed => "acquisition execution failed",

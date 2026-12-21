@@ -10,6 +10,7 @@ use eqm_manifest::{
     project_binding, project_capability, project_journey, project_policy, project_profile,
     project_surface,
 };
+use eqm_protocol::ContextProjectionSection;
 use eqm_protocol::{
     CommandIdentity, ContextResultDto, EvaluationModeDto, FacetStatusDto, FindingDto,
     InvocationContextDto, MAX_REPORT_JSON_BYTES, ReportEnvelope, to_bounded_json,
@@ -34,6 +35,7 @@ pub(crate) fn execute_at(
     instant: Option<UtcInstant>,
 ) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
+    let legacy_mcp_report = parsed.global.legacy_mcp_report;
     let profiles = parsed.global.profiles.clone();
     let scenarios = parsed.global.scenarios.clone();
     let policy = parsed.global.policy.clone();
@@ -244,17 +246,26 @@ pub(crate) fn execute_at(
     };
     // Reserve the complete envelope and required scope first. The initial
     // fields reserve the longest possible representations of the omission state.
-    let required = to_bounded_json(&envelope(result.clone())?, markdown_budget)?.len();
+    let required = crate::renderer::result_bytes(
+        &envelope(result.clone())?,
+        legacy_mcp_report,
+        markdown_budget,
+    )?
+    .len();
     let mut remaining = markdown_budget - required;
     retain_records(
         &mut result.authority,
         authority_records,
+        ContextProjectionSection::Authority,
+        legacy_mcp_report,
         &mut remaining,
         &mut omitted,
     )?;
     retain_records(
         &mut result.waivers,
         waiver_records,
+        ContextProjectionSection::Waivers,
+        legacy_mcp_report,
         &mut remaining,
         &mut omitted,
     )?;
@@ -272,18 +283,23 @@ pub(crate) fn execute_at(
     retain_records(
         &mut result.evidence,
         observed_records.chain(evidence_records),
+        ContextProjectionSection::Evidence,
+        legacy_mcp_report,
         &mut remaining,
         &mut omitted,
     )?;
     retain_records(
         &mut result.product_data,
         product_records,
+        ContextProjectionSection::ProductData,
+        legacy_mcp_report,
         &mut remaining,
         &mut omitted,
     )?;
     result.truncated = omitted > 0;
     result.omitted_bytes = omitted;
-    let bytes = to_bounded_json(&envelope(result)?, markdown_budget)?;
+    let bytes =
+        crate::renderer::result_bytes(&envelope(result)?, legacy_mcp_report, markdown_budget)?;
     let compact = std::str::from_utf8(&bytes)?;
     let markdown = format!("{MARKDOWN_HEAD}{compact}{MARKDOWN_TAIL}");
     Ok(CommandExecution {
@@ -315,6 +331,8 @@ fn subject_matches(obligation: &eqm_engine::Obligation, target: Option<&str>) ->
 fn retain_records(
     section: &mut Value,
     records: impl IntoIterator<Item = Value>,
+    projection: ContextProjectionSection,
+    legacy_mcp_report: bool,
     remaining: &mut usize,
     omitted: &mut u64,
 ) -> Result<(), Box<dyn Error>> {
@@ -322,7 +340,14 @@ fn retain_records(
         .get_mut("records")
         .and_then(Value::as_array_mut)
         .ok_or("invalid context section")?;
+    let projector = (!legacy_mcp_report)
+        .then(|| projection.projector())
+        .transpose()?;
     for record in records {
+        let record = match &projector {
+            Some(project) => project(record)?,
+            None => record,
+        };
         let record_bytes = to_bounded_json(&record, MAX_REPORT_JSON_BYTES)?.len();
         let cost = record_bytes + usize::from(!output.is_empty());
         if let Some(new_remaining) = remaining.checked_sub(cost) {

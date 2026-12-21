@@ -434,7 +434,9 @@ fn release_execution(
     Ok(CommandExecution {
         payload: OutputPayload {
             human: format!("release gate: {}", gate(status)),
-            json: serde_json::from_slice(&envelope.to_json()?)?,
+            json: serde_json::from_slice(
+                &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
+            )?,
             sarif: None,
             markdown: None,
         },

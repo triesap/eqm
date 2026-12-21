@@ -150,7 +150,9 @@ fn mutation_response(
             };
             let envelope = ReportEnvelope::new(command, None, context, Some(result), Vec::new())?;
             (
-                serde_json::from_slice(&envelope.to_json()?)?,
+                serde_json::from_slice(
+                    &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
+                )?,
                 "workspace scaffold planned".to_owned(),
             )
         }
@@ -163,7 +165,9 @@ fn mutation_response(
             };
             let envelope = ReportEnvelope::new(command, None, context, Some(result), Vec::new())?;
             (
-                serde_json::from_slice(&envelope.to_json()?)?,
+                serde_json::from_slice(
+                    &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
+                )?,
                 "authority scaffold planned".to_owned(),
             )
         }

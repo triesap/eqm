@@ -134,7 +134,8 @@ empty selection returns an error before any worker activity.
 
 Executing `verify` reports the exact invocation selection and the committed
 evidence digests under `schemas/v2/protocol/verification-result.schema.json`.
-Dry runs use the existing v1 report and preview. The `acquisition` object
+Dry runs use the v2 command result envelope with the existing invocation
+preview fields. The `acquisition` object
 counts selected and published invocations and outcomes derived from the worker
 results. The separate `conformance`
 object evaluates retained evidence against the entire selected development
@@ -180,6 +181,28 @@ unsigned.
 
 ## Output and exit behavior
 
+Human and JSON output are supported for CLI commands. SARIF is supported by
+`validate` and `check`. Markdown is supported by `context`. The parser rejects
+other command and format pairs before loading the workspace or acquiring
+evidence. `mcp serve` uses its stdio protocol.
+
+When a command and JSON output have been recognized, a usage error produces
+the v2 command failure envelope on stdout with exit 2 and leaves the workspace
+untouched. Errors before a supported format and command are recognized use
+stderr with exit 2. Execution failures use
+`schemas/v2/protocol/command-failure.schema.json` for JSON output. The
+envelope contains the command, a stable error code and exit class, a safe
+message, and an available repository-relative source. The obligation query's
+existing v2 error format and explicit result statuses remain in use.
+
+An output delivery failure returns exit 6. If evidence has committed, the
+failure reports its digests and the original receipts remain discoverable in
+the workspace. Delivery failures for an explicit output file can use stdout
+for the failure report. A broken stdout sink reports the failure in the
+selected format on stderr. With `--no-progress`, the fallback is a standalone
+document. Explicit command output cannot write into a reserved `.eqm` state
+directory, including through a directory alias.
+
 On Unix, SIGINT, SIGTERM, or SIGHUP cancels an active `discover` or
 `verify` acquisition. The command waits for worker cleanup and reports
 `EQM-E0701` with exit 130. A cancelled verification includes the digests
@@ -202,8 +225,12 @@ retain exit 6 and produce JSON on stdout. Error codes are `invalid_request`,
 `invalid_authority`, `unavailable_workspace`, `resource_limit` and
 `internal_failure`. The full serialized query is bounded at 16 MiB and 100,000
 visible records before filtering; a limit produces an error instead of truncation.
-Existing v1 schemas/readers retain their original shapes for their command
-families. Parsing/usage errors keep their existing exit-2 stderr behavior.
+Existing v1 schemas and readers retain their original result shapes for their
+command families. Public CLI results use `schemas/v2/protocol/command-result.schema.json`
+except for `validate` and the dedicated v2 obligation query and verification
+execution reports. The command result schema describes each command's payload.
+Existing inventory, release record, and attestation documents embedded in a
+report keep their own versioned representation.
 Consumers must preserve result categories instead of treating every nonzero
 exit identically. The stable high-level meanings are success, conformance or
 validation failure, usage error, unavailable/invalid external execution, and

@@ -116,6 +116,15 @@ fn write_v1(root: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 fn write_v2(root: &Path) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(root)?;
+    let mut command_result = serde_json::to_vec_pretty(&command_result_schema_v2()?)?;
+    command_result.push(b'\n');
+    fs::write(root.join("command-result.schema.json"), command_result)?;
+    write::<CommandFailureReportV2Dto>(
+        root,
+        "command-failure",
+        &COMMAND_FAILURE_SCHEMA_V2.to_string(),
+    )?;
     write::<VerifyExecutionReportV2Dto>(
         root,
         "verification-result",

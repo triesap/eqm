@@ -531,6 +531,22 @@ impl<R: CommandResultDto, S, B> ReportEnvelope<R, S, B> {
         })
     }
 
+    /// Serializes the public CLI projection under its command-specific v2
+    /// schema. The separate v1 reader and writer retain their exact contract.
+    pub fn to_public_json(&self, maximum: usize) -> Result<Vec<u8>, Box<dyn Error>>
+    where
+        R: Serialize,
+        S: Serialize,
+        B: Serialize,
+    {
+        let value = serde_json::from_slice(&self.to_json()?)?;
+        let projected = crate::command_result_v2::project_public_result(value, self.command)?;
+        Ok(crate::to_bounded_json(
+            &projected,
+            maximum.min(MAX_REPORT_JSON_BYTES),
+        )?)
+    }
+
     /// Parses an exact envelope, rejecting unknown fields and mismatched commands.
     pub fn from_json(bytes: &[u8]) -> Result<Self, ReportBuildError>
     where

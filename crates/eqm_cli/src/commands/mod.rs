@@ -45,6 +45,7 @@ pub fn execute_cancellable(
     start: &Path,
     cancellation: &CancellationToken,
 ) -> Result<CommandExecution, Box<dyn Error>> {
+    crate::cli::validate_format(parsed.command.name, parsed.global.format)?;
     match parsed.command.name {
         CommandName::Init => init_new::init(parsed, start),
         CommandName::New => init_new::new(parsed, start),

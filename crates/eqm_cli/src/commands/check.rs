@@ -20,6 +20,7 @@ use std::path::Path;
 /// Runs `check` without invoking any runner or adapter.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
+    let legacy_mcp_report = parsed.global.legacy_mcp_report;
     let profiles = parsed.global.profiles.clone();
     let scenarios = parsed.global.scenarios.clone();
     let policy = parsed.global.policy.clone();
@@ -174,7 +175,11 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         Some(result),
         diagnostics.iter().map(DiagnosticDto::from_domain).collect(),
     )?;
-    let json = serde_json::from_slice(&envelope.to_json()?)?;
+    let json = serde_json::from_slice(&crate::renderer::result_bytes(
+        &envelope,
+        legacy_mcp_report,
+        eqm_protocol::MAX_REPORT_JSON_BYTES,
+    )?)?;
     Ok(CommandExecution {
         payload: OutputPayload {
             human: if blocking == 0 {

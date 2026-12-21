@@ -4,6 +4,21 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 
+pub(crate) fn schema_validator(
+    uri: eqm_domain::SchemaUri,
+) -> Result<jsonschema::Validator, Box<dyn Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas")
+        .join(uri.version().as_str())
+        .join(uri.kind().group().as_str())
+        .join(format!("{}.schema.json", uri.kind().as_str()));
+    let schema = serde_json::from_slice(&fs::read(path)?)?;
+    Ok(jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .should_validate_formats(true)
+        .build(&schema)?)
+}
+
 pub(crate) fn example_repository() -> Result<tempfile::TempDir, Box<dyn Error>> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/android-ios");
     let repository = tempfile::tempdir()?;

@@ -72,7 +72,8 @@ pub fn serve_stdio(parsed: ParsedCli, start: &Path) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-fn execute(parsed: ParsedCli, start: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+fn execute(mut parsed: ParsedCli, start: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+    parsed.global.legacy_mcp_report = true;
     let command = parsed.command.name;
     let execution = match command {
         crate::cli::CommandName::Context => commands::context::execute(parsed, start)?,

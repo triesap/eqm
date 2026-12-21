@@ -5,9 +5,30 @@ use eqm_protocol::{BoundedJsonError, MAX_OBLIGATION_QUERY_BYTES, to_bounded_json
 use serde_json::Value;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+#[cfg(any(unix, test))]
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+mod explicit_output;
+
+pub(crate) fn result_bytes<R, S, B>(
+    envelope: &eqm_protocol::ReportEnvelope<R, S, B>,
+    legacy_mcp_report: bool,
+    maximum: usize,
+) -> Result<Vec<u8>, Box<dyn Error>>
+where
+    R: eqm_protocol::CommandResultDto + serde::Serialize,
+    S: serde::Serialize,
+    B: serde::Serialize,
+{
+    if legacy_mcp_report {
+        Ok(to_bounded_json(envelope, maximum)?)
+    } else {
+        envelope.to_public_json(maximum)
+    }
+}
 
 /// All supported representations of one semantic command result.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -56,6 +77,11 @@ pub enum RenderError {
     Io(io::Error),
     /// Explicit output was a symbolic link.
     SymlinkOutput,
+    /// Explicit output would write inside the reserved EQM state namespace.
+    ReservedOutput,
+    /// This host cannot publish through a retained directory handle.
+    #[cfg(not(unix))]
+    ExplicitOutputUnavailable,
 }
 
 impl Display for RenderError {
@@ -69,6 +95,13 @@ impl Display for RenderError {
             Self::Io(error) => write!(formatter, "output failed: {error}"),
             Self::SymlinkOutput => {
                 formatter.write_str("explicit output may not be a symbolic link")
+            }
+            Self::ReservedOutput => {
+                formatter.write_str("explicit output may not write inside EQM state")
+            }
+            #[cfg(not(unix))]
+            Self::ExplicitOutputUnavailable => {
+                formatter.write_str("explicit output is unavailable on this host")
             }
         }
     }
@@ -175,30 +208,89 @@ pub const fn color_enabled(
 /// Writes the selected document to stdout or atomically replaces an explicit output file.
 pub fn deliver(
     document: &RenderedDocument,
-    output: Option<&Path>,
+    output: Option<&PreparedOutput>,
     stdout: &mut dyn Write,
 ) -> Result<(), RenderError> {
-    let Some(path) = output else {
+    let Some(output) = output else {
         stdout.write_all(document.bytes())?;
         stdout.flush()?;
         return Ok(());
     };
-    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+    #[cfg(unix)]
+    {
+        explicit_output::deliver(output, document.bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = output;
+        Err(RenderError::ExplicitOutputUnavailable)
+    }
+}
+
+/// Native directory identity retained from output preflight through execution.
+pub struct PreparedOutput {
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    ancestor: PathBuf,
+    #[cfg(unix)]
+    directory: fs::File,
+}
+
+/// Checks the selected path and retains its existing directory before effects.
+#[cfg(unix)]
+pub(crate) fn prepare_explicit_output(path: &Path) -> Result<PreparedOutput, RenderError> {
+    fn reserved(path: &Path) -> bool {
+        path.components().any(|part| {
+            part.as_os_str()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(".eqm"))
+        })
+    }
+
+    if reserved(path) {
+        return Err(RenderError::ReservedOutput);
+    }
+    let absolute = std::path::absolute(path)?;
+    let mut ancestor = absolute.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "explicit output requires a file path",
+        )
+    })?;
+    let resolved = loop {
+        match fs::canonicalize(ancestor) {
+            Ok(resolved) => break resolved,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(RenderError::Io(error)),
+        }
+    };
+    let remainder = absolute.strip_prefix(ancestor).map_err(io::Error::other)?;
+    if remainder
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(RenderError::ReservedOutput);
+    }
+    let output = resolved.join(remainder);
+    if reserved(&output) {
+        return Err(RenderError::ReservedOutput);
+    }
+    if fs::symlink_metadata(&output).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(RenderError::SymlinkOutput);
     }
-    let parent = path
-        .parent()
-        .filter(|value| !value.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.as_file_mut().write_all(document.bytes())?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| RenderError::Io(error.error))?;
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    let directory = explicit_output::hold(&resolved)?;
+    Ok(PreparedOutput {
+        path: output,
+        ancestor: resolved,
+        directory,
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn prepare_explicit_output(_: &Path) -> Result<PreparedOutput, RenderError> {
+    Err(RenderError::ExplicitOutputUnavailable)
 }
 
 /// Stderr-only bounded progress and log sink.
@@ -227,6 +319,11 @@ impl<'a> StderrReporter<'a> {
     /// Emits one diagnostic/log line regardless of progress policy.
     pub fn log(&mut self, message: &str) -> io::Result<()> {
         writeln!(self.stream, "log: {}", escape_control(message))
+    }
+
+    pub(crate) fn machine_failure(&mut self, document: &RenderedDocument) -> io::Result<()> {
+        self.stream.write_all(document.bytes())?;
+        self.stream.flush()
     }
 }
 
@@ -345,7 +442,8 @@ mod tests {
         let output = directory.path().join("result.json");
         let document = render(&payload(), OutputFormat::Json)?;
         let mut stdout = Vec::new();
-        deliver(&document, Some(&output), &mut stdout)?;
+        let prepared = prepare_explicit_output(&output)?;
+        deliver(&document, Some(&prepared), &mut stdout)?;
         assert!(stdout.is_empty());
         assert_eq!(fs::read(output)?, document.bytes());
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);
@@ -528,15 +626,46 @@ mod tests {
             ),
         ];
         let mut documents = BTreeMap::new();
+        let legacy = crate::test_support::schema_validator(eqm_protocol::RESULT_SCHEMA)?;
+        let obligations = crate::test_support::schema_validator(eqm_protocol::RESULT_SCHEMA_V2)?;
+        let command_results =
+            crate::test_support::schema_validator(eqm_protocol::COMMAND_RESULT_SCHEMA_V2)?;
         for (name, arguments, root) in cases {
             let ParseOutcome::Run(parsed) = parse(arguments)? else {
                 return Err(format!("{name}: unexpected help").into());
             };
+            let command = parsed.command.name;
             let execution = if name == "context" {
                 commands::context::execute_at(parsed, root, Some("2026-08-08T12:00:00Z".parse()?))?
             } else {
                 commands::execute(parsed, root)?
             };
+            for format in [
+                OutputFormat::Human,
+                OutputFormat::Json,
+                OutputFormat::Sarif,
+                OutputFormat::Markdown,
+            ] {
+                if crate::cli::validate_format(command, format).is_ok() {
+                    render(&execution.payload, format)
+                        .map_err(|error| format!("{name} {format:?}: {error}"))?;
+                }
+            }
+            let validator = match name {
+                "obligations" => &obligations,
+                "validate" => &legacy,
+                _ => &command_results,
+            };
+            if !validator.is_valid(&execution.payload.json) {
+                return Err(format!(
+                    "{name} result schema errors {:?}",
+                    validator
+                        .iter_errors(&execution.payload.json)
+                        .map(|error| error.to_string())
+                        .collect::<Vec<_>>()
+                )
+                .into());
+            }
             let mut payload = execution.payload;
             normalize_volatile(&mut payload.json);
             let document = render(&payload, OutputFormat::Json)?;

@@ -106,6 +106,10 @@ pub enum SchemaKind {
     Participation,
     /// Shared comparison-context wire document (v2).
     ComparisonContext,
+    /// Structured public command failure (v2).
+    CommandFailure,
+    /// Command-specific public result envelope (v2).
+    CommandResult,
     /// Role-bearing scenario occurrence authority (v2).
     Scenario,
     /// Finalized semantic graph projection.
@@ -138,13 +142,15 @@ pub enum SchemaKind {
 
 impl SchemaKind {
     /// Every accepted kind in stable lexical-identity order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 31] = [
         Self::AdapterRequest,
         Self::AdapterResponse,
         Self::Attestation,
         Self::Binding,
         Self::Capability,
         Self::Cohort,
+        Self::CommandFailure,
+        Self::CommandResult,
         Self::ComparisonContext,
         Self::Diagnostic,
         Self::EvidenceResult,
@@ -189,6 +195,8 @@ impl SchemaKind {
             Self::Lock => "lock",
             Self::Participation => "participation",
             Self::ComparisonContext => "comparison-context",
+            Self::CommandFailure => "command-failure",
+            Self::CommandResult => "command-result",
             Self::Scenario => "scenario",
             Self::SemanticGraph => "semantic-graph",
             Self::SubjectManifest => "subject-manifest",
@@ -228,6 +236,8 @@ impl SchemaKind {
             Self::SemanticGraph
             | Self::SubjectManifest
             | Self::ComparisonContext
+            | Self::CommandFailure
+            | Self::CommandResult
             | Self::Result
             | Self::Diagnostic
             | Self::TestResult

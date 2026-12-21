@@ -4,6 +4,7 @@
 
 mod cli;
 mod commands;
+mod failure;
 mod renderer;
 mod session;
 #[cfg(test)]
@@ -39,21 +40,53 @@ fn main() -> ExitCode {
             let _decorate = renderer::color_enabled(format, color, io::stdout().is_terminal());
             let mut stderr = io::stderr();
             let mut reporter = renderer::StderrReporter::new(&mut stderr, no_progress);
+            let output = match output
+                .as_deref()
+                .map(renderer::prepare_explicit_output)
+                .transpose()
+            {
+                Ok(path) => path,
+                Err(_) => {
+                    failure::report_failure(
+                        &failure::invalid_output(command),
+                        format,
+                        None,
+                        true,
+                        &mut io::stdout(),
+                        &mut reporter,
+                    );
+                    return ExitCode::from(6);
+                }
+            };
             let cancellation = eqm_runner::CancellationToken::default();
             if (command == cli::CommandName::Discover
                 || (command == cli::CommandName::Verify
                     && !parsed.command.options.contains_key("--dry-run")))
-                && let Err(error) = ctrlc::set_handler({
+                && ctrlc::set_handler({
                     let cancellation = cancellation.clone();
                     move || cancellation.cancel()
                 })
+                .is_err()
             {
-                let _ = reporter.log(&format!(
-                    "error: acquisition cancellation unavailable: {error}"
-                ));
+                failure::report_failure(
+                    &failure::unavailable(command),
+                    format,
+                    output.as_ref(),
+                    true,
+                    &mut io::stdout(),
+                    &mut reporter,
+                );
                 return ExitCode::from(6);
             }
             if reporter.progress("rendering command result").is_err() {
+                failure::report_failure(
+                    &failure::unavailable(command),
+                    format,
+                    output.as_ref(),
+                    true,
+                    &mut io::stdout(),
+                    &mut reporter,
+                );
                 return ExitCode::from(6);
             }
             let execution = std::env::current_dir()
@@ -62,27 +95,44 @@ fn main() -> ExitCode {
             let execution = match execution {
                 Ok(value) => value,
                 Err(error) => {
-                    let _ = reporter.log(&format!("error: {error}"));
-                    return ExitCode::from(match command {
-                        cli::CommandName::Verify => 5,
-                        cli::CommandName::Attest | cli::CommandName::ReleaseCheck => 7,
-                        _ => 6,
-                    });
+                    let report = failure::execution_failure(command, error.as_ref());
+                    failure::report_failure(
+                        &report,
+                        format,
+                        output.as_ref(),
+                        true,
+                        &mut io::stdout(),
+                        &mut reporter,
+                    );
+                    return ExitCode::from(report.error.exit_code);
                 }
             };
-            match renderer::render(&execution.payload, format).and_then(|document| {
-                let _machine = document.is_machine();
-                renderer::deliver(&document, output.as_deref(), &mut io::stdout())
-            }) {
-                Ok(()) => ExitCode::from(execution.exit_code),
-                Err(error) => {
-                    let _ = reporter.log(&format!("error: {error}"));
-                    ExitCode::from(6)
-                }
-            }
+            ExitCode::from(failure::finish_command(
+                command,
+                format,
+                execution,
+                output.as_ref(),
+                &mut io::stdout(),
+                &mut reporter,
+            ))
         }
         Err(error) => {
-            eprintln!("error: {error}\n\n{}", cli::help());
+            if let Some((command, format)) = error.command_output()
+                && format != cli::OutputFormat::Human
+            {
+                let mut stderr = io::stderr();
+                let mut reporter = renderer::StderrReporter::new(&mut stderr, true);
+                failure::report_failure(
+                    &failure::usage_failure(command),
+                    format,
+                    None,
+                    true,
+                    &mut io::stdout(),
+                    &mut reporter,
+                );
+            } else {
+                eprintln!("error: {error}\n\n{}", cli::help());
+            }
             ExitCode::from(cli::USAGE_EXIT)
         }
     }

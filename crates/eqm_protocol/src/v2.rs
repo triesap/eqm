@@ -2326,6 +2326,14 @@ mod tests {
             ),
             (crate::RESULT_SCHEMA_V2, eqm_domain::SchemaKind::Result),
             (
+                crate::COMMAND_FAILURE_SCHEMA_V2,
+                eqm_domain::SchemaKind::CommandFailure,
+            ),
+            (
+                crate::COMMAND_RESULT_SCHEMA_V2,
+                eqm_domain::SchemaKind::CommandResult,
+            ),
+            (
                 crate::VERIFICATION_RESULT_SCHEMA_V2,
                 eqm_domain::SchemaKind::VerificationResult,
             ),

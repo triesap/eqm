@@ -30,6 +30,7 @@ pub fn execute_workspace(
     digest.parse::<eqm_domain::Sha256Digest>()?;
     let reference = reference.clone();
     let offline = parsed.global.offline;
+    let legacy_mcp_report = parsed.global.legacy_mcp_report;
     let input = evaluation::selection_request_with_scopes(
         parsed.global.policy.as_deref(),
         &parsed.global.profiles,
@@ -78,9 +79,17 @@ pub fn execute_workspace(
         .flatten()
         .map(|(receipt, disposition)| receipt.describe(*disposition))
         .collect::<Vec<_>>();
+    let (obligation, capture) = if legacy_mcp_report {
+        (serde_json::to_value(dto)?, evaluated.capture().clone())
+    } else {
+        (
+            eqm_protocol::project_obligation_v2(&dto)?,
+            eqm_protocol::project_context_capture_v2(evaluated.capture().clone())?,
+        )
+    };
     let detail = serde_json::json!({
-        "obligation": dto,
-        "capture": evaluated.capture(),
+        "obligation": obligation,
+        "capture": capture,
         "reasons": format!("{:?}", explanation.decision.reasons()),
         "observations": observations,
     });
@@ -92,6 +101,7 @@ pub fn execute_workspace(
         &reference,
         Some(session.workspace_digest()),
         offline,
+        legacy_mcp_report,
         session.evaluation_time(),
         eqm_application::evaluation::local_acquisition_profiles(evaluated.scope().selection())
             .unwrap_or_default(),
@@ -127,10 +137,14 @@ pub fn execute(parsed: ParsedCli) -> Result<CommandExecution, Box<dyn Error>> {
         explanation: value.explanation.to_owned(),
         remediation: value.remediation.to_owned(),
     });
+    if result.is_none() && !parsed.global.legacy_mcp_report {
+        return Err(crate::cli::usage("unknown diagnostic code").into());
+    }
     finish(
         raw,
         None,
         parsed.global.offline,
+        parsed.global.legacy_mcp_report,
         evaluated_at()?,
         Vec::new(),
         result,
@@ -141,6 +155,7 @@ fn finish(
     raw: &str,
     workspace: Option<eqm_domain::Sha256Digest>,
     offline: bool,
+    legacy_mcp_report: bool,
     evaluated_at: UtcInstant,
     profiles: Vec<eqm_protocol::ProfileValueDto>,
     result: Option<ExplainResultDto>,
@@ -171,7 +186,11 @@ fn finish(
     Ok(CommandExecution {
         payload: OutputPayload {
             human,
-            json: serde_json::from_slice(&envelope.to_json()?)?,
+            json: serde_json::from_slice(&crate::renderer::result_bytes(
+                &envelope,
+                legacy_mcp_report,
+                eqm_protocol::MAX_REPORT_JSON_BYTES,
+            )?)?,
             sarif: None,
             markdown: None,
         },
@@ -207,8 +226,16 @@ mod tests {
             assert_eq!(execution.exit_code, 0);
             assert!(execution.payload.human.contains(descriptor.title));
         }
-        assert_eq!(execute(parsed("EQM-E0400"))?.exit_code, 2);
-        assert_eq!(execute(parsed("invalid"))?.exit_code, 2);
+        for query in ["EQM-E0400", "invalid"] {
+            assert!(
+                execute(parsed(query))
+                    .err()
+                    .is_some_and(|error| error.is::<crate::cli::UsageError>())
+            );
+            let mut legacy = parsed(query);
+            legacy.global.legacy_mcp_report = true;
+            assert_eq!(execute(legacy)?.exit_code, 2);
+        }
         Ok(())
     }
 

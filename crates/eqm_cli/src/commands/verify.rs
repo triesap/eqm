@@ -5,8 +5,9 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest};
 use eqm_application::acquisition::{
-    LocalPlanApproval, PreparedVerificationPlan, VerificationExecutionRequest, VerificationScope,
-    execute_verification_plan, prepare_verification_plan,
+    LocalPlanApproval, PreparedVerificationPlan, VerificationExecution,
+    VerificationExecutionRequest, VerificationScope, execute_verification_plan,
+    prepare_verification_plan,
 };
 use eqm_application::host_execution::{HostSecretProvider, LocalHostPolicy};
 use eqm_domain::{AttemptAggregate, Diagnostic, DiagnosticCode, Severity, UtcInstant};
@@ -62,7 +63,28 @@ fn execute_authorized(
     secret_provider: Option<&dyn HostSecretProvider>,
     cancellation: &CancellationToken,
 ) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_authorized_with_report(
+        parsed,
+        start,
+        host,
+        approval,
+        secret_provider,
+        cancellation,
+        render_execution,
+    )
+}
+
+fn execute_authorized_with_report(
+    parsed: ParsedCli,
+    start: &Path,
+    host: Option<&LocalHostPolicy>,
+    approval: Option<&LocalPlanApproval>,
+    secret_provider: Option<&dyn HostSecretProvider>,
+    cancellation: &CancellationToken,
+    render: impl FnOnce(&VerifyExecutionReportV2Dto, u8) -> Result<CommandExecution, Box<dyn Error>>,
+) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
+    let legacy_mcp_report = parsed.global.legacy_mcp_report;
     let format = parsed.global.format;
     let profiles = parsed.global.profiles.clone();
     let scenarios = parsed.global.scenarios.clone();
@@ -91,7 +113,7 @@ fn execute_authorized(
             offline,
         },
     )?;
-    let mut diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
+    let diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
     if dry_run {
         let preview = plan.preview()?;
         let exit_code = u8::from(!preview.unresolved.is_empty());
@@ -117,7 +139,11 @@ fn execute_authorized(
             }),
             diagnostics.iter().map(DiagnosticDto::from_domain).collect(),
         )?;
-        let json = serde_json::from_slice(&envelope.to_json()?)?;
+        let json = serde_json::from_slice(&crate::renderer::result_bytes(
+            &envelope,
+            legacy_mcp_report,
+            eqm_protocol::MAX_REPORT_JSON_BYTES,
+        )?)?;
         let human = crate::renderer::bounded_human_json(
             &json,
             &heading,
@@ -145,6 +171,28 @@ fn execute_authorized(
             cancellation,
         },
     )?;
+    execution_report(
+        &acquired,
+        &plan,
+        &session,
+        &preparation,
+        start,
+        offline,
+        diagnostics,
+    )
+    .and_then(|(report, exit_code)| render(&report, exit_code))
+    .map_err(|error| acquired.preserve_publications(error))
+}
+
+fn execution_report(
+    acquired: &VerificationExecution,
+    plan: &PreparedVerificationPlan<'_>,
+    session: &PreparedSession,
+    preparation: &eqm_application::SessionRequest,
+    start: &Path,
+    offline: bool,
+    mut diagnostics: Vec<Diagnostic>,
+) -> Result<(VerifyExecutionReportV2Dto, u8), Box<dyn Error>> {
     let mut outcomes = BTreeMap::new();
     for publication in &acquired.publications {
         let outcome = match publication.aggregate {
@@ -166,7 +214,7 @@ fn execute_authorized(
             None,
         )
     } else {
-        let assessment = evaluate_after_acquisition(&plan, &preparation, start);
+        let assessment = evaluate_after_acquisition(plan, preparation, start);
         match assessment {
             Ok((conformance, time)) => (conformance, Some(time)),
             Err(_) => {
@@ -245,7 +293,7 @@ fn execute_authorized(
         },
         diagnostics: diagnostics.iter().map(DiagnosticDto::from_domain).collect(),
     };
-    render_execution(&report, exit_code)
+    Ok((report, exit_code))
 }
 
 fn evaluate_after_acquisition(
@@ -554,8 +602,12 @@ mod tests {
         };
         let empty = execute(empty, repository.path())?;
         assert_eq!(empty.exit_code, 0);
+        assert_eq!(
+            empty.payload.json["schema"],
+            eqm_protocol::COMMAND_RESULT_SCHEMA_V2.to_string()
+        );
         let dry_bytes = serde_json::to_vec(&empty.payload.json)?;
-        LegacyVerifyReport::from_json(&dry_bytes)?;
+        assert!(LegacyVerifyReport::from_json(&dry_bytes).is_err());
         assert!(VerifyExecutionReportV2Dto::from_json(&dry_bytes).is_err());
         assert_eq!(
             empty.payload.json["result"]["plan"]["invocations"],
@@ -1584,6 +1636,9 @@ JSON
         let second_bytes = br##"#!/bin/sh
 printf 'ios\n' >> ../execution-order || exit 1
 /usr/bin/touch ../second-started || exit 1
+if [ -f ../fail-second ]; then
+    exit 19
+fi
 if [ -f ../hold-second ]; then
     exec /bin/sleep 12
 fi
@@ -1708,6 +1763,73 @@ JSON
         assert_eq!(results.len(), 1);
         let bytes = fs::read(results[0].path())?;
         let persisted = EvidenceResultDto::from_json(&bytes)?;
+        let validator =
+            crate::test_support::schema_validator(eqm_protocol::VERIFICATION_RESULT_SCHEMA_V2)?;
+        assert!(
+            validator.is_valid(&execution.payload.json),
+            "{}",
+            execution.payload.json
+        );
+        let mut failure_output = Vec::new();
+        let mut failure_stderr = Vec::new();
+        let mut reporter = crate::renderer::StderrReporter::new(&mut failure_stderr, true);
+        let failed_sink = root.join("apps");
+        let failed_sink = crate::renderer::prepare_explicit_output(&failed_sink)?;
+        assert_eq!(
+            crate::failure::finish_command(
+                crate::cli::CommandName::Verify,
+                crate::cli::OutputFormat::Json,
+                CommandExecution {
+                    payload: execution.payload.clone(),
+                    exit_code: execution.exit_code
+                },
+                Some(&failed_sink),
+                &mut failure_output,
+                &mut reporter,
+            ),
+            6
+        );
+        let error = eqm_protocol::CommandFailureReportV2Dto::from_json(&failure_output)?;
+        let validator =
+            crate::test_support::schema_validator(eqm_protocol::COMMAND_FAILURE_SCHEMA_V2)?;
+        assert!(validator.is_valid(&serde_json::from_slice(&failure_output)?));
+        assert_eq!(
+            error.error.code,
+            eqm_protocol::CommandFailureCode::OutputFailed
+        );
+        assert_eq!(
+            error.error.committed_evidence.as_slice(),
+            std::slice::from_ref(&persisted.result_digest)
+        );
+        assert!(failure_stderr.is_empty());
+        struct BrokenStdout;
+        impl std::io::Write for BrokenStdout {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut failure_stderr = Vec::new();
+        let mut reporter = crate::renderer::StderrReporter::new(&mut failure_stderr, true);
+        assert_eq!(
+            crate::failure::finish_command(
+                crate::cli::CommandName::Verify,
+                crate::cli::OutputFormat::Json,
+                execution,
+                None,
+                &mut BrokenStdout,
+                &mut reporter,
+            ),
+            6
+        );
+        let fallback = eqm_protocol::CommandFailureReportV2Dto::from_json(&failure_stderr)?;
+        assert_eq!(
+            fallback.error.committed_evidence,
+            error.error.committed_evidence
+        );
+        assert_eq!(fs::read(results[0].path())?, bytes);
         assert_eq!(persisted.claimed_trust, "untrusted_local");
         assert_eq!(
             persisted.producer,
@@ -1862,7 +1984,11 @@ JSON
             .err()
             .ok_or("later manifest substitution accepted")?;
         assert_eq!(
-            error.downcast_ref::<AcquisitionError>(),
+            error.downcast_ref::<AcquisitionError>().or_else(|| {
+                error
+                    .source()
+                    .and_then(|cause| cause.downcast_ref::<AcquisitionError>())
+            }),
             Some(&AcquisitionError::Unauthorized)
         );
         assert!(root.join("apps/first-edited-manifest").exists());
@@ -1992,6 +2118,61 @@ JSON
         );
         fs::remove_file(hold)?;
         fs::remove_file(root.join("apps/second-started"))?;
+        let fail_second = root.join("apps/fail-second");
+        fs::write(&fail_second, [])?;
+        let partial = run_batch(&host)
+            .err()
+            .ok_or("second worker failure was lost")?;
+        let failure =
+            crate::failure::execution_failure(crate::cli::CommandName::Verify, partial.as_ref());
+        assert_eq!(
+            failure.error.code,
+            eqm_protocol::CommandFailureCode::AcquisitionFailed
+        );
+        assert_eq!(failure.error.committed_evidence.len(), 1);
+        let digest = failure
+            .error
+            .committed_evidence
+            .first()
+            .ok_or("missing committed result")?;
+        eqm_runner::validate_published_result(root, digest.parse()?)?;
+        fs::remove_file(fail_second)?;
+        fs::remove_file(root.join("apps/second-started"))?;
+        let ParseOutcome::Run(batch) = parse(batch_args)? else {
+            return Err("unexpected help".into());
+        };
+        let mut encoded_receipts = None;
+        let failed_report = execute_authorized_with_report(
+            batch,
+            root,
+            Some(&host),
+            Some(&batch_approval),
+            None,
+            &CancellationToken::default(),
+            |report, _| {
+                encoded_receipts = Some(report.result.evidence_results.clone());
+                Err(eqm_protocol::BoundedJsonError::LimitExceeded.into())
+            },
+        )
+        .err()
+        .ok_or("forced report encoding succeeded")?;
+        let failure = crate::failure::execution_failure(
+            crate::cli::CommandName::Verify,
+            failed_report.as_ref(),
+        );
+        assert_eq!(
+            failure.error.code,
+            eqm_protocol::CommandFailureCode::ResourceLimit
+        );
+        assert_eq!(
+            failure.error.committed_evidence,
+            encoded_receipts.ok_or("fixture did not reach report encoding")?
+        );
+        assert_eq!(failure.error.committed_evidence.len(), 2);
+        for digest in failure.error.committed_evidence.iter() {
+            eqm_runner::validate_published_result(root, digest.parse()?)?;
+        }
+        fs::remove_file(root.join("apps/second-started"))?;
         let cancelled_stage = root.join(".eqm/work/binding.ios.auth_signup");
         assert!(
             !cancelled_stage
@@ -2004,7 +2185,11 @@ JSON
         let error = run_batch(&host).err().ok_or("stale target accepted")?;
         assert!(
             matches!(
-                error.downcast_ref::<HostExecutionError>(),
+                error.downcast_ref::<HostExecutionError>().or_else(|| {
+                    error
+                        .source()
+                        .and_then(|cause| cause.downcast_ref::<HostExecutionError>())
+                }),
                 Some(HostExecutionError::PathDenied)
             ),
             "{error}"

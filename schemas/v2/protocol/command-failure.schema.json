@@ -1,0 +1,217 @@
+{
+  "$defs": {
+    "CanonicalSet_Sha256Text": {
+      "items": {
+        "pattern": "^sha256:[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "CommandFailureCode": {
+      "enum": [
+        "invalid_request",
+        "invalid_authority",
+        "unavailable_workspace",
+        "unavailable_capability",
+        "acquisition_failed",
+        "malformed_evidence",
+        "verification_rejected",
+        "resource_limit",
+        "storage_failure",
+        "cancelled",
+        "output_failed",
+        "internal_failure"
+      ],
+      "type": "string"
+    },
+    "CommandFailureOutcomeV2": {
+      "enum": [
+        "error"
+      ],
+      "type": "string"
+    },
+    "CommandFailureSchemaV2": {
+      "const": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/protocol/command-failure.schema.json",
+      "type": "string"
+    },
+    "CommandFailureV2Dto": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/CommandFailureCode"
+        },
+        "committed_evidence": {
+          "$ref": "#/$defs/CanonicalSet_Sha256Text"
+        },
+        "exit_code": {
+          "enum": [
+            2,
+            5,
+            6,
+            7,
+            130
+          ],
+          "type": "integer"
+        },
+        "message": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "source": {
+          "maxLength": 1024,
+          "pattern": "^(?!.*(?:/[^/]*){128})(?!^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\.|/|$))(?!.*/(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\.|/|$))(?:[^/\\\\\\x00-\\x1f\\x7f:*?\"<>| .]|[^/\\\\\\x00-\\x1f\\x7f:*?\"<>|]+[^/\\\\\\x00-\\x1f\\x7f:*?\"<>| .])(?:/(?:[^/\\\\\\x00-\\x1f\\x7f:*?\"<>| .]|[^/\\\\\\x00-\\x1f\\x7f:*?\"<>|]+[^/\\\\\\x00-\\x1f\\x7f:*?\"<>| .]))*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "exit_code",
+        "message",
+        "committed_evidence"
+      ],
+      "type": "object"
+    },
+    "CommandIdentity": {
+      "description": "Closed command identity used by result envelopes and discriminated results.",
+      "oneOf": [
+        {
+          "const": "init",
+          "description": "Initialize a workspace.",
+          "type": "string"
+        },
+        {
+          "const": "new",
+          "description": "Create an authority document.",
+          "type": "string"
+        },
+        {
+          "const": "fmt",
+          "description": "Format authored manifests.",
+          "type": "string"
+        },
+        {
+          "const": "validate",
+          "description": "Validate and finalize the graph.",
+          "type": "string"
+        },
+        {
+          "const": "check",
+          "description": "Evaluate policy without execution.",
+          "type": "string"
+        },
+        {
+          "const": "show",
+          "description": "Show an entity.",
+          "type": "string"
+        },
+        {
+          "const": "locate",
+          "description": "Locate implementation declarations.",
+          "type": "string"
+        },
+        {
+          "const": "context",
+          "description": "Produce bounded unit context.",
+          "type": "string"
+        },
+        {
+          "const": "matrix",
+          "description": "Produce a matrix view.",
+          "type": "string"
+        },
+        {
+          "const": "obligations",
+          "description": "List obligations.",
+          "type": "string"
+        },
+        {
+          "const": "diff",
+          "description": "Compare semantic graphs.",
+          "type": "string"
+        },
+        {
+          "const": "affected",
+          "description": "Compute affected authority.",
+          "type": "string"
+        },
+        {
+          "const": "discover",
+          "description": "Invoke an inventory adapter.",
+          "type": "string"
+        },
+        {
+          "const": "reconcile",
+          "description": "Reconcile intended and observed facts.",
+          "type": "string"
+        },
+        {
+          "const": "verify",
+          "description": "Execute approved evidence runners.",
+          "type": "string"
+        },
+        {
+          "const": "attest",
+          "description": "Produce an attestation.",
+          "type": "string"
+        },
+        {
+          "const": "release_check",
+          "description": "Evaluate an exact release.",
+          "type": "string"
+        },
+        {
+          "const": "explain",
+          "description": "Explain a diagnostic.",
+          "type": "string"
+        },
+        {
+          "const": "doctor",
+          "description": "Run non-executing health checks.",
+          "type": "string"
+        },
+        {
+          "const": "lock_update",
+          "description": "Update immutable lock entries.",
+          "type": "string"
+        },
+        {
+          "const": "mcp_serve",
+          "description": "Serve the MCP stdio adapter.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/protocol/command-failure.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "command": {
+      "$ref": "#/$defs/CommandIdentity"
+    },
+    "error": {
+      "$ref": "#/$defs/CommandFailureV2Dto"
+    },
+    "outcome": {
+      "$ref": "#/$defs/CommandFailureOutcomeV2"
+    },
+    "schema": {
+      "$ref": "#/$defs/CommandFailureSchemaV2"
+    },
+    "tool_version": {
+      "const": "0.1.0",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "tool_version",
+    "command",
+    "outcome",
+    "error"
+  ],
+  "title": "CommandFailureReportV2Dto",
+  "type": "object"
+}

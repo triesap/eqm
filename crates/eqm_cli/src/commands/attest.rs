@@ -148,7 +148,9 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     Ok(CommandExecution {
         payload: OutputPayload {
             human: "unsigned attestation emitted".to_owned(),
-            json: serde_json::from_slice(&envelope.to_json()?)?,
+            json: serde_json::from_slice(
+                &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
+            )?,
             sarif: None,
             markdown: None,
         },

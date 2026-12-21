@@ -66,7 +66,9 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     Ok(CommandExecution {
         payload: OutputPayload {
             human,
-            json: serde_json::from_slice(&envelope.to_json()?)?,
+            json: serde_json::from_slice(
+                &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
+            )?,
             sarif: None,
             markdown: None,
         },
@@ -201,7 +203,9 @@ fn unresolved(
     Ok(CommandExecution {
         payload: OutputPayload {
             human: diagnostic.to_string(),
-            json: serde_json::from_slice(&envelope.to_json()?)?,
+            json: serde_json::from_slice(
+                &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
+            )?,
             sarif: Some(serde_json::to_value(SarifLogDto::from_diagnostics(
                 &[diagnostic],
                 &diagnostic_registry()?,

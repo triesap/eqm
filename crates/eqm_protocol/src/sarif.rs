@@ -23,6 +23,30 @@ pub struct SarifLogDto {
 pub struct SarifRunDto {
     pub tool: SarifToolDto,
     pub results: Vec<SarifResultDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invocations: Vec<SarifInvocationDto>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SarifInvocationDto {
+    pub execution_successful: bool,
+    pub exit_code: u8,
+    pub tool_execution_notifications: Vec<SarifExecutionNotificationDto>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SarifExecutionNotificationDto {
+    pub descriptor: SarifNotificationDescriptorDto,
+    pub level: String,
+    pub message: SarifMessageDto,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SarifNotificationDescriptorDto {
+    pub id: crate::CommandFailureCode,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Eq, PartialEq, Serialize)]
@@ -110,6 +134,24 @@ pub struct SarifRegionDto {
 }
 
 impl SarifLogDto {
+    pub fn from_command_failure(
+        code: crate::CommandFailureCode,
+        exit_code: u8,
+        message: String,
+    ) -> Self {
+        let mut log = Self::from_diagnostics(&[], &[]);
+        log.runs[0].invocations.push(SarifInvocationDto {
+            execution_successful: false,
+            exit_code,
+            tool_execution_notifications: vec![SarifExecutionNotificationDto {
+                descriptor: SarifNotificationDescriptorDto { id: code },
+                level: "error".to_owned(),
+                message: SarifMessageDto { text: message },
+            }],
+        });
+        log
+    }
+
     pub fn from_diagnostics(
         diagnostics: &[Diagnostic],
         descriptors: &[DiagnosticDescriptor],
@@ -178,6 +220,7 @@ impl SarifLogDto {
                     },
                 },
                 results,
+                invocations: Vec::new(),
             }],
         }
     }

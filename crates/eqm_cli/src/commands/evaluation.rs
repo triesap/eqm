@@ -452,6 +452,7 @@ mod tests {
             color: ColorWhen::Never,
             baseline: None,
             output: None,
+            legacy_mcp_report: false,
         }
     }
 

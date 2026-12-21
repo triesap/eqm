@@ -57,6 +57,8 @@ pub struct GlobalOptions {
     pub baseline: Option<String>,
     /// Explicit output path; `-` normalizes to stdout.
     pub output: Option<PathBuf>,
+    /// The existing MCP transport explicitly uses v1 reports.
+    pub(crate) legacy_mcp_report: bool,
 }
 
 /// One closed command identity.
@@ -145,11 +147,20 @@ pub enum ParseOutcome {
 
 /// A stable usage error.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UsageError(String);
+pub struct UsageError {
+    message: String,
+    command_output: Option<(CommandName, OutputFormat)>,
+}
+
+impl UsageError {
+    pub(crate) const fn command_output(&self) -> Option<(CommandName, OutputFormat)> {
+        self.command_output
+    }
+}
 
 impl Display for UsageError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
@@ -541,6 +552,35 @@ where
         value => return Err(usage(format!("unknown command `{value}`"))),
     };
     let mut global_values = BTreeMap::<String, Vec<Option<String>>>::new();
+    let result = parse_command_arguments(
+        &arguments,
+        command_index,
+        name,
+        nested,
+        min_operands..=max_operands.unwrap_or(usize::MAX),
+        &options,
+        &mut global_values,
+    );
+    result.map_err(|mut error| {
+        if let Some(format) =
+            one(&global_values, "--format").and_then(|value| parse_format(value).ok())
+            && validate_format(name, format).is_ok()
+        {
+            error.command_output = Some((name, format));
+        }
+        error
+    })
+}
+
+fn parse_command_arguments(
+    arguments: &[String],
+    command_index: usize,
+    name: CommandName,
+    nested: usize,
+    operands_allowed: std::ops::RangeInclusive<usize>,
+    options: &[OptionSpec],
+    global_values: &mut BTreeMap<String, Vec<Option<String>>>,
+) -> Result<ParseOutcome, UsageError> {
     let mut command_values = BTreeMap::<String, Vec<Option<String>>>::new();
     let mut operands = Vec::new();
     let mut index = 0;
@@ -569,7 +609,7 @@ where
         if token.starts_with('-') {
             let (target, spec) = if let Some(spec) = GLOBALS.iter().find(|spec| spec.name == token)
             {
-                (&mut global_values, *spec)
+                (&mut *global_values, *spec)
             } else if let Some(spec) = options.iter().find(|spec| spec.name == token) {
                 (&mut command_values, *spec)
             } else {
@@ -611,14 +651,13 @@ where
     if nested == 1 && command_index + 1 >= arguments.len() {
         return Err(usage("nested command is required"));
     }
-    if operands.len() < min_operands || max_operands.is_some_and(|maximum| operands.len() > maximum)
-    {
+    if !operands_allowed.contains(&operands.len()) {
         return Err(usage(format!(
             "invalid operand count for {}",
             name.as_str()
         )));
     }
-    validate_command(name, &operands, &command_values, &global_values)?;
+    validate_command(name, &operands, &command_values, global_values)?;
     let global = build_globals(global_values)?;
     validate_format(name, global.format)?;
     Ok(ParseOutcome::Run(ParsedCli {
@@ -631,26 +670,17 @@ where
     }))
 }
 
-fn validate_format(name: CommandName, format: OutputFormat) -> Result<(), UsageError> {
+pub(crate) fn validate_format(name: CommandName, format: OutputFormat) -> Result<(), UsageError> {
     match format {
+        format if name == CommandName::McpServe && format != OutputFormat::Human => {
+            Err(usage("MCP serve uses the stdio protocol"))
+        }
         OutputFormat::Markdown if name != CommandName::Context => {
             Err(usage("markdown format is supported only by context"))
         }
-        OutputFormat::Sarif
-            if !matches!(
-                name,
-                CommandName::Validate
-                    | CommandName::Check
-                    | CommandName::Verify
-                    | CommandName::ReleaseCheck
-                    | CommandName::Doctor
-            ) =>
-        {
-            Err(usage(format!(
-                "sarif format is unsupported for {}",
-                name.as_str()
-            )))
-        }
+        OutputFormat::Sarif if !matches!(name, CommandName::Validate | CommandName::Check) => Err(
+            usage(format!("sarif format is unsupported for {}", name.as_str())),
+        ),
         _ => Ok(()),
     }
 }
@@ -780,9 +810,9 @@ pub(crate) fn parse_capture_time(value: &str) -> Option<eqm_domain::UtcInstant> 
 }
 
 fn build_globals(
-    values: BTreeMap<String, Vec<Option<String>>>,
+    values: &BTreeMap<String, Vec<Option<String>>>,
 ) -> Result<GlobalOptions, UsageError> {
-    let profiles = many(&values, "--profile");
+    let profiles = many(values, "--profile");
     for profile in &profiles {
         let mut dimensions = BTreeSet::new();
         if let Some((id, assignments)) = profile.split_once('=') {
@@ -799,33 +829,38 @@ fn build_globals(
             }
         }
     }
-    let format = match one(&values, "--format").unwrap_or("human") {
-        "human" => OutputFormat::Human,
-        "json" => OutputFormat::Json,
-        "sarif" => OutputFormat::Sarif,
-        "markdown" => OutputFormat::Markdown,
-        _ => return Err(usage("invalid --format")),
-    };
-    let color = match one(&values, "--color").unwrap_or("auto") {
+    let format = parse_format(one(values, "--format").unwrap_or("human"))?;
+    let color = match one(values, "--color").unwrap_or("auto") {
         "auto" => ColorWhen::Auto,
         "always" => ColorWhen::Always,
         "never" => ColorWhen::Never,
         _ => return Err(usage("invalid --color")),
     };
     Ok(GlobalOptions {
-        config: one(&values, "--config").map(PathBuf::from),
+        config: one(values, "--config").map(PathBuf::from),
         profiles,
-        scenarios: many(&values, "--scenario").into_boxed_slice(),
-        policy: one(&values, "--policy").map(str::to_owned),
+        scenarios: many(values, "--scenario").into_boxed_slice(),
+        policy: one(values, "--policy").map(str::to_owned),
         format,
         offline: values.contains_key("--offline"),
         no_progress: values.contains_key("--no-progress"),
         color,
-        baseline: one(&values, "--baseline").map(str::to_owned),
-        output: one(&values, "--output")
+        baseline: one(values, "--baseline").map(str::to_owned),
+        output: one(values, "--output")
             .filter(|value| *value != "-")
             .map(PathBuf::from),
+        legacy_mcp_report: false,
     })
+}
+
+fn parse_format(value: &str) -> Result<OutputFormat, UsageError> {
+    match value {
+        "human" => Ok(OutputFormat::Human),
+        "json" => Ok(OutputFormat::Json),
+        "sarif" => Ok(OutputFormat::Sarif),
+        "markdown" => Ok(OutputFormat::Markdown),
+        _ => Err(usage("invalid --format")),
+    }
 }
 
 fn one<'a>(values: &'a BTreeMap<String, Vec<Option<String>>>, name: &str) -> Option<&'a str> {
@@ -839,8 +874,11 @@ fn many(values: &BTreeMap<String, Vec<Option<String>>>, name: &str) -> Vec<Strin
         .filter_map(Clone::clone)
         .collect()
 }
-fn usage(message: impl Into<String>) -> UsageError {
-    UsageError(message.into())
+pub(crate) fn usage(message: impl Into<String>) -> UsageError {
+    UsageError {
+        message: message.into(),
+        command_output: None,
+    }
 }
 
 /// Returns deterministic top-level help.

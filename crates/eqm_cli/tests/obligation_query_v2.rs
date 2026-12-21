@@ -5,7 +5,7 @@ mod test_support;
 use eqm_protocol::{
     CanonicalSet, ObligationQueryFiltersV2, ObligationsReportV2Dto, RESULT_SCHEMA_V2,
 };
-use jsonschema::{Draft, Validator};
+use jsonschema::Validator;
 use serde_json::Value;
 use std::error::Error;
 use std::fs;
@@ -15,13 +15,7 @@ use std::process::Command;
 type WorkspaceSnapshot = std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>;
 
 fn validator() -> Result<Validator, Box<dyn Error>> {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/v2/protocol/result.schema.json");
-    let schema: Value = serde_json::from_slice(&fs::read(path)?)?;
-    Ok(jsonschema::options()
-        .with_draft(Draft::Draft202012)
-        .should_validate_formats(true)
-        .build(&schema)?)
+    test_support::schema_validator(RESULT_SCHEMA_V2)
 }
 fn snapshot(root: &Path) -> Result<WorkspaceSnapshot, Box<dyn Error>> {
     fn walk(root: &Path, path: &Path, out: &mut WorkspaceSnapshot) -> Result<(), Box<dyn Error>> {

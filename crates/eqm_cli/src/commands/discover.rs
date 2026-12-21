@@ -306,7 +306,9 @@ fn render<I: serde::Serialize>(
     Ok(CommandExecution {
         payload: OutputPayload {
             human,
-            json: serde_json::from_slice(&envelope.to_json()?)?,
+            json: serde_json::from_slice(
+                &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
+            )?,
             sarif: None,
             markdown: None,
         },

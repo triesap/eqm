@@ -68,12 +68,12 @@ pub fn prepare_verification_plan<'a>(
     if let Some(unit) = options.unit
         && !graph.surfaces().keys().any(|id| id.as_str() == unit)
     {
-        return Err("verify selected an unknown unit".into());
+        return Err(AcquisitionError::UnknownUnit.into());
     }
     if let Some(target) = options.target
         && !graph.targets().keys().any(|id| id.as_str() == target)
     {
-        return Err("verify selected an unknown target".into());
+        return Err(AcquisitionError::UnknownTarget.into());
     }
     let (scope, _) = crate::prepare_development_scope(session.finalized(), options.selection)?;
     let profiles = local_acquisition_profiles(scope.selection())?;
@@ -213,6 +213,13 @@ pub struct VerificationExecution {
     pub cancelled: bool,
 }
 
+impl VerificationExecution {
+    /// Keeps committed originals discoverable if a response fails after acquisition.
+    pub fn preserve_publications(&self, cause: Box<dyn Error>) -> Box<dyn Error> {
+        VerificationBatchError::after_publication(&self.publications, cause)
+    }
+}
+
 /// A result was durably published but its exact terminal receipt needs retry.
 #[derive(Debug)]
 pub struct VerificationReceiptPending {
@@ -226,6 +233,12 @@ pub struct VerificationReceiptPending {
 }
 
 impl VerificationReceiptPending {
+    /// The exact original already committed before the receipt write failed.
+    #[must_use]
+    pub const fn evidence_digest(&self) -> Sha256Digest {
+        self.digest
+    }
+
     /// Retries the exact idempotent terminal write without rerunning the worker.
     /// The journal checks the intent and revalidates the installed original.
     pub fn retry(&self) -> Result<(), Box<dyn Error>> {
@@ -253,6 +266,74 @@ impl Display for VerificationReceiptPending {
 }
 
 impl Error for VerificationReceiptPending {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+/// An admitted worker finished without a successful execution outcome.
+#[derive(Debug)]
+pub struct VerificationWorkerError {
+    runner: eqm_domain::RunnerId,
+    outcome: eqm_runner::ExecutionOutcome,
+}
+
+impl VerificationWorkerError {
+    /// The terminal outcome reported by the execution backend.
+    #[must_use]
+    pub const fn outcome(&self) -> eqm_runner::ExecutionOutcome {
+        self.outcome
+    }
+}
+
+impl Display for VerificationWorkerError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "runner `{}` failed with {:?}",
+            self.runner, self.outcome
+        )
+    }
+}
+
+impl Error for VerificationWorkerError {}
+
+/// A verification batch failed after one or more originals were published.
+#[derive(Debug)]
+pub struct VerificationBatchError {
+    committed: Vec<Sha256Digest>,
+    cause: Box<dyn Error>,
+}
+
+impl VerificationBatchError {
+    fn after_publication(
+        publications: &[VerificationPublication],
+        cause: Box<dyn Error>,
+    ) -> Box<dyn Error> {
+        if publications.is_empty() {
+            return cause;
+        }
+        Self {
+            committed: publications.iter().map(|result| result.digest).collect(),
+            cause,
+        }
+        .into()
+    }
+
+    /// Originals published by this batch before it failed.
+    #[must_use]
+    pub fn committed_evidence(&self) -> &[Sha256Digest] {
+        &self.committed
+    }
+}
+
+impl Display for VerificationBatchError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        self.cause.fmt(formatter)
+    }
+}
+
+impl Error for VerificationBatchError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.cause.as_ref())
     }
@@ -290,7 +371,7 @@ pub fn execute_verification_plan(
     }
     let host = host.ok_or(HostExecutionError::MissingAuthority)?;
     if offline {
-        return Err("offline runner execution requires a network-enforced backend".into());
+        return Err(AcquisitionError::OfflineUnavailable.into());
     }
     let candidate = prepare_preview(session, plan, context_digest, offline)?;
     let mut admitted = Vec::with_capacity(plan.len());
@@ -474,9 +555,11 @@ pub fn execute_verification_plan(
                                 }
                                 _ => AcquisitionTerminal::Failed,
                             };
-                            return Err(
-                                format!("runner `{runner_id}` failed with {outcome:?}").into()
-                            );
+                            return Err(VerificationWorkerError {
+                                runner: runner_id.clone(),
+                                outcome,
+                            }
+                            .into());
                         }
                     }
                     if cancellation.is_cancelled() {
@@ -603,8 +686,12 @@ pub fn execute_verification_plan(
         invocations.values().filter(|run| !entered.contains(*run)),
         |run| journal(run, AcquisitionEvent::Terminal(not_run)),
     );
-    batch_result?;
-    cleanup?;
+    if let Err(cause) = batch_result.and(cleanup) {
+        return Err(VerificationBatchError::after_publication(
+            &publications,
+            cause,
+        ));
+    }
     Ok(VerificationExecution {
         publications,
         cancelled: cancellation.is_cancelled(),

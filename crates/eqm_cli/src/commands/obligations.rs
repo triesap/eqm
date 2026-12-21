@@ -201,7 +201,7 @@ fn option_value<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
     parsed.command.options.get(name)?.first()?.as_deref()
 }
 
-fn load_error_code(error: &eqm_manifest::LoadError) -> ObligationQueryErrorCode {
+pub(crate) fn load_error_code(error: &eqm_manifest::LoadError) -> ObligationQueryErrorCode {
     use eqm_manifest::{ConfigError, DiscoveryError, LoadError, LockError, ValidationErrorKind};
     match error {
         LoadError::Config(
