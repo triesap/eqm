@@ -118,6 +118,21 @@ impl Display for StructurePreparationError {
 
 impl Error for StructurePreparationError {}
 
+impl StructurePreparationError {
+    /// Public diagnostic category for a complete structural inspection failure.
+    #[must_use]
+    pub const fn failure_code(&self) -> eqm_protocol::CommandFailureCode {
+        use eqm_protocol::CommandFailureCode;
+        match self {
+            Self::LimitExceeded => CommandFailureCode::ResourceLimit,
+            Self::MissingOwnership(_) => CommandFailureCode::InternalFailure,
+            Self::RootUnavailable | Self::Inspection(_) | Self::Changed(_) => {
+                CommandFailureCode::UnavailableWorkspace
+            }
+        }
+    }
+}
+
 /// Complete observations/reports prepared from one immutable session graph.
 /// There is no deserialization or public constructor granting this boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]

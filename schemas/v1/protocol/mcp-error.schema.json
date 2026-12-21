@@ -1,0 +1,246 @@
+{
+  "$defs": {
+    "CommandFailureCode": {
+      "enum": [
+        "invalid_request",
+        "invalid_authority",
+        "unavailable_workspace",
+        "unavailable_capability",
+        "acquisition_failed",
+        "malformed_evidence",
+        "verification_rejected",
+        "resource_limit",
+        "storage_failure",
+        "cancelled",
+        "output_failed",
+        "internal_failure"
+      ],
+      "type": "string"
+    },
+    "CommandIdentity": {
+      "description": "Closed command identity used by result envelopes and discriminated results.",
+      "oneOf": [
+        {
+          "const": "init",
+          "description": "Initialize a workspace.",
+          "type": "string"
+        },
+        {
+          "const": "new",
+          "description": "Create an authority document.",
+          "type": "string"
+        },
+        {
+          "const": "fmt",
+          "description": "Format authored manifests.",
+          "type": "string"
+        },
+        {
+          "const": "validate",
+          "description": "Validate and finalize the graph.",
+          "type": "string"
+        },
+        {
+          "const": "check",
+          "description": "Evaluate policy without execution.",
+          "type": "string"
+        },
+        {
+          "const": "show",
+          "description": "Show an entity.",
+          "type": "string"
+        },
+        {
+          "const": "locate",
+          "description": "Locate implementation declarations.",
+          "type": "string"
+        },
+        {
+          "const": "context",
+          "description": "Produce bounded unit context.",
+          "type": "string"
+        },
+        {
+          "const": "matrix",
+          "description": "Produce a matrix view.",
+          "type": "string"
+        },
+        {
+          "const": "obligations",
+          "description": "List obligations.",
+          "type": "string"
+        },
+        {
+          "const": "diff",
+          "description": "Compare semantic graphs.",
+          "type": "string"
+        },
+        {
+          "const": "affected",
+          "description": "Compute affected authority.",
+          "type": "string"
+        },
+        {
+          "const": "discover",
+          "description": "Invoke an inventory adapter.",
+          "type": "string"
+        },
+        {
+          "const": "reconcile",
+          "description": "Reconcile intended and observed facts.",
+          "type": "string"
+        },
+        {
+          "const": "verify",
+          "description": "Execute approved evidence runners.",
+          "type": "string"
+        },
+        {
+          "const": "attest",
+          "description": "Produce an attestation.",
+          "type": "string"
+        },
+        {
+          "const": "release_check",
+          "description": "Evaluate an exact release.",
+          "type": "string"
+        },
+        {
+          "const": "explain",
+          "description": "Explain a diagnostic.",
+          "type": "string"
+        },
+        {
+          "const": "doctor",
+          "description": "Run non-executing health checks.",
+          "type": "string"
+        },
+        {
+          "const": "lock_update",
+          "description": "Update immutable lock entries.",
+          "type": "string"
+        },
+        {
+          "const": "mcp_serve",
+          "description": "Serve the MCP stdio adapter.",
+          "type": "string"
+        }
+      ]
+    },
+    "McpFailureDataDto": {
+      "additionalProperties": false,
+      "description": "Failure details shared with the command diagnostics.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/CommandFailureCode",
+          "description": "Stable EQM command failure code."
+        },
+        "command": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Command corresponding to the resource or tool, when known."
+        },
+        "source": {
+          "description": "Validated repository-relative source, when available.",
+          "maxLength": 1024,
+          "pattern": "^(?!.*(?:/[^/]*){128})(?!^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\.|/|$))(?!.*/(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\.|/|$))(?:[^/\\\\\\x00-\\x1f\\x7f:*?\"<>| .]|[^/\\\\\\x00-\\x1f\\x7f:*?\"<>|]+[^/\\\\\\x00-\\x1f\\x7f:*?\"<>| .])(?:/(?:[^/\\\\\\x00-\\x1f\\x7f:*?\"<>| .]|[^/\\\\\\x00-\\x1f\\x7f:*?\"<>|]+[^/\\\\\\x00-\\x1f\\x7f:*?\"<>| .]))*$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace_digest": {
+          "description": "Exact captured workspace identity.",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "McpJsonRpcVersion": {
+      "description": "Exact JSON-RPC wire version used by MCP.",
+      "oneOf": [
+        {
+          "const": "2.0",
+          "description": "JSON-RPC 2.0.",
+          "type": "string"
+        }
+      ]
+    },
+    "McpResponseErrorDto": {
+      "additionalProperties": false,
+      "description": "The JSON-RPC error object.",
+      "properties": {
+        "code": {
+          "description": "JSON-RPC error code.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "data": {
+          "$ref": "#/$defs/McpFailureDataDto",
+          "description": "EQM's stable failure classification and available request context."
+        },
+        "message": {
+          "description": "Brief safe description of the failure.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/mcp-error.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A JSON-RPC failure response with safe EQM diagnostic data.",
+  "properties": {
+    "error": {
+      "$ref": "#/$defs/McpResponseErrorDto",
+      "description": "Transport error and corresponding diagnostic."
+    },
+    "id": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "description": "MCP also admits at most 128 UTF-8 bytes in a string request ID.",
+          "maxLength": 128,
+          "type": "string",
+          "x-eqm-maxUtf8Bytes": 128
+        }
+      ],
+      "description": "Validated request ID or null when the request ID was unavailable."
+    },
+    "jsonrpc": {
+      "$ref": "#/$defs/McpJsonRpcVersion",
+      "description": "JSON-RPC envelope version."
+    }
+  },
+  "required": [
+    "jsonrpc",
+    "id",
+    "error"
+  ],
+  "title": "McpErrorResponseDto",
+  "type": "object"
+}

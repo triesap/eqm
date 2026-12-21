@@ -1,14 +1,18 @@
 //! Current-version line-framed JSON-RPC MCP stdio server.
 
 use crate::resources::ResourceCatalog;
-use crate::tools::{call_read_tool_cancellable, call_verify_tool, validate_verify_input};
+use crate::tools::{
+    call_read_tool_cancellable, call_verify_tool, parse_tool, validate_verify_input,
+};
 use crate::{
-    McpReadToolHandler, McpResourceUri, PreparedMcpSession, ResourceTrust, list_resources,
-    read_resource, read_tool_schemas, verify_tool_schema,
+    McpReadToolHandler, McpResourceError, McpResourceUri, McpToolError, PreparedMcpSession,
+    ResourceTrust, list_resources, read_resource, read_tool_schemas, verify_tool_schema,
 };
 use eqm_domain::Sha256Digest;
 use eqm_protocol::{
-    BoundedJsonError, MAX_REPORT_JSON_BYTES, parse_strict_limited, to_bounded_json,
+    BoundedJsonError, CommandFailureCode, CommandIdentity, MAX_REPORT_JSON_BYTES, MCP_MAX_ID_BYTES,
+    McpErrorResponseDto, McpFailureDataDto, McpJsonRpcVersion, McpResponseErrorDto,
+    parse_strict_limited, to_bounded_json,
 };
 use eqm_runner::CancellationToken;
 use serde_json::{Map, Value, json};
@@ -19,9 +23,8 @@ use std::io::{BufRead, Write};
 /// The sole supported v1 MCP protocol revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ID_BYTES: usize = 128;
 // A control character in a string ID can occupy six serialized bytes.
-const MIN_RESPONSE_BYTES: usize = MAX_ID_BYTES * 6 + 256;
+const MIN_RESPONSE_BYTES: usize = MCP_MAX_ID_BYTES * 6 + 512;
 
 #[derive(Clone, Copy)]
 struct ResponseBudget(usize);
@@ -227,7 +230,10 @@ fn dispatch(
         return Err(error(Value::Null, -32000, "session canceled"));
     }
     if object.get("id").is_some_and(|value| {
-        !(value.is_number() || value.as_str().is_some_and(|id| id.len() <= MAX_ID_BYTES))
+        !(value.is_number()
+            || value
+                .as_str()
+                .is_some_and(|id| id.len() <= MCP_MAX_ID_BYTES))
     }) {
         return Err(error(Value::Null, -32600, "invalid JSON-RPC request ID"));
     }
@@ -285,7 +291,7 @@ fn dispatch(
                 .parse()
                 .map_err(|_| error(id.clone(), -32602, "invalid resource URI"))?;
             let resource = read_resource(session, &uri)
-                .map_err(|_| error(id.clone(), -32602, "resource unavailable"))?;
+                .map_err(|cause| resource_error(session, id.clone(), &uri, cause))?;
             let trust = match resource.trust {
                 ResourceTrust::TrustedAuthority => "eqm_authority",
                 ResourceTrust::Mixed => "mixed_with_untrusted_product_data",
@@ -330,14 +336,30 @@ fn dispatch(
                 if id.is_null() {
                     return Err(error(id, -32601, "tool not available"));
                 }
-                let audit = transport
-                    .verification_audit
-                    .as_deref_mut()
-                    .ok_or_else(|| error(id.clone(), -32601, "tool not available"))?;
-                validate_verify_input(&arguments)
-                    .map_err(|_| error(id.clone(), -32602, "tool call rejected"))?;
-                write_audit(session, audit, &arguments, "admitted")
-                    .map_err(|_| error(id.clone(), -32603, "audit unavailable"))?;
+                let audit = transport.verification_audit.as_deref_mut().ok_or_else(|| {
+                    command_error(
+                        session,
+                        id.clone(),
+                        Some(CommandIdentity::Verify),
+                        CommandFailureCode::InvalidAuthority,
+                        None,
+                        -32601,
+                    )
+                })?;
+                validate_verify_input(&arguments).map_err(|cause| {
+                    tool_error(session, id.clone(), Some(CommandIdentity::Verify), cause)
+                })?;
+                let audit_failure = |_| {
+                    command_error(
+                        session,
+                        id.clone(),
+                        Some(CommandIdentity::Verify),
+                        CommandFailureCode::StorageFailure,
+                        None,
+                        -32603,
+                    )
+                };
+                write_audit(session, audit, &arguments, "admitted").map_err(audit_failure)?;
                 let result = call_verify_tool(handler, &arguments, &transport.cancellation);
                 write_audit(
                     session,
@@ -351,11 +373,16 @@ fn dispatch(
                         "rejected"
                     },
                 )
-                .map_err(|_| error(id.clone(), -32603, "audit unavailable"))?;
-                result.map_err(|_| error(id.clone(), -32602, "tool call rejected"))?
+                .map_err(audit_failure)?;
+                result.map_err(|cause| {
+                    tool_error(session, id.clone(), Some(CommandIdentity::Verify), cause)
+                })?
             } else {
                 call_read_tool_cancellable(handler, name, &arguments, &transport.cancellation)
-                    .map_err(|_| error(id.clone(), -32602, "tool call rejected"))?
+                    .map_err(|cause| {
+                        let command = parse_tool(name).ok().map(crate::ReadTool::command);
+                        tool_error(session, id.clone(), command, cause)
+                    })?
             };
             Ok(success(
                 id,
@@ -423,7 +450,122 @@ fn success(id: Value, result: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 fn error(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+    let failure = match code {
+        -32001 => CommandFailureCode::ResourceLimit,
+        -32000 => CommandFailureCode::Cancelled,
+        -32002 => CommandFailureCode::UnavailableCapability,
+        -32603 => CommandFailureCode::InternalFailure,
+        _ => CommandFailureCode::InvalidRequest,
+    };
+    error_with_data(
+        id,
+        code,
+        message,
+        McpFailureDataDto {
+            code: failure,
+            command: None,
+            workspace_digest: None,
+            source: None,
+        },
+    )
+}
+
+fn error_with_data(id: Value, code: i64, message: &str, data: McpFailureDataDto) -> Value {
+    json!(McpErrorResponseDto {
+        jsonrpc: McpJsonRpcVersion::V2,
+        id,
+        error: McpResponseErrorDto {
+            code,
+            message: message.into(),
+            data
+        },
+    })
+}
+
+fn command_error(
+    session: &PreparedMcpSession<'_>,
+    id: Value,
+    command: Option<CommandIdentity>,
+    failure: CommandFailureCode,
+    source: Option<String>,
+    code: i64,
+) -> Value {
+    error_with_data(
+        id,
+        code,
+        failure.safe_message(),
+        McpFailureDataDto {
+            code: failure,
+            command,
+            workspace_digest: Some(session.workspace_digest().to_string()),
+            source,
+        },
+    )
+}
+
+fn tool_error(
+    session: &PreparedMcpSession<'_>,
+    id: Value,
+    command: Option<CommandIdentity>,
+    cause: McpToolError,
+) -> Value {
+    let (failure, source, code) = match cause {
+        McpToolError::UnknownTool => (CommandFailureCode::InvalidRequest, None, -32601),
+        McpToolError::InvalidInput => (CommandFailureCode::InvalidRequest, None, -32602),
+        McpToolError::Cancelled => (CommandFailureCode::Cancelled, None, -32000),
+        McpToolError::Invocation => (CommandFailureCode::UnavailableCapability, None, -32002),
+        McpToolError::InvalidResult => (CommandFailureCode::InternalFailure, None, -32603),
+        McpToolError::Command { code, source } => (
+            code,
+            source.map(|path| path.to_string()),
+            operation_error_code(code),
+        ),
+    };
+    command_error(session, id, command, failure, source, code)
+}
+
+fn resource_error(
+    session: &PreparedMcpSession<'_>,
+    id: Value,
+    uri: &McpResourceUri,
+    cause: McpResourceError,
+) -> Value {
+    let command = match uri {
+        McpResourceUri::Workspace => CommandIdentity::Validate,
+        McpResourceUri::Unit(_) => CommandIdentity::Show,
+        McpResourceUri::Context(_) => CommandIdentity::Context,
+        McpResourceUri::Findings => CommandIdentity::Check,
+    };
+    let failure = match cause {
+        McpResourceError::InvalidUri | McpResourceError::NotFound => {
+            CommandFailureCode::InvalidRequest
+        }
+        McpResourceError::DecisionUnavailable(code) => code,
+        McpResourceError::Limit => CommandFailureCode::ResourceLimit,
+        McpResourceError::Protocol => CommandFailureCode::InternalFailure,
+    };
+    command_error(
+        session,
+        id,
+        Some(command),
+        failure,
+        None,
+        operation_error_code(failure),
+    )
+}
+
+fn operation_error_code(code: CommandFailureCode) -> i64 {
+    match code {
+        CommandFailureCode::InvalidRequest => -32602,
+        CommandFailureCode::Cancelled => -32000,
+        CommandFailureCode::ResourceLimit => -32001,
+        CommandFailureCode::UnavailableCapability | CommandFailureCode::UnavailableWorkspace => {
+            -32002
+        }
+        CommandFailureCode::InvalidAuthority => -32003,
+        CommandFailureCode::StorageFailure => -32004,
+        _ => -32603,
+    }
 }
 
 fn write_response(
@@ -567,7 +709,7 @@ mod tests {
             Err(McpServerError::InvalidBudget)
         ));
         let budget = ResponseBudget::new(MIN_RESPONSE_BYTES)?;
-        let id = json!("\u{0001}".repeat(MAX_ID_BYTES));
+        let id = json!("\u{0001}".repeat(MCP_MAX_ID_BYTES));
         let bounded = success(id.clone(), json!({"result":"x".repeat(MIN_RESPONSE_BYTES)}));
         let mut bytes = Vec::new();
         let cancellation = CancellationToken::default();

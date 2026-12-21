@@ -4,28 +4,61 @@ use eqm_engine::{Obligation, ObligationDerivation, ScopeSubject};
 use eqm_protocol::{FacetStatusDto, ObligationDto, ProfileValueDto};
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+/// A requested presentation filter cannot select a development view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DevelopmentQueryInputError {
+    /// The unit is absent from the selected workspace.
+    UnknownUnit(String),
+    /// The target is absent from the selected workspace.
+    UnknownTarget(String),
+    /// The requested unit has no evaluated policy coordinates.
+    OutsideScope,
+    /// The check filters show no policy coordinates.
+    NoPolicyCoordinates,
+}
+
+impl Display for DevelopmentQueryInputError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownUnit(unit) => write!(formatter, "selected an unknown unit `{unit}`"),
+            Self::UnknownTarget(target) => {
+                write!(formatter, "selected an unknown target `{target}`")
+            }
+            Self::OutsideScope => {
+                formatter.write_str("context unit did not resolve to selected scope")
+            }
+            Self::NoPolicyCoordinates => {
+                formatter.write_str("check selected no policy coordinates")
+            }
+        }
+    }
+}
+
+impl Error for DevelopmentQueryInputError {}
 
 /// Resolves inspection filters against the already prepared graph.
 pub fn validate_scope_filters<'a>(
     graph: &eqm_domain::WorkspaceGraph,
     units: impl IntoIterator<Item = &'a str>,
     targets: impl IntoIterator<Item = &'a str>,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), DevelopmentQueryInputError> {
     for unit in units {
         let known = graph.capabilities().keys().any(|id| id.as_str() == unit)
             || graph.journeys().keys().any(|id| id.as_str() == unit)
             || graph.surfaces().keys().any(|id| id.as_str() == unit)
             || graph.fragments().keys().any(|(id, _)| id.as_str() == unit);
         if !known {
-            return Err(format!("selected an unknown unit `{unit}`").into());
+            return Err(DevelopmentQueryInputError::UnknownUnit(unit.into()));
         }
     }
     for target in targets {
-        if !graph
-            .targets()
-            .contains_key(&target.parse::<eqm_domain::TargetId>()?)
+        if !target
+            .parse::<eqm_domain::TargetId>()
+            .is_ok_and(|id| graph.targets().contains_key(&id))
         {
-            return Err(format!("selected an unknown target `{target}`").into());
+            return Err(DevelopmentQueryInputError::UnknownTarget(target.into()));
         }
     }
     Ok(())

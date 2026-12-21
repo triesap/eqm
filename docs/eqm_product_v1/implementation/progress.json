@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S163",
+ "next_step": "S164",
  "implementation": "in_progress",
- "local_verification": "S162 accepted. Native macOS arm64 MCP frame and response budgets, generation-bound pages and lifecycle, standard gate and independent review passed. 162 numbered steps accepted.",
+ "local_verification": "S163 accepted. Native macOS arm64 structured MCP errors passed schema validation, shared CLI diagnostic parity, standard qualification and independent review. 163 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3070,7 +3070,7 @@
   {
    "id": "S162",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "7b310db5fbf51a66ae8468293f54b1768f25ca10",
    "report": "implementation/reports/S162.md",
    "verification": ["MCP enforces complete frame and response budgets with bounded errors and one synchronous stdio request", "resource listing continues only within the held generation and shutdown or cancellation leaves unread requests undispatched", "native MCP and CLI owning and full standard, package structure and independent source and evidence review passed"],
    "baseline_exceptions": [],
@@ -3078,11 +3078,12 @@
   },
   {
    "id": "S163",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S163.md",
+   "verification": ["actual MCP errors retain exact request identity and bounded shared diagnostic data while excluding raw product text and absolute paths", "generated schema validates query, authority, resource and unavailable snapshot errors with CLI diagnostic parity", "native protocol and MCP owning and full standard, package structure and independent source and evidence review passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S164",
@@ -3792,7 +3793,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S162 accepted. S163 pending.",
+ "planning_status": "DEV-037 product scope approved. S163 accepted. S164 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3917,10 +3918,10 @@
    "first_step": "S158",
    "last_step": "S164",
    "status": "in_progress",
-   "completed_steps": 5,
+   "completed_steps": 6,
    "total_steps": 7,
-   "accepted_steps": 5,
-   "next_step": "S163"
+   "accepted_steps": 6,
+   "next_step": "S164"
   },
   {
    "id": "EQM-P12",
@@ -4169,7 +4170,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S163",
+ "next_checkpoint": "S164",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5273,7 +5274,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S163",
+ "first_unfinished_original_step": "S164",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

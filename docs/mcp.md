@@ -65,6 +65,19 @@ Clients can display exact selectors, targets, pins, argv, environment, limits,
 and destinations to the authority holder. Apply the consuming system's
 retention policy before persisting payloads that contain product context.
 
+## Error replies
+
+Errors retain the valid JSON-RPC request ID. Inspect `error.data.code` for the
+same stable failure categories used in CLI diagnostics. Errors from a known
+tool or resource can also include its command, the captured workspace digest,
+and a validated repository-relative source. Requests with an invalid ID use
+`null`. The message and diagnostic fields omit raw product text and local
+absolute paths. The error envelope is defined by
+`schemas/v1/protocol/mcp-error.schema.json`.
+The schema annotates the additional 128-byte UTF-8 ceiling on a string ID.
+JSON Schema's `maxLength` measures characters. The transport and decoder
+enforce the byte ceiling.
+
 Protocol DTO schemas are committed under `schemas/v1/protocol/`. Clients should
 validate exact current fields and reject unknown protocol versions instead of
 guessing compatibility.

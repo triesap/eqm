@@ -1,20 +1,20 @@
 //! CLI-owned handler for thin MCP read-tool delegation.
 
-use crate::cli::{GlobalOptions, ParsedCli};
+use crate::cli::{CommandName, GlobalOptions, ParsedCli};
 use crate::commands;
 use crate::commands::{affected::git_changed_paths, diff};
 use crate::session::{PreparedSession, SessionRequest};
 use eqm_application::acquisition::{VerificationScope, prepare_verification_plan};
 use eqm_application::evaluation::local_acquisition_profiles;
 use eqm_application::query::{
-    CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE, DevelopmentContextRequest,
-    diagnostic_explanation, parse_matrix_kind, scope_diagnostics,
+    CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE, DevelopmentContextRequest, parse_matrix_kind,
+    scope_diagnostics,
 };
 use eqm_domain::{Diagnostic, RepoPath, SchemaVersion};
 use eqm_mcp::{McpReadToolHandler, McpToolError, PreparedMcpSession, ReadTool};
 use eqm_protocol::{
-    CommandIdentity, CommandResultDto, DiagnosticDto, EvaluationModeDto, InvocationContextDto,
-    ReportEnvelope,
+    CommandFailureCode, CommandIdentity, CommandResultDto, DiagnosticDto, EvaluationModeDto,
+    InvocationContextDto, ReportEnvelope,
 };
 use eqm_runner::CancellationToken;
 use serde::Serialize;
@@ -29,7 +29,7 @@ pub struct CliReadToolHandler<'a, 'workspace> {
     start: &'a Path,
     snapshot: &'a PreparedMcpSession<'workspace>,
     request: &'a SessionRequest,
-    affected_baseline: Option<PreparedAffectedBaseline>,
+    affected_baseline: Option<Result<PreparedAffectedBaseline, McpToolError>>,
 }
 
 struct PreparedAffectedBaseline {
@@ -46,7 +46,7 @@ fn prepare_affected_baseline(
         .baseline
         .as_deref()
         .filter(|identity| diff::is_full_object_id(identity))
-        .ok_or("no pinned historical baseline was selected at startup")?;
+        .ok_or_else(|| crate::cli::usage("affected baseline requires a full startup commit ID"))?;
     let repository = snapshot.repository_root();
     let changed_paths = git_changed_paths(repository, commit)?;
     let workspace = diff::prepare_commit(
@@ -72,7 +72,10 @@ impl<'a, 'workspace> CliReadToolHandler<'a, 'workspace> {
             start,
             snapshot,
             request,
-            affected_baseline: prepare_affected_baseline(snapshot, request).ok(),
+            affected_baseline: request.global.baseline.as_ref().map(|_| {
+                prepare_affected_baseline(snapshot, request)
+                    .map_err(|error| query_failure(CommandName::Affected, error.as_ref()))
+            }),
         }
     }
 
@@ -106,7 +109,7 @@ impl<'a, 'workspace> CliReadToolHandler<'a, 'workspace> {
         Ok(serde_json::from_slice(&envelope.to_json()?)?)
     }
 
-    fn affected(&self, identity: &str, paths: BTreeSet<String>) -> Result<Value, Box<dyn Error>> {
+    fn affected(&self, identity: &str, paths: BTreeSet<String>) -> Result<Value, McpToolError> {
         if self
             .request
             .global
@@ -114,29 +117,33 @@ impl<'a, 'workspace> CliReadToolHandler<'a, 'workspace> {
             .as_deref()
             .is_some_and(|baseline| baseline != identity)
         {
-            return Err("affected baseline differs from the startup selection".into());
+            return Err(safe_failure(CommandFailureCode::InvalidAuthority));
         }
         let paths = paths
             .into_iter()
             .map(|path| RepoPath::new(&path).map(|path| path.to_string()))
-            .collect::<Result<BTreeSet<_>, _>>()?;
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(|_| McpToolError::InvalidInput)?;
         let root = self.snapshot.repository_root();
-        let decision = self.snapshot.decision().map_err(ToString::to_string)?;
+        let decision = self
+            .snapshot
+            .decision()
+            .map_err(|error| safe_failure(error.failure_code()))?;
         let (baseline, paths) = if identity == self.snapshot.workspace_digest().to_string()
             || Path::new(identity) == root
             || Path::new(identity) == self.start
         {
             if paths.is_empty() {
-                return Err(
-                    "affected paths are required for the current workspace baseline".into(),
-                );
+                return Err(McpToolError::InvalidInput);
             }
             (self.snapshot.workspace(), paths)
         } else {
             let captured = self
                 .affected_baseline
                 .as_ref()
-                .ok_or("the historical baseline was not prepared at startup")?;
+                .ok_or_else(|| safe_failure(CommandFailureCode::InvalidAuthority))?
+                .as_ref()
+                .map_err(Clone::clone)?;
             let paths = if paths.is_empty() {
                 captured.changed_paths.clone()
             } else {
@@ -144,12 +151,29 @@ impl<'a, 'workspace> CliReadToolHandler<'a, 'workspace> {
             };
             (&captured.workspace, paths)
         };
-        let result = decision.affected_view(baseline, paths)?;
+        let failure = |error: Box<dyn Error>| query_failure(CommandName::Affected, error.as_ref());
+        let result = decision.affected_view(baseline, paths).map_err(failure)?;
         self.report(
             CommandIdentity::Affected,
             Some(result),
-            &scope_diagnostics(decision.scope().derivation())?,
+            &scope_diagnostics(decision.scope().derivation()).map_err(failure)?,
         )
+        .map_err(failure)
+    }
+}
+
+fn safe_failure(code: CommandFailureCode) -> McpToolError {
+    McpToolError::Command { code, source: None }
+}
+
+fn query_failure(command: CommandName, error: &(dyn Error + 'static)) -> McpToolError {
+    let report = crate::failure::execution_failure(command, error);
+    McpToolError::Command {
+        code: report.error.code,
+        source: report
+            .error
+            .source
+            .and_then(|path| RepoPath::new(path).ok()),
     }
 }
 
@@ -186,7 +210,7 @@ impl McpReadToolHandler for CliReadToolHandler<'_, '_> {
         let decision = || {
             self.snapshot
                 .decision()
-                .map_err(|_| McpToolError::Invocation)
+                .map_err(|error| safe_failure(error.failure_code()))
         };
         match tool {
             ReadTool::Context => {
@@ -200,39 +224,36 @@ impl McpReadToolHandler for CliReadToolHandler<'_, '_> {
                         version: SchemaVersion::V1,
                         include_authority_only: false,
                     })
-                    .map_err(|_| McpToolError::Invocation)?;
-                serde_json::from_slice(&bytes).map_err(|_| McpToolError::Invocation)
+                    .map_err(|error| query_failure(CommandName::Context, error.as_ref()))?;
+                serde_json::from_slice(&bytes).map_err(|_| McpToolError::InvalidResult)
             }
             ReadTool::Matrix => {
                 let kind =
                     parse_matrix_kind(require("kind")?).map_err(|_| McpToolError::InvalidInput)?;
                 let view = decision()?
                     .matrix_view(kind, field("unit"), field("target"))
-                    .map_err(|_| McpToolError::Invocation)?;
+                    .map_err(|error| query_failure(CommandName::Matrix, error.as_ref()))?;
                 self.report(
                     CommandIdentity::Matrix,
                     Some(view.result),
                     &view.diagnostics,
                 )
-                .map_err(|_| McpToolError::Invocation)
+                .map_err(|error| query_failure(CommandName::Matrix, error.as_ref()))
             }
-            ReadTool::Affected => self
-                .affected(require("baseline")?, strings("paths")?)
-                .map_err(|_| McpToolError::Invocation),
+            ReadTool::Affected => self.affected(require("baseline")?, strings("paths")?),
             ReadTool::Check => {
                 let view = decision()?
                     .findings_for(&strings("units")?, &strings("targets")?)
-                    .map_err(|_| McpToolError::Invocation)?;
+                    .map_err(|error| query_failure(CommandName::Check, error.as_ref()))?;
                 self.report(CommandIdentity::Check, Some(view.result), &view.diagnostics)
-                    .map_err(|_| McpToolError::Invocation)
+                    .map_err(|error| query_failure(CommandName::Check, error.as_ref()))
             }
-            ReadTool::Explain => self
-                .report(
-                    CommandIdentity::Explain,
-                    diagnostic_explanation(require("code")?),
-                    &[],
-                )
-                .map_err(|_| McpToolError::Invocation),
+            ReadTool::Explain => {
+                let result = commands::explain::require_diagnostic_explanation(require("code")?)
+                    .map_err(|error| query_failure(CommandName::Explain, &error))?;
+                self.report(CommandIdentity::Explain, Some(result), &[])
+                    .map_err(|error| query_failure(CommandName::Explain, error.as_ref()))
+            }
         }
     }
 
@@ -255,7 +276,7 @@ impl McpReadToolHandler for CliReadToolHandler<'_, '_> {
             &options.profiles,
             &options.scenarios,
         )
-        .map_err(|_| McpToolError::Invocation)?;
+        .map_err(|error| query_failure(CommandName::Verify, error.as_ref()))?;
         let plan = prepare_verification_plan(
             workspace,
             &VerificationScope {
@@ -265,10 +286,10 @@ impl McpReadToolHandler for CliReadToolHandler<'_, '_> {
                 offline: options.offline,
             },
         )
-        .map_err(|_| McpToolError::Invocation)?;
+        .map_err(|error| query_failure(CommandName::Verify, error.as_ref()))?;
         commands::verify::render_preview(workspace, &plan, &options, cancellation)
             .map(|execution| execution.payload.json)
-            .map_err(|_| McpToolError::Invocation)
+            .map_err(|error| query_failure(CommandName::Verify, error.as_ref()))
     }
 }
 
@@ -366,7 +387,7 @@ fn open_audit(_: &Path, _: &str) -> Result<std::fs::File, Box<dyn std::error::Er
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{CommandName, ParseOutcome, parse};
+    use crate::cli::{ParseOutcome, parse};
     use crate::session::{SessionRequest, prepare};
     use eqm_application::query::{DevelopmentDecisionError, prepare_development_decision};
     use eqm_mcp::{
@@ -589,7 +610,7 @@ target = "android"
             ] {
                 assert!(matches!(
                     read_resource(session, &resource),
-                    Err(McpResourceError::DecisionUnavailable)
+                    Err(McpResourceError::DecisionUnavailable(_))
                 ));
             }
         }
@@ -704,7 +725,10 @@ target = "android"
         let unpinned = CliReadToolHandler::new(root, &mcp, &unpinned_request);
         assert!(matches!(
             call_read_tool(&unpinned, "eqm_affected", &input),
-            Err(McpToolError::Invocation)
+            Err(McpToolError::Command {
+                code: CommandFailureCode::InvalidAuthority,
+                ..
+            })
         ));
         let before = tool(&input)?;
         assert_eq!(
@@ -743,6 +767,28 @@ target = "android"
             changed_archive.downcast_ref::<eqm_application::source::SourceProvenanceError>(),
             Some(&eqm_application::source::SourceProvenanceError::GitArchiveMismatch)
         );
+        let rejected_handler = CliReadToolHandler::new(root, &mcp, &request);
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":eqm_mcp::MCP_PROTOCOL_VERSION}});
+        let affected = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eqm_affected","arguments":input}});
+        let mut output = Vec::new();
+        eqm_mcp::serve(
+            &mcp,
+            &rejected_handler,
+            Cursor::new(format!("{init}\n{affected}\n")),
+            &mut output,
+            false,
+            None,
+        )?;
+        let text = String::from_utf8(output)?;
+        assert!(!text.contains(root.to_str().ok_or("fixture root")?));
+        assert!(!text.contains("materialized baseline"));
+        let error: Value = serde_json::from_str(text.lines().nth(1).ok_or("affected reply")?)?;
+        crate::test_support::schema_validator(eqm_protocol::MCP_ERROR_SCHEMA)?
+            .validate(&error)
+            .map_err(|error| error.to_string())?;
+        let error: eqm_protocol::McpErrorResponseDto = serde_json::from_value(error)?;
+        assert_eq!(error.error.data.code, CommandFailureCode::InvalidAuthority);
+        assert_eq!(error.error.data.command, Some(CommandIdentity::Affected));
         fs::write(root.join("later change.txt"), b"after snapshot")?;
         git(&["add", "."])?;
         commit("new HEAD")?;
@@ -751,13 +797,16 @@ target = "android"
         assert_eq!(tool(&input)?, before);
         assert!(matches!(
             tool(&json!({"baseline":baseline,"paths":["../elsewhere"]})),
-            Err(McpToolError::Invocation)
+            Err(McpToolError::InvalidInput)
         ));
 
         let foreign = crate::test_support::example_repository()?;
         assert!(matches!(
             tool(&json!({"baseline":foreign.path(),"paths":["README.md"]})),
-            Err(McpToolError::Invocation)
+            Err(McpToolError::Command {
+                code: CommandFailureCode::InvalidAuthority,
+                ..
+            })
         ));
         assert!(!root.join(".eqm").exists());
         Ok(())
@@ -991,10 +1040,12 @@ target = "android"
             mcp.workspace_digest().to_string()
         );
         assert_eq!(allowed.len(), 9);
-        assert!(
+        assert_eq!(
             allowed[3..]
                 .iter()
-                .all(|response| response["error"]["code"] == -32602)
+                .map(|response| response["error"]["code"].as_i64())
+                .collect::<Vec<_>>(),
+            [-32602, -32601, -32601, -32601, -32602, -32602].map(Some)
         );
         let audit = String::from_utf8(audit)?
             .lines()
@@ -1168,6 +1219,209 @@ target = "android"
         assert!(!root.join(".eqm").exists());
         assert!(parse(["mcp", "serve", "--transport", "http"]).is_err());
         assert!(parse(["mcp", "http"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_errors_match_shared_command_diagnostics_and_schema() -> Result<(), Box<dyn Error>> {
+        use eqm_protocol::{MCP_ERROR_SCHEMA, McpErrorResponseDto};
+
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        let request = SessionRequest::new(Default::default(), CommandName::McpServe);
+        let workspace = prepare(&request, root)?;
+        let schema = crate::test_support::schema_validator(MCP_ERROR_SCHEMA)?;
+        let declared_schema: Value = serde_json::from_str(include_str!(
+            "../../../../schemas/v1/protocol/mcp-error.schema.json"
+        ))?;
+        assert_eq!(
+            declared_schema["properties"]["id"]["anyOf"][2]["x-eqm-maxUtf8Bytes"],
+            128
+        );
+        let unicode = |length| {
+            json!({
+                "jsonrpc":"2.0","id":"é".repeat(length),
+                "error":{"code":-32602,"message":"invalid request","data":{"code":"invalid_request"}}
+            })
+        };
+        let at_limit = unicode(64);
+        let over_limit = unicode(65);
+        schema
+            .validate(&at_limit)
+            .map_err(|error| error.to_string())?;
+        schema
+            .validate(&over_limit)
+            .map_err(|error| error.to_string())?;
+        assert!(serde_json::from_value::<McpErrorResponseDto>(at_limit).is_ok());
+        assert!(serde_json::from_value::<McpErrorResponseDto>(over_limit).is_err());
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":eqm_mcp::MCP_PROTOCOL_VERSION}});
+        let raw = "/fixture/private-query-canary";
+        let context = |unit| json!({"jsonrpc":"2.0","id":"ctx","method":"tools/call","params":{"name":"eqm_context","arguments":{"unit":unit}}});
+        let findings = json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"eqm://v1/findings"}});
+        let unknown = json!({"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"eqm://v1/unit/fixture.absent"}});
+        let invalid =
+            json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":raw}});
+        let verify = json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"eqm_verify","arguments":{"dry_run":true}}});
+        let run = |request: &SessionRequest, snapshot: &PreparedMcpSession<'_>, calls: &[Value]| {
+            let handler = CliReadToolHandler::new(root, snapshot, request);
+            let frames = std::iter::once(&init)
+                .chain(calls)
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            let mut output = Vec::new();
+            eqm_mcp::serve(
+                snapshot,
+                &handler,
+                Cursor::new(frames),
+                &mut output,
+                false,
+                None,
+            )?;
+            let text = String::from_utf8(output)?;
+            assert!(!text.contains(raw));
+            assert!(!text.contains(root.to_str().ok_or("test root")?));
+            text.lines()
+                .skip(1)
+                .map(|line| {
+                    let value: Value = serde_json::from_str(line)?;
+                    schema.validate(&value).map_err(|error| error.to_string())?;
+                    Ok::<_, Box<dyn Error>>(serde_json::from_value::<McpErrorResponseDto>(value)?)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let cli_failure = |unit, policy: Option<&str>| {
+            let mut arguments = vec!["context", unit];
+            if let Some(policy) = policy {
+                arguments.extend(["--policy", policy]);
+            }
+            let ParseOutcome::Run(parsed) = parse(arguments)? else {
+                return Err("expected CLI context command".into());
+            };
+            let error = commands::context::execute(parsed, root)
+                .err()
+                .ok_or("expected CLI context failure")?;
+            Ok::<_, Box<dyn Error>>(crate::failure::execution_failure(
+                CommandName::Context,
+                error.as_ref(),
+            ))
+        };
+        let mcp = prepare_snapshot(&workspace, &request.global)?;
+        let replies = run(&request, &mcp, &[context(raw), unknown, invalid, verify])?;
+        assert_eq!(replies.len(), 4);
+        let cli = cli_failure(raw, None)?;
+        assert_eq!(replies[0].id, "ctx");
+        assert_eq!(replies[0].error.code, -32602);
+        assert_eq!(replies[0].error.data.code, cli.error.code);
+        assert_eq!(replies[0].error.data.command, Some(cli.command));
+        assert_eq!(replies[0].error.message, cli.error.message);
+        assert_eq!(
+            replies[1].error.data.code,
+            CommandFailureCode::InvalidRequest
+        );
+        assert_eq!(replies[1].error.data.command, Some(CommandIdentity::Show));
+        assert_eq!(
+            replies[2].error.data.code,
+            CommandFailureCode::InvalidRequest
+        );
+        assert_eq!(replies[3].error.code, -32601);
+        assert_eq!(
+            replies[3].error.data.code,
+            CommandFailureCode::InvalidAuthority
+        );
+
+        let explain = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"eqm_explain","arguments":{"code":"EQM-E9999"}}});
+        let check = json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"eqm_check","arguments":{"units":["account.create.signup"]}}});
+        let limited = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"eqm_context","arguments":{"unit":"account.create.signup.identifier","max_bytes":1024}}});
+        let replies = run(&request, &mcp, &[explain, check, limited])?;
+        assert_eq!(replies.len(), 3);
+        for (response, arguments) in replies.iter().zip([
+            vec!["explain", "EQM-E9999"],
+            vec!["check", "--unit", "account.create.signup"],
+            vec![
+                "context",
+                "account.create.signup.identifier",
+                "--max-bytes",
+                "1024",
+            ],
+        ]) {
+            let ParseOutcome::Run(parsed) = parse(arguments)? else {
+                return Err("expected CLI diagnostic command".into());
+            };
+            let command = parsed.command.name;
+            let cause = commands::execute_cancellable(parsed, root, &CancellationToken::default())
+                .err()
+                .ok_or("expected CLI query failure")?;
+            let cli = crate::failure::execution_failure(command, cause.as_ref());
+            assert_eq!(response.error.data.code, cli.error.code);
+            assert_eq!(response.error.data.command, Some(cli.command));
+        }
+        assert_eq!(
+            replies[2].error.data.code,
+            CommandFailureCode::ResourceLimit
+        );
+
+        let structure = eqm_application::StructurePreparationError::LimitExceeded;
+        let wrapped_structure = DevelopmentDecisionError::Structure(structure.clone());
+        assert_eq!(
+            wrapped_structure.failure_code(),
+            CommandFailureCode::ResourceLimit
+        );
+        let cli = crate::failure::execution_failure(CommandName::Check, &structure);
+        assert_eq!(cli.error.code, wrapped_structure.failure_code());
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        {
+            use eqm_application::storage::sqlite::CampaignHistoryError;
+            let cli = crate::failure::execution_failure(
+                CommandName::Check,
+                &CampaignHistoryError::LimitExceeded,
+            );
+            let wrapped =
+                DevelopmentDecisionError::Evidence(Box::new(CampaignHistoryError::LimitExceeded));
+            assert_eq!(wrapped.failure_code(), CommandFailureCode::ResourceLimit);
+            assert_eq!(cli.error.code, wrapped.failure_code());
+        }
+
+        let unit = "account.create.signup.identifier";
+        let policy = "consumer.critical_flow@999";
+        let invalid_request = SessionRequest::new(
+            GlobalOptions {
+                policy: Some(policy.into()),
+                ..Default::default()
+            },
+            CommandName::McpServe,
+        );
+        let invalid_snapshot = prepare_snapshot(&workspace, &invalid_request.global)?;
+        let replies = run(
+            &invalid_request,
+            &invalid_snapshot,
+            &[context(unit), findings.clone()],
+        )?;
+        let cli = cli_failure(unit, Some(policy))?;
+        assert_eq!(cli.error.code, CommandFailureCode::InvalidAuthority);
+        assert!(
+            replies
+                .iter()
+                .all(|reply| reply.error.data.code == cli.error.code)
+        );
+
+        fs::write(root.join(".eqm"), b"synthetic unavailable storage")?;
+        let unavailable = prepare_snapshot(&workspace, &request.global)?;
+        let replies = run(&request, &unavailable, &[context(unit), findings])?;
+        let cli = cli_failure(unit, None)?;
+        assert_eq!(cli.error.code, CommandFailureCode::StorageFailure);
+        let workspace_digest = mcp.workspace_digest().to_string();
+        for reply in replies {
+            assert_eq!(reply.error.data.code, cli.error.code);
+            assert_eq!(
+                reply.error.data.workspace_digest.as_deref(),
+                Some(workspace_digest.as_str())
+            );
+        }
         Ok(())
     }
 

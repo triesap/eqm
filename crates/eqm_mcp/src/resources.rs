@@ -5,8 +5,9 @@ use eqm_application::evaluation::local_acquisition_profiles;
 use eqm_application::query::DevelopmentContextRequest;
 use eqm_domain::{SchemaVersion, SourceLocation, SourceName, SourcePosition, UnitId};
 use eqm_protocol::{
-    CommandIdentity, DiagnosticDto, EntityReferenceDto, EvaluationModeDto, InvocationContextDto,
-    ReportEnvelope, ShowResultDto, SourceLocationDto, ValidateResultDto,
+    CommandFailureCode, CommandIdentity, DiagnosticDto, EntityReferenceDto, EvaluationModeDto,
+    InvocationContextDto, ReportEnvelope, ShowResultDto, SourceLocationDto, ValidateResultDto,
+    is_output_limit,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -230,7 +231,7 @@ pub fn read_resource(
             entity(session, id)?;
             let decision = session
                 .decision()
-                .map_err(|_| McpResourceError::DecisionUnavailable)?;
+                .map_err(|error| McpResourceError::DecisionUnavailable(error.failure_code()))?;
             let text = decision
                 .context_json(DevelopmentContextRequest {
                     unit: id.as_str(),
@@ -241,16 +242,16 @@ pub fn read_resource(
                     version: SchemaVersion::V1,
                     include_authority_only: true,
                 })
-                .map_err(|_| McpResourceError::Protocol)?;
+                .map_err(|error| resource_build_error(error.as_ref()))?;
             (text, ResourceTrust::Mixed)
         }
         McpResourceUri::Findings => {
             let decision = session
                 .decision()
-                .map_err(|_| McpResourceError::DecisionUnavailable)?;
+                .map_err(|error| McpResourceError::DecisionUnavailable(error.failure_code()))?;
             let view = decision
                 .findings()
-                .map_err(|_| McpResourceError::Protocol)?;
+                .map_err(|error| resource_build_error(error.as_ref()))?;
             let profiles =
                 local_acquisition_profiles(decision.scope().selection()).unwrap_or_default();
             let invocation = InvocationContextDto::<(), ()>::new(
@@ -275,9 +276,9 @@ pub fn read_resource(
                     Some(view.result),
                     diagnostics,
                 )
-                .map_err(|_| McpResourceError::Protocol)?
+                .map_err(|error| resource_build_error(&error))?
                 .to_json()
-                .map_err(|_| McpResourceError::Protocol)?,
+                .map_err(|error| resource_build_error(&error))?,
                 ResourceTrust::Mixed,
             )
         }
@@ -287,6 +288,14 @@ pub fn read_resource(
         trust,
         text: String::from_utf8(text).map_err(|_| McpResourceError::Protocol)?,
     })
+}
+
+fn resource_build_error(error: &(dyn Error + 'static)) -> McpResourceError {
+    if is_output_limit(error) {
+        McpResourceError::Limit
+    } else {
+        McpResourceError::Protocol
+    }
 }
 
 fn entity(
@@ -403,7 +412,9 @@ pub enum McpResourceError {
     /// Exact semantic unit is absent.
     NotFound,
     /// The session did not capture an evaluation for this resource.
-    DecisionUnavailable,
+    DecisionUnavailable(CommandFailureCode),
+    /// The complete resource exceeds its display budget.
+    Limit,
     /// A common result envelope could not be constructed.
     Protocol,
 }

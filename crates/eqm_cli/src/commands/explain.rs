@@ -124,10 +124,11 @@ pub fn execute(parsed: ParsedCli) -> Result<CommandExecution, Box<dyn Error>> {
         .operands
         .first()
         .ok_or("diagnostic code required")?;
-    let result = diagnostic_explanation(raw);
-    if result.is_none() && !parsed.global.legacy_mcp_report {
-        return Err(crate::cli::usage("unknown diagnostic code").into());
-    }
+    let result = if parsed.global.legacy_mcp_report {
+        diagnostic_explanation(raw)
+    } else {
+        Some(require_diagnostic_explanation(raw)?)
+    };
     finish(
         raw,
         None,
@@ -137,6 +138,12 @@ pub fn execute(parsed: ParsedCli) -> Result<CommandExecution, Box<dyn Error>> {
         Vec::new(),
         result,
     )
+}
+
+pub(super) fn require_diagnostic_explanation(
+    raw: &str,
+) -> Result<eqm_protocol::ExplainResultDto, crate::cli::UsageError> {
+    diagnostic_explanation(raw).ok_or_else(|| crate::cli::usage("unknown diagnostic code"))
 }
 
 fn finish(

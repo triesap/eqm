@@ -40,7 +40,7 @@ impl PreparedDevelopmentDecision<'_> {
             targets.iter().map(String::as_str),
         )?;
         if !has_policy_coordinates(self.scope.derivation(), units, targets) {
-            return Err("check selected no policy coordinates".into());
+            return Err(projection::DevelopmentQueryInputError::NoPolicyCoordinates.into());
         }
         self.project_findings(units, targets)
     }

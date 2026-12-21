@@ -222,7 +222,7 @@ impl PreparedDevelopmentDecision<'_> {
         }
         let authority_only = bindings.is_empty() && obligations.is_empty() && findings.is_empty();
         if authority_only && !include_authority_only {
-            return Err("context unit did not resolve to selected scope".into());
+            return Err(projection::DevelopmentQueryInputError::OutsideScope.into());
         }
         let mut omitted = 0u64;
         let mut authority_records = Vec::new();

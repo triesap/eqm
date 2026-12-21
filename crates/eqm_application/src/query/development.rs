@@ -32,8 +32,8 @@ pub use matrix::{
     project_development_matrix, uses_development_evidence,
 };
 pub use projection::{
-    evaluated_obligation_dto, evidence_diagnostic, facet_status, is_blocking_facet_status,
-    scope_diagnostics, validate_scope_filters,
+    DevelopmentQueryInputError, evaluated_obligation_dto, evidence_diagnostic, facet_status,
+    is_blocking_facet_status, scope_diagnostics, validate_scope_filters,
 };
 
 /// Why a workspace does not provide a complete development decision.
@@ -47,6 +47,51 @@ pub enum DevelopmentDecisionError {
     Structure(crate::StructurePreparationError),
     /// The exact capture identity could not be completed.
     Capture(Box<dyn Error>),
+}
+
+impl DevelopmentDecisionError {
+    /// Public diagnostic category without any product text or local paths.
+    #[must_use]
+    pub fn failure_code(&self) -> eqm_protocol::CommandFailureCode {
+        use eqm_protocol::CommandFailureCode;
+        if eqm_protocol::is_output_limit(self) {
+            return CommandFailureCode::ResourceLimit;
+        }
+        match self {
+            Self::Scope(_) => CommandFailureCode::InvalidAuthority,
+            Self::Evidence(error) => evidence_failure_code(error.as_ref()),
+            Self::Structure(error) => error.failure_code(),
+            Self::Capture(_) => CommandFailureCode::InternalFailure,
+        }
+    }
+}
+
+fn evidence_failure_code(error: &(dyn Error + 'static)) -> eqm_protocol::CommandFailureCode {
+    use eqm_protocol::CommandFailureCode;
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        use crate::storage::sqlite::CampaignHistoryError;
+        let mut cause = Some(error);
+        for _ in 0..16 {
+            let Some(error) = cause else { break };
+            if matches!(
+                error.downcast_ref::<CampaignHistoryError>(),
+                Some(CampaignHistoryError::LimitExceeded)
+            ) {
+                return CommandFailureCode::ResourceLimit;
+            }
+            cause = error.source();
+        }
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    let _ = error;
+    CommandFailureCode::StorageFailure
 }
 
 impl Display for DevelopmentDecisionError {

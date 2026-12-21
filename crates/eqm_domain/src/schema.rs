@@ -120,6 +120,8 @@ pub enum SchemaKind {
     Result,
     /// Public diagnostic.
     Diagnostic,
+    /// Structured MCP JSON-RPC error response.
+    McpError,
     /// Normalized test result.
     TestResult,
     /// Immutable evidence result.
@@ -142,7 +144,7 @@ pub enum SchemaKind {
 
 impl SchemaKind {
     /// Every accepted kind in stable lexical-identity order.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::AdapterRequest,
         Self::AdapterResponse,
         Self::Attestation,
@@ -158,6 +160,7 @@ impl SchemaKind {
         Self::Inventory,
         Self::Journey,
         Self::Lock,
+        Self::McpError,
         Self::Participation,
         Self::Policy,
         Self::Profile,
@@ -202,6 +205,7 @@ impl SchemaKind {
             Self::SubjectManifest => "subject-manifest",
             Self::Result => "result",
             Self::Diagnostic => "diagnostic",
+            Self::McpError => "mcp-error",
             Self::TestResult => "test-result",
             Self::EvidenceResult => "evidence-result",
             Self::Inventory => "inventory",
@@ -240,6 +244,7 @@ impl SchemaKind {
             | Self::CommandResult
             | Self::Result
             | Self::Diagnostic
+            | Self::McpError
             | Self::TestResult
             | Self::EvidenceResult
             | Self::Inventory

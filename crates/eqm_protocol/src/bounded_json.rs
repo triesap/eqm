@@ -25,6 +25,26 @@ impl Display for BoundedJsonError {
 
 impl Error for BoundedJsonError {}
 
+/// Checks whether a public JSON projection exhausted its typed byte limit.
+#[must_use]
+pub fn is_output_limit(error: &(dyn Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    for _ in 0..16 {
+        let Some(error) = cause else { break };
+        if matches!(
+            error.downcast_ref::<BoundedJsonError>(),
+            Some(BoundedJsonError::LimitExceeded)
+        ) || matches!(
+            error.downcast_ref::<crate::ReportBuildError>(),
+            Some(crate::ReportBuildError::LimitExceeded)
+        ) {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
 /// Encodes one complete JSON value without returning a truncated prefix.
 pub fn to_bounded_json(
     value: &(impl Serialize + ?Sized),

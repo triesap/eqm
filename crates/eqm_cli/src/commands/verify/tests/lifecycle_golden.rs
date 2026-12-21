@@ -239,7 +239,10 @@ fn mcp_findings_distinguish_unmatched_blank_and_not_applicable_scope() -> Result
     let tool = crate::commands::mcp::CliReadToolHandler::new(root, &mcp, &request);
     assert!(matches!(
         eqm_mcp::call_read_tool(&tool, "eqm_check", &json!({})),
-        Err(eqm_mcp::McpToolError::Invocation)
+        Err(eqm_mcp::McpToolError::Command {
+            code: eqm_protocol::CommandFailureCode::InvalidRequest,
+            ..
+        })
     ));
     assert!(!root.join(".eqm").exists());
     Ok(())

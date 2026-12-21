@@ -66,6 +66,33 @@ pub enum CommandFailureCode {
     InternalFailure,
 }
 
+impl CommandFailureCode {
+    /// Returns the public message without including input or internal causes.
+    #[must_use]
+    pub const fn safe_message(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "Correct the command or its arguments and try again.",
+            Self::InvalidAuthority => {
+                "The request lacks valid workspace or independently approved authority."
+            }
+            Self::UnavailableWorkspace => "The selected workspace or an input is unavailable.",
+            Self::UnavailableCapability => {
+                "The selected operation needs an unavailable capability."
+            }
+            Self::AcquisitionFailed => "The authorized acquisition could not complete.",
+            Self::MalformedEvidence => {
+                "The returned evidence is invalid for the requested acquisition."
+            }
+            Self::VerificationRejected => "Independent verification could not accept the material.",
+            Self::ResourceLimit => "The complete operation exceeds a configured resource limit.",
+            Self::StorageFailure => "Required storage could not be read or committed.",
+            Self::Cancelled => "The operation was cancelled.",
+            Self::OutputFailed => "Command output could not be delivered to the requested sink.",
+            Self::InternalFailure => "The command could not complete.",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandFailureReportV2Dto {

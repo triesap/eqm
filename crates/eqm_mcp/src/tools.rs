@@ -1,8 +1,8 @@
 //! Closed read-only tool schemas and delegation boundary.
 
 use eqm_application::query::{CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE};
-use eqm_domain::{TargetId, UnitId};
-use eqm_protocol::RESULT_SCHEMA;
+use eqm_domain::{RepoPath, TargetId, UnitId};
+use eqm_protocol::{CommandFailureCode, CommandIdentity, RESULT_SCHEMA};
 use eqm_runner::CancellationToken;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -34,6 +34,16 @@ impl ReadTool {
             Self::Affected => "eqm_affected",
             Self::Check => "eqm_check",
             Self::Explain => "eqm_explain",
+        }
+    }
+
+    pub(super) const fn command(self) -> CommandIdentity {
+        match self {
+            Self::Context => CommandIdentity::Context,
+            Self::Matrix => CommandIdentity::Matrix,
+            Self::Affected => CommandIdentity::Affected,
+            Self::Check => CommandIdentity::Check,
+            Self::Explain => CommandIdentity::Explain,
         }
     }
 }
@@ -151,7 +161,7 @@ fn require_active(cancellation: &CancellationToken) -> Result<(), McpToolError> 
     Ok(())
 }
 
-fn parse_tool(name: &str) -> Result<ReadTool, McpToolError> {
+pub(super) fn parse_tool(name: &str) -> Result<ReadTool, McpToolError> {
     [
         ReadTool::Context,
         ReadTool::Matrix,
@@ -265,7 +275,7 @@ fn schema(required: &[&str], allowed: &[&str]) -> Value {
 }
 
 /// Read-tool routing, input, delegation, or output failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum McpToolError {
     /// Tool name is outside the closed read-only set.
     UnknownTool,
@@ -277,6 +287,13 @@ pub enum McpToolError {
     InvalidResult,
     /// The host canceled the active session.
     Cancelled,
+    /// A shared command failure with an optional repository-relative source.
+    Command {
+        /// Stable category shared with CLI output.
+        code: CommandFailureCode,
+        /// Validated source, when the command can safely disclose one.
+        source: Option<RepoPath>,
+    },
 }
 
 impl Display for McpToolError {

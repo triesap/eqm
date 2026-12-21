@@ -61,13 +61,14 @@ pub const COMPARISON_CONTEXT_SCHEMA_V2: SchemaUri =
     SchemaUri::versioned(SchemaKind::ComparisonContext, SchemaVersion::V2);
 
 /// Every v1 EQM-owned protocol schema in stable schema-kind order.
-pub const PROTOCOL_SCHEMAS: [SchemaUri; 10] = [
+pub const PROTOCOL_SCHEMAS: [SchemaUri; 11] = [
     ADAPTER_REQUEST_SCHEMA,
     ADAPTER_RESPONSE_SCHEMA,
     ATTESTATION_SCHEMA,
     DIAGNOSTIC_SCHEMA,
     EVIDENCE_RESULT_SCHEMA,
     INVENTORY_SCHEMA,
+    crate::MCP_ERROR_SCHEMA,
     RELEASE_RECORD_SCHEMA,
     RESULT_SCHEMA,
     RUNTIME_FACTS_SCHEMA,

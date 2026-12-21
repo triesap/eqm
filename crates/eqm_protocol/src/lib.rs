@@ -12,6 +12,7 @@ mod decision_changes;
 mod decision_page;
 mod decision_query;
 mod evidence;
+mod mcp_error;
 pub mod query_v2;
 mod records;
 mod report;
@@ -27,7 +28,9 @@ pub use acquisition_plan::*;
 pub use admission::{
     AdmittedEvidenceV2, EvidenceAdmissionContext, EvidenceAdmissionError, admit_evidence,
 };
-pub use bounded_json::{BoundedJsonError, to_bounded_json, to_bounded_pretty_json};
+pub use bounded_json::{
+    BoundedJsonError, is_output_limit, to_bounded_json, to_bounded_pretty_json,
+};
 pub use canonical::{
     CanonicalCollectionError, CanonicalSet, canonical_member_bytes, is_authored_nfc,
 };
@@ -37,6 +40,10 @@ pub use decision_query::{
     DecisionAuthorityV2, DecisionEvaluatorV2, DecisionExplanation, DecisionFacetStateV2,
     DecisionFindings, DecisionInvocationV2, DecisionProvenance, DecisionQueryContextV2,
     DecisionQueryViewV2, DecisionSummary,
+};
+pub use mcp_error::{
+    MCP_ERROR_SCHEMA, MCP_MAX_ID_BYTES, McpErrorResponseDto, McpFailureDataDto, McpJsonRpcVersion,
+    McpResponseErrorDto,
 };
 pub use strict::{
     MAX_JSON_BYTES, StrictJsonError, from_slice as strict_from_slice,

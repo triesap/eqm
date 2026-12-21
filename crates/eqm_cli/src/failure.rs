@@ -41,22 +41,6 @@ fn failure(
     exit_code: u8,
     source: Option<String>,
 ) -> CommandFailureReportV2Dto {
-    let message = match code {
-        InvalidRequest => "Correct the command or its arguments and try again.",
-        InvalidAuthority => {
-            "The request lacks valid workspace or independently approved authority."
-        }
-        UnavailableWorkspace => "The selected workspace or an input is unavailable.",
-        UnavailableCapability => "The selected operation needs an unavailable capability.",
-        AcquisitionFailed => "The authorized acquisition could not complete.",
-        MalformedEvidence => "The returned evidence is invalid for the requested acquisition.",
-        VerificationRejected => "Independent verification could not accept the material.",
-        ResourceLimit => "The complete operation exceeds a configured resource limit.",
-        StorageFailure => "Required storage could not be read or committed.",
-        Cancelled => "The operation was cancelled.",
-        OutputFailed => "Command output could not be delivered to the requested sink.",
-        InternalFailure => "The command could not complete.",
-    };
     CommandFailureReportV2Dto {
         schema: CommandFailureSchemaV2,
         tool_version: ToolVersionDto,
@@ -65,7 +49,7 @@ fn failure(
         error: CommandFailureV2Dto {
             code,
             exit_code,
-            message: message.into(),
+            message: code.safe_message().into(),
             source,
             committed_evidence: CanonicalSet::empty(),
         },
@@ -162,6 +146,28 @@ pub(crate) fn execution_failure(
 fn classify(error: &(dyn Error + 'static)) -> Option<CommandFailureCode> {
     if error.is::<UsageError>() {
         return Some(InvalidRequest);
+    }
+    if error.is::<eqm_application::query::DevelopmentQueryInputError>() {
+        return Some(InvalidRequest);
+    }
+    if let Some(error) = error.downcast_ref::<eqm_application::query::DevelopmentDecisionError>() {
+        return Some(error.failure_code());
+    }
+    if let Some(error) = error.downcast_ref::<eqm_application::StructurePreparationError>() {
+        return Some(error.failure_code());
+    }
+    if let Some(error) = error.downcast_ref::<eqm_application::source::SourceProvenanceError>() {
+        use eqm_application::source::SourceProvenanceError;
+        return Some(match error {
+            SourceProvenanceError::GitOutputLimit | SourceProvenanceError::NestedLimit => {
+                ResourceLimit
+            }
+            SourceProvenanceError::GitUnavailable => UnavailableCapability,
+            SourceProvenanceError::GitFailed | SourceProvenanceError::NestedUnavailable => {
+                UnavailableWorkspace
+            }
+            _ => InvalidAuthority,
+        });
     }
     if let Some(error) = error.downcast_ref::<SessionError>() {
         return match error {

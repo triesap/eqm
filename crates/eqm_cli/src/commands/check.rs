@@ -53,7 +53,7 @@ pub(super) fn execute_at(
         evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
     let (prepared, identities) = prepare_development_scope(session.finalized(), &selection)?;
     if !has_policy_coordinates(prepared.derivation(), &units, &targets) {
-        return Err("check selected no policy coordinates".into());
+        return Err(eqm_application::query::DevelopmentQueryInputError::NoPolicyCoordinates.into());
     }
     let structure = prepare_structural_observations(&session, observer)?;
     let evaluated = evaluate_stored_development(&session, &prepared)?;

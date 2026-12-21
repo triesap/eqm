@@ -99,6 +99,7 @@ fn write_v1(root: &Path) -> Result<(), Box<dyn Error>> {
         &RESULT_SCHEMA.to_string(),
     )?;
     write::<DiagnosticDto>(root, "diagnostic", &DIAGNOSTIC_SCHEMA.to_string())?;
+    write::<McpErrorResponseDto>(root, "mcp-error", &MCP_ERROR_SCHEMA.to_string())?;
     write::<TestResultDto>(root, "test-result", &TEST_RESULT_SCHEMA.to_string())?;
     write::<EvidenceResultDto>(root, "evidence-result", &EVIDENCE_RESULT_SCHEMA.to_string())?;
     write::<InventoryDto>(root, "inventory", &INVENTORY_SCHEMA.to_string())?;
