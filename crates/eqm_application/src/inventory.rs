@@ -1,17 +1,90 @@
 //! Snapshot-bound independently verified inventory supporting facts.
 
 use eqm_domain::{
-    AdapterId, DurationMillis, EvidenceScopeSubject, EvidenceSubject, InventoryCompleteness,
-    SelectorText, Sha256Digest, TargetId, TrustLevel, UtcInstant,
+    AdapterDefinition, AdapterId, AdapterLimits, AdapterLockIdentity, DurationMillis,
+    EvidenceScopeSubject, EvidenceSubject, InventoryCompleteness, PositiveCount, RepoPath,
+    SelectorText, Sha256Digest, TargetId, TrustLevel, UtcInstant, WorkspaceGraph,
 };
 use eqm_engine::{
     ExposureFacts, ExposureReconciliation, FreshnessLimits, ObservationAge, ObservedExposure,
     VerificationDimension, VerificationObject, VerificationReason, VerificationStatus,
     classify_observation_age, reconcile_exposure,
 };
-use eqm_protocol::{EvidenceSubjectDto, InventoryDto};
-use eqm_runner::{InventoryExposureInput, InventoryObservation};
+use eqm_manifest::confined::read_confined;
+use eqm_protocol::{
+    EvidenceSubjectDto, InventoryAssessmentDto, InventoryCompletenessDto, InventoryDto,
+    InventoryReasonDto, ScopeSubjectDto,
+};
+use eqm_runner::{InventoryExposureInput, InventoryObservation, validate_inventory_claim};
 use std::collections::BTreeSet;
+use std::error::Error;
+use std::path::Path;
+
+/// Bounded original inventory bytes and their structurally validated claim.
+pub struct ImportedInventory {
+    /// The claim under the exact locked adapter and requested target.
+    pub observation: InventoryObservation,
+    /// The original file bytes used for eligibility assessment.
+    pub bytes: Vec<u8>,
+}
+
+/// Constructs the existing bounded discovery definition for a committed lock.
+pub fn locked_discovery_definition(
+    lock: &AdapterLockIdentity,
+) -> Result<AdapterDefinition, Box<dyn Error>> {
+    Ok(AdapterDefinition::new(
+        lock.id.clone(),
+        lock.version.clone(),
+        lock.source.clone(),
+        lock.digest,
+        lock.protocol,
+        InventoryCompleteness::Complete,
+        AdapterLimits::new(
+            DurationMillis::new(30_000)?,
+            PositiveCount::new(4 * 1024 * 1024)?,
+            PositiveCount::new(16 * 1024 * 1024)?,
+            PositiveCount::new(250_000)?,
+            PositiveCount::new(64)?,
+        )?,
+    )?)
+}
+
+/// Reads a repository-confined static inventory. It uses no adapter executable.
+pub fn read_inventory_claim(
+    repository_root: &Path,
+    graph: &WorkspaceGraph,
+    path: &RepoPath,
+    target: &TargetId,
+    requested_adapter: Option<&AdapterId>,
+) -> Result<ImportedInventory, Box<dyn Error>> {
+    let bytes = read_confined(
+        repository_root,
+        Path::new(path.as_str()),
+        eqm_domain::MAX_RAW_EVIDENCE_BYTES,
+    )?;
+    let inventory = InventoryDto::from_json(&bytes)?;
+    if !matches!(&inventory.subject.scope, ScopeSubjectDto::Target { target: subject_target }
+        if subject_target == target.as_str())
+    {
+        return Err("inventory subject does not identify the requested target".into());
+    }
+    let adapter: AdapterId = inventory.adapter.parse()?;
+    let digest: Sha256Digest = inventory.adapter_digest.parse()?;
+    if requested_adapter.is_some_and(|requested| requested != &adapter) {
+        return Err("inventory adapter differs from the requested adapter".into());
+    }
+    let mut matches = graph
+        .adapter_locks()
+        .values()
+        .filter(|lock| lock.id == adapter && lock.digest == digest);
+    let lock = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .ok_or("inventory adapter did not resolve to one exact lock pin")?;
+    let definition = locked_discovery_definition(lock)?;
+    let observation = validate_inventory_claim(&definition, target, inventory)?;
+    Ok(ImportedInventory { observation, bytes })
+}
 
 /// Independent expected target subject, never inferred from imported inventory.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -198,6 +271,37 @@ impl PreparedInventoryFacts {
     pub const fn is_current_verified(&self) -> bool {
         self.eligible
     }
+
+    /// Public diagnostic view of the same facts used to reconcile coordinates.
+    #[must_use]
+    pub fn assessment_dto(&self) -> InventoryAssessmentDto {
+        let completeness = self
+            .observation
+            .as_ref()
+            .map(|value| match value.completeness() {
+                InventoryCompleteness::Unknown => InventoryCompletenessDto::Unknown,
+                InventoryCompleteness::Partial => InventoryCompletenessDto::Partial,
+                InventoryCompleteness::Complete => InventoryCompletenessDto::Complete,
+            });
+        match (self.eligible, completeness, self.raw_digest) {
+            (true, Some(completeness), Some(raw_digest)) => {
+                InventoryAssessmentDto::CurrentVerified {
+                    completeness,
+                    raw_digest: raw_digest.to_string(),
+                }
+            }
+            (_, completeness, raw_digest) => InventoryAssessmentDto::Unknown {
+                completeness,
+                raw_digest: raw_digest.map(|digest| digest.to_string()),
+                reasons: self
+                    .reasons
+                    .iter()
+                    .copied()
+                    .map(inventory_reason_dto)
+                    .collect(),
+            },
+        }
+    }
     /// Exact coordinate result and all reasons; incomplete absence is Unknown.
     #[must_use]
     pub fn fact(
@@ -225,6 +329,36 @@ impl PreparedInventoryFacts {
         } else {
             reasons.insert(InventoryFactReason::IncompleteInventory);
             (ObservedExposure::Unknown, reasons)
+        }
+    }
+}
+
+const fn inventory_reason_dto(reason: InventoryFactReason) -> InventoryReasonDto {
+    match reason {
+        InventoryFactReason::MissingInventory => InventoryReasonDto::MissingInventory,
+        InventoryFactReason::Content => InventoryReasonDto::Content,
+        InventoryFactReason::MissingExpectation => InventoryReasonDto::MissingExpectation,
+        InventoryFactReason::IncompleteSubject => InventoryReasonDto::IncompleteSubject,
+        InventoryFactReason::SubjectMismatch => InventoryReasonDto::SubjectMismatch,
+        InventoryFactReason::AdapterMismatch => InventoryReasonDto::AdapterMismatch,
+        InventoryFactReason::MissingPolicy => InventoryReasonDto::MissingPolicy,
+        InventoryFactReason::GenerationTime => InventoryReasonDto::GenerationTime,
+        InventoryFactReason::TemporalContext => InventoryReasonDto::TemporalContext,
+        InventoryFactReason::Stale => InventoryReasonDto::Stale,
+        InventoryFactReason::Future => InventoryReasonDto::Future,
+        InventoryFactReason::MissingVerifier => InventoryReasonDto::MissingVerifier,
+        InventoryFactReason::IncompleteInventory => InventoryReasonDto::IncompleteInventory,
+        InventoryFactReason::Verification(InventoryVerificationError::Unavailable) => {
+            InventoryReasonDto::VerificationUnavailable
+        }
+        InventoryFactReason::Verification(InventoryVerificationError::Rejected) => {
+            InventoryReasonDto::VerificationRejected
+        }
+        InventoryFactReason::Verification(InventoryVerificationError::Revoked) => {
+            InventoryReasonDto::VerificationRevoked
+        }
+        InventoryFactReason::Verification(InventoryVerificationError::InsufficientTrust) => {
+            InventoryReasonDto::InsufficientTrust
         }
     }
 }

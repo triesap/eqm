@@ -117,7 +117,7 @@ missing, wrongly typed or forbidden symlinked artifacts remain blocking findings
 
 | Command | Purpose |
 | --- | --- |
-| `discover --adapter ID --target ID [--approve-plan DIGEST]` | Inspect a discovery plan or execute it with explicit approval |
+| `discover --adapter ID --target ID [--inventory PATH \| --approve-plan DIGEST]` | Read a static inventory, preview executable discovery, or run the approved plan |
 | `reconcile --target ID [--unit ID] [--inventory PATH]` | Compare inventory with authored exposure |
 | `verify [--unit ID] [--target ID] [--affected] [--dry-run]` | Plan or execute bounded evidence runners |
 | `attest [--evidence PATH] [--signer PATH]` | Build an in-toto statement; signing is explicit |
@@ -153,11 +153,23 @@ after publication, the v2 report retains the acquisition facts and reports
 `conformance.status` as `unavailable` with exit 5. Use the `conformance` result
 for the evaluated status and `release check` for a separate release decision.
 
-Reconciliation validates imported inventory claims against the exact adapter pin.
-Claims of completeness and document presence do not prove product facts or
-freshness. Without independent expected subject, explicit age/trust policy and
-current verification authority, discovered facts and inventory freshness remain
-Unknown. Complete verified current inventory is required to prove absence.
+Static `discover --inventory PATH` reads a repository-relative file and
+validates the exact target and committed adapter pin. It works offline.
+Executable discovery uses the mutually exclusive `--approve-plan` option and
+returns the plan digest under `outcome.plan_digest` when approval is required.
+After discovery reads a claim, `outcome.kind` records its source as `imported`
+or `executed`. Exit 0 indicates a structurally valid complete claim and
+exit 4 covers partial or unknown completeness and missing approval.
+
+Discovery reports eligibility separately under `outcome.assessment`.
+`reconcile --inventory PATH` uses the same confined read and reports the
+assessment under `result.inventory` alongside authored expectations and
+observed facts. An imported assessment includes the digest of the original
+file bytes. These commands report Unknown discovery eligibility and exposure
+freshness without an independent expected subject, explicit age and trust
+policy, and current verification authority. Complete current verified
+inventory is required to prove absence. Reconciliation reads the authored
+definitions and leaves them intact.
 
 Release checks require exact explicit policy and profile revisions and every
 profile dimension value, for example:

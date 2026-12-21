@@ -3,14 +3,16 @@
 use crate::v2::CanonicalInstant;
 use crate::{
     AffectedResultDto, AttestResultDto, COMMAND_RESULT_SCHEMA_V2, CheckResultDto, CommandIdentity,
-    ContextResultDto, DiffResultDto, DiscoverResultDto, DoctorResultDto, ExplainResultDto,
-    FmtResultDto, InitResultDto, LocateResultDto, LockUpdateResultDto, MatrixResultDto,
-    NewResultDto, ReconcileResultDto, ReleaseCheckResultDto, ReportEnvelope, ShowResultDto,
-    VerifyResultDto, WireInt, WireUint, bounded_unsigned_schema, canonical_member_bytes,
+    ContextResultDto, DiffResultDto, DiscoverResultV2Dto, DoctorResultDto, ExplainResultDto,
+    FmtResultDto, INVENTORY_SCHEMA, InitResultDto, InventoryDto, LocateResultDto,
+    LockUpdateResultDto, MatrixResultDto, NewResultDto, ReconcileResultV2Dto,
+    ReleaseCheckResultDto, ReportEnvelope, ShowResultDto, VerifyResultDto, WireInt, WireUint,
+    bounded_unsigned_schema, canonical_member_bytes,
 };
-use schemars::{JsonSchema, SchemaGenerator, schema_for};
+use schemars::{JsonSchema, Schema, SchemaGenerator, schema_for};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::error::Error;
 
@@ -39,7 +41,7 @@ const COMMAND_SCHEMAS: &[(&str, SchemaFactory)] = &[
         >,
     ),
     ("diff", report_schema::<DiffResultDto>),
-    ("discover", report_schema::<DiscoverResultDto<Value>>),
+    ("discover", report_schema::<DiscoverResultV2Dto>),
     ("doctor", report_schema::<DoctorResultDto>),
     ("explain", report_schema::<ExplainResultDto>),
     ("fmt", report_schema::<FmtResultDto>),
@@ -48,7 +50,7 @@ const COMMAND_SCHEMAS: &[(&str, SchemaFactory)] = &[
     ("lock_update", report_schema::<LockUpdateResultDto>),
     ("matrix", report_schema::<MatrixResultDto>),
     ("new", report_schema::<NewResultDto>),
-    ("reconcile", report_schema::<ReconcileResultDto>),
+    ("reconcile", report_schema::<ReconcileResultV2Dto>),
     (
         "release_check",
         report_schema::<ReleaseCheckResultDto<Value, BTreeSet<String>>>,
@@ -59,6 +61,22 @@ const COMMAND_SCHEMAS: &[(&str, SchemaFactory)] = &[
         report_schema::<VerifyResultDto<BTreeSet<String>, BTreeSet<String>>>,
     ),
 ];
+
+/// A compound schema resource preserves the embedded inventory's own wire
+/// rules and definition names, including its v1 nulls and numbers.
+pub(crate) struct OriginalInventorySchema;
+
+impl JsonSchema for OriginalInventorySchema {
+    fn schema_name() -> Cow<'static, str> {
+        "OriginalInventory".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let mut schema = schema_for!(InventoryDto);
+        schema.insert("$id".into(), json!(INVENTORY_SCHEMA.to_string()));
+        schema
+    }
+}
 
 mod context_dtos {
     #![allow(
@@ -275,6 +293,9 @@ pub fn command_result_schema_v2() -> Result<Value, Box<dyn Error>> {
 }
 
 fn rewrite_schema(schema: &mut Value) -> Result<(), serde_json::Error> {
+    if is_original_inventory(schema) {
+        return Ok(());
+    }
     let Some(node) = schema.as_object_mut() else {
         return Ok(());
     };
@@ -386,6 +407,9 @@ pub fn project_obligation_v2(obligation: &crate::ObligationDto) -> Result<Value,
 
 fn normalize(value: &mut Value, shape: &Value, root: &Value) -> Result<(), Box<dyn Error>> {
     let shape = resolved_shape(value, shape, root);
+    if is_original_inventory(shape) {
+        return Ok(());
+    }
     if let Some(map) = value.as_object_mut()
         && let Some(node) = shape.as_object()
         && (node.contains_key("properties") || node.contains_key("additionalProperties"))
@@ -432,6 +456,12 @@ fn normalize(value: &mut Value, shape: &Value, root: &Value) -> Result<(), Box<d
     Ok(())
 }
 
+fn is_original_inventory(shape: &Value) -> bool {
+    shape["$id"]
+        .as_str()
+        .is_some_and(|id| id == INVENTORY_SCHEMA.to_string())
+}
+
 fn resolved_shape<'a>(value: &Value, shape: &'a Value, root: &'a Value) -> &'a Value {
     if let Some(path) = shape["$ref"]
         .as_str()
@@ -455,6 +485,9 @@ fn resolved_shape<'a>(value: &Value, shape: &'a Value, root: &'a Value) -> &'a V
                 && candidate["properties"]["kind"]["const"]
                     .as_str()
                     .is_none_or(|kind| value["kind"] == kind)
+                && candidate["properties"]["status"]["const"]
+                    .as_str()
+                    .is_none_or(|status| value["status"] == status)
         })
     {
         return resolved_shape(value, option, root);

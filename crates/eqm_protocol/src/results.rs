@@ -1,8 +1,8 @@
-//! Closed outer DTOs for the complete v1 command-result surface.
+//! Closed DTOs for the public command-result surface.
 
 #![allow(missing_docs)]
 
-use crate::{CommandIdentity, CommandResultDto, ProfileValueDto, SourceLocationDto};
+use crate::{CommandIdentity, CommandResultDto, InventoryDto, ProfileValueDto, SourceLocationDto};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -285,6 +285,94 @@ pub struct ReconcileResultDto {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct DiscoverResultV2Dto {
+    pub kind: CommandIdentity,
+    pub adapter: String,
+    pub target: String,
+    pub outcome: DiscoveryOutcomeDto,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DiscoveryOutcomeDto {
+    ApprovalRequired {
+        #[schemars(regex(pattern = "^sha256:[0-9a-f]{64}$"))]
+        plan_digest: String,
+    },
+    Executed {
+        #[schemars(with = "crate::command_result_v2::OriginalInventorySchema")]
+        inventory: Box<InventoryDto>,
+        assessment: InventoryAssessmentDto,
+    },
+    Imported {
+        #[schemars(with = "crate::command_result_v2::OriginalInventorySchema")]
+        inventory: Box<InventoryDto>,
+        assessment: InventoryAssessmentDto,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InventoryAssessmentDto {
+    Unknown {
+        completeness: Option<InventoryCompletenessDto>,
+        #[schemars(regex(pattern = "^sha256:[0-9a-f]{64}$"))]
+        raw_digest: Option<String>,
+        #[schemars(length(min = 1))]
+        reasons: BTreeSet<InventoryReasonDto>,
+    },
+    CurrentVerified {
+        completeness: InventoryCompletenessDto,
+        #[schemars(regex(pattern = "^sha256:[0-9a-f]{64}$"))]
+        raw_digest: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InventoryCompletenessDto {
+    Unknown,
+    Partial,
+    Complete,
+}
+
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum InventoryReasonDto {
+    MissingInventory,
+    Content,
+    MissingExpectation,
+    IncompleteSubject,
+    SubjectMismatch,
+    AdapterMismatch,
+    MissingPolicy,
+    GenerationTime,
+    TemporalContext,
+    Stale,
+    Future,
+    MissingVerifier,
+    VerificationUnavailable,
+    VerificationRejected,
+    VerificationRevoked,
+    InsufficientTrust,
+    IncompleteInventory,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileResultV2Dto {
+    pub kind: CommandIdentity,
+    pub target: String,
+    pub unit: Option<String>,
+    pub inventory: InventoryAssessmentDto,
+    pub facts: BTreeSet<ExposureFactDto>,
+    pub comparisons: BTreeSet<ExposureComparisonDto>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifyResultDto<S, E> {
     pub kind: CommandIdentity,
     pub selection: S,
@@ -356,6 +444,7 @@ fixed_result!(ObligationsResultDto, Obligations);
 fixed_result!(DiffResultDto, Diff);
 fixed_result!(AffectedResultDto, Affected);
 fixed_result!(ReconcileResultDto, Reconcile);
+fixed_result!(ReconcileResultV2Dto, Reconcile);
 fixed_result!(ExplainResultDto, Explain);
 fixed_result!(DoctorResultDto, Doctor);
 
@@ -376,6 +465,14 @@ impl<A, P, E, W> CommandResultDto for ContextResultDto<A, P, E, W> {
     }
 }
 impl<I> CommandResultDto for DiscoverResultDto<I> {
+    fn command(&self) -> CommandIdentity {
+        CommandIdentity::Discover
+    }
+    fn declared_command(&self) -> CommandIdentity {
+        self.kind
+    }
+}
+impl CommandResultDto for DiscoverResultV2Dto {
     fn command(&self) -> CommandIdentity {
         CommandIdentity::Discover
     }

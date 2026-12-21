@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S153",
+ "next_step": "S154",
  "implementation": "in_progress",
- "local_verification": "S152 accepted. Native macOS arm64 structured CLI failures, result schema coverage, full standard gate and independent review passed. 152 numbered steps accepted.",
+ "local_verification": "S153 accepted. Native macOS arm64 static and executable discovery, read-only reconciliation, full standard gate and independent review passed. 153 numbered steps accepted.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -2980,7 +2980,7 @@
   {
    "id": "S152",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "187080d6de49265f486956b9e05516f068b41c7b",
    "report": "implementation/reports/S152.md",
    "verification": ["typed CLI failures and command-specific public results validate against their declared versioned schemas", "unsupported formats and reserved output aliases reject before effects; failure reporting retains committed evidence after partial acquisition or failed output delivery", "native CLI and protocol owning, actual command and golden checks, full standard, package structure and independent source and evidence gates passed"],
    "baseline_exceptions": [],
@@ -2988,11 +2988,12 @@
   },
   {
    "id": "S153",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S153.md",
+   "verification": ["static observations use confined imports; executable discovery uses exact pinned approval and the acquisition path", "complete and partial unverified observations leave discovered facts Unknown and preserve authored expectations and input bytes", "native CLI and application owning, schema and golden, full standard, package structure and independent source and evidence gates passed"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S154",
@@ -3782,7 +3783,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S152 accepted. S153 pending.",
+ "planning_status": "DEV-037 product scope approved. S153 accepted. S154 pending.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3898,10 +3899,10 @@
    "first_step": "S144",
    "last_step": "S157",
    "status": "in_progress",
-   "completed_steps": 9,
+   "completed_steps": 10,
    "total_steps": 14,
-   "accepted_steps": 9,
-   "next_step": "S153"
+   "accepted_steps": 10,
+   "next_step": "S154"
   },
   {
    "id": "EQM-P11",
@@ -4158,7 +4159,7 @@
    "supervisor_status": "accepted_for_original_scope"
   }
  ],
- "next_checkpoint": "S153",
+ "next_checkpoint": "S154",
  "supervisor_review": {
   "source_commit": "d9c2a19b5335531da14e647d4612cb91728d9284",
   "candidate": "green_S063_allocated_scope",
@@ -5262,7 +5263,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S153",
+ "first_unfinished_original_step": "S154",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

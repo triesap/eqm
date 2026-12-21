@@ -1,20 +1,21 @@
 //! Read-only reconciliation of authored exposure declarations and prepared inventory.
 
-use super::{CommandExecution, discover, evaluation};
+use super::{CommandExecution, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
-use crate::session::{PreparedSession, SessionRequest, prepare};
+use crate::session::{SessionRequest, prepare};
+use eqm_application::inventory::read_inventory_claim;
 use eqm_application::{prepare_inventory_facts, reconcile_prepared_inventory_exposure};
-use eqm_domain::{IntendedExposureState, RepoPath, SelectorText, TargetId};
+use eqm_domain::{IntendedExposureState, RepoPath, SelectorText, TargetId, UtcInstant};
 use eqm_engine::{
     ConformanceFact, ExpectedExposure, ExposureComparison, ExposureReconciliation,
     ObservedExposure, TruthValue, evaluate_applicability,
 };
 use eqm_protocol::{
-    CommandIdentity, EvaluationModeDto, ExposureComparisonDto, ExposureFactDto, InventoryDto,
-    InvocationContextDto, ReconcileResultDto, ReportEnvelope,
+    CommandIdentity, EvaluationModeDto, ExposureComparisonDto, ExposureFactDto,
+    InvocationContextDto, ReconcileResultV2Dto, ReportEnvelope,
 };
-use eqm_runner::{InventoryExposureInput, InventoryObservation, validate_inventory_claim};
+use eqm_runner::InventoryExposureInput;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::Path;
@@ -29,7 +30,9 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         .ok_or("target required")?
         .to_owned();
     let unit = option(&parsed, "--unit").map(str::to_owned);
-    let inventory_path = option(&parsed, "--inventory").map(str::to_owned);
+    let inventory_path = option(&parsed, "--inventory")
+        .map(RepoPath::new)
+        .transpose()?;
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
     let target_id = TargetId::new(target.as_str())?;
@@ -46,8 +49,16 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let applicability =
         eqm_application::applicability_context(session.finalized().graph(), &selection)?;
     let observation = inventory_path
-        .as_deref()
-        .map(|path| load_inventory(&session, path, &target_id))
+        .as_ref()
+        .map(|path| {
+            read_inventory_claim(
+                session.repository_root(),
+                session.finalized().graph(),
+                path,
+                &target_id,
+                None,
+            )
+        })
         .transpose()?;
     // Imported subject/completeness remain claims. No independent expected
     // subject, configured time/trust policy or verifier is available here.
@@ -102,23 +113,30 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             append_records(
                 &mut facts,
                 &mut comparisons,
-                &format!("{}:{}", binding.unit(), exposure.surface()),
+                &format!("{}:{}:{kind}:{key}", binding.unit(), exposure.surface()),
                 &reconciled,
                 observation.is_some(),
             );
         }
     }
-    let result = ReconcileResultDto {
+    let inventory = prepared_inventory.assessment_dto();
+    let human = if observation.is_some() {
+        "exposure reconciliation completed with unverified inventory"
+    } else {
+        "exposure reconciliation completed without inventory"
+    };
+    let result = ReconcileResultV2Dto {
         kind: CommandIdentity::Reconcile,
         target,
         unit,
+        inventory,
         facts,
         comparisons,
     };
     let envelope = ReportEnvelope::new(
         CommandIdentity::Reconcile,
         Some(session.workspace_digest()),
-        context(offline)?,
+        context(offline, session.evaluation_time())?,
         Some(result),
         evaluation::scope_diagnostics(&derived)?
             .iter()
@@ -127,7 +145,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     )?;
     Ok(CommandExecution {
         payload: OutputPayload {
-            human: "exposure reconciliation completed".to_owned(),
+            human: human.to_owned(),
             json: serde_json::from_slice(
                 &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
             )?,
@@ -136,51 +154,6 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         },
         exit_code: 0,
     })
-}
-
-struct LoadedInventory {
-    observation: InventoryObservation,
-    bytes: Vec<u8>,
-}
-
-fn load_inventory(
-    session: &PreparedSession,
-    path: &str,
-    target: &TargetId,
-) -> Result<LoadedInventory, Box<dyn Error>> {
-    use eqm_manifest::confined::{ConfinedReadError, read_confined};
-
-    let relative = RepoPath::new(path)?;
-    let bytes = read_confined(
-        session.repository_root(),
-        std::path::Path::new(relative.as_str()),
-        eqm_domain::MAX_RAW_EVIDENCE_BYTES,
-    )
-    .map_err(|error| -> Box<dyn Error> {
-        match error {
-            ConfinedReadError::Symlink | ConfinedReadError::WrongType => {
-                "inventory must be a regular repository file".into()
-            }
-            ConfinedReadError::TooLarge => "inventory exceeds the protocol bound".into(),
-            _ => error.into(),
-        }
-    })?;
-    let inventory = InventoryDto::from_json(&bytes)?;
-    let adapter = inventory.adapter.parse()?;
-    let digest = inventory.adapter_digest.parse()?;
-    let matches = session
-        .finalized()
-        .graph()
-        .adapter_locks()
-        .values()
-        .filter(|lock| lock.id == adapter && lock.digest == digest)
-        .collect::<Vec<_>>();
-    if matches.len() != 1 {
-        return Err("inventory adapter did not resolve to one exact lock pin".into());
-    }
-    let definition = discover::definition(matches[0])?;
-    let observation = validate_inventory_claim(&definition, target, inventory)?;
-    Ok(LoadedInventory { observation, bytes })
 }
 
 fn append_records(
@@ -307,8 +280,10 @@ fn option<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
         .and_then(Option::as_deref)
 }
 
-fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let instant = eqm_application::host_evaluation_second()?;
+fn context(
+    offline: bool,
+    instant: UtcInstant,
+) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),
@@ -346,6 +321,10 @@ mod tests {
         let execution = execute(parsed, root)?;
         assert_eq!(execution.exit_code, 0);
         assert_eq!(execution.payload.json["command"], "reconcile");
+        let assessment = &execution.payload.json["result"]["inventory"];
+        assert_eq!(assessment["status"], "unknown");
+        assert!(assessment.get("completeness").is_none());
+        assert!(assessment.get("raw_digest").is_none());
         assert!(
             execution.payload.json["result"]["facts"]
                 .as_array()
@@ -364,16 +343,24 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_inventory_attributes_fail_at_locked_adapter_reconcile_ingress()
+    fn locked_static_inventory_stays_unverified_and_reconciliation_preserves_authority()
     -> Result<(), Box<dyn Error>> {
         let repository = crate::test_support::example_repository()?;
         let root = repository.path();
         let adapter_digest = eqm_domain::Sha256Digest::hash_content(b"adapter-fixture").to_string();
+        let binding_path = root.join("eqm/bindings/android.auth_signup.toml");
+        let mut binding = fs::read_to_string(&binding_path)?;
+        binding.push_str(
+            "\n[[exposures]]\nsurface = \"account.create.signup.identifier\"\nstate = \"required\"\nroute = \"restore\"\n",
+        );
+        fs::write(&binding_path, &binding)?;
         let mut lock = fs::read_to_string(root.join("eqm.lock"))?;
         lock.push_str(&format!(
             "\n[[adapters]]\nid = \"adapter.test\"\nversion = \"1.0.0\"\nsource = \"https://example.com/adapters/test\"\nresolved = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndigest = \"{adapter_digest}\"\nprotocol = 1\n"
         ));
         fs::write(root.join("eqm.lock"), lock)?;
+        let authored = fs::read(root.join("eqm.toml"))?;
+        let locked = fs::read(root.join("eqm.lock"))?;
         let request = SessionRequest::new(Default::default(), crate::cli::CommandName::Reconcile);
         let session = prepare(&request, root)?;
         let target = TargetId::new("android")?;
@@ -405,15 +392,19 @@ mod tests {
             }],
             "diagnostics": []
         });
-        let digest =
-            eqm_domain::Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&inventory)?)
-                .to_string();
-        inventory["inventory_digest"] = serde_json::json!(digest);
+        set_inventory_digest(&mut inventory)?;
         let valid_text = serde_json::to_string(&inventory)?;
         fs::write(root.join("inventory.valid.json"), &valid_text)?;
 
         // The positive control genuinely succeeds at the locked-adapter ingress.
-        let valid = load_inventory(&session, "inventory.valid.json", &target)?;
+        let graph = session.finalized().graph();
+        let valid = read_inventory_claim(
+            root,
+            graph,
+            &RepoPath::new("inventory.valid.json")?,
+            &target,
+            None,
+        )?;
         assert!(valid.observation.inventory().is_some());
         assert!(!valid.observation.can_prove_absence());
 
@@ -432,8 +423,15 @@ mod tests {
             || ("surface", exposure.surface().as_str()),
             |route| ("route", route.as_str()),
         );
-        for present in [false, true] {
+        let validator = jsonschema::draft202012::new(&eqm_protocol::command_result_schema_v2()?)?;
+        for (completeness, present) in [
+            ("complete", false),
+            ("complete", true),
+            ("partial", false),
+            ("partial", true),
+        ] {
             let mut claim = inventory.clone();
+            claim["completeness"] = serde_json::json!(completeness);
             claim["entries"] = if present {
                 serde_json::json!([{
                     "kind": kind, "key": key, "attributes": {}, "source": "src/home.ts"
@@ -441,18 +439,43 @@ mod tests {
             } else {
                 serde_json::json!([])
             };
-            claim
-                .as_object_mut()
-                .ok_or("claim")?
-                .remove("inventory_digest");
-            claim["inventory_digest"] = serde_json::json!(
-                eqm_domain::Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&claim)?)
-                    .to_string()
-            );
-            fs::write(
-                root.join("inventory.consume.json"),
-                serde_json::to_vec(&claim)?,
+            set_inventory_digest(&mut claim)?;
+            let bytes = serde_json::to_vec(&claim)?;
+            let path = root.join("inventory.consume.json");
+            fs::write(&path, &bytes)?;
+            let ParseOutcome::Run(static_discovery) = parse([
+                "discover",
+                "--target",
+                "android",
+                "--adapter",
+                "adapter.test",
+                "--inventory",
+                "inventory.consume.json",
+                "--offline",
+            ])?
+            else {
+                return Err("unexpected help".into());
+            };
+            let imported = super::super::discover::execute_cancellable(
+                static_discovery,
+                root,
+                &eqm_runner::CancellationToken::default(),
             )?;
+            assert_eq!(
+                imported.exit_code,
+                if completeness == "complete" { 0 } else { 4 }
+            );
+            assert!(validator.is_valid(&imported.payload.json));
+            let outcome = &imported.payload.json["result"]["outcome"];
+            assert_eq!(outcome["kind"], "imported");
+            assert_eq!(outcome["inventory"], claim);
+            let assessment = &outcome["assessment"];
+            assert_eq!(assessment["status"], "unknown");
+            assert_eq!(assessment["completeness"], completeness);
+            assert_eq!(
+                assessment["raw_digest"],
+                eqm_domain::Sha256Digest::hash_content(&bytes).to_string()
+            );
             let crate::cli::ParseOutcome::Run(parsed) = crate::cli::parse([
                 "reconcile",
                 "--target",
@@ -467,6 +490,9 @@ mod tests {
                 return Err("parse".into());
             };
             let result = execute(parsed, root)?;
+            assert_eq!(result.exit_code, 0);
+            assert!(validator.is_valid(&result.payload.json));
+            assert_eq!(result.payload.json["result"]["inventory"], *assessment);
             let facts = result.payload.json["result"]["facts"]
                 .as_array()
                 .ok_or("facts")?;
@@ -482,8 +508,82 @@ mod tests {
             assert!(discovered.iter().all(|fact| fact["value"] == "unknown"
                 && fact["freshness"] == "unknown"
                 && fact["effective_trust"] == "untrusted_adapter_output"));
+            for route in ["signup", "restore"] {
+                assert!(discovered.iter().any(|fact| {
+                    fact["name"]
+                        .as_str()
+                        .is_some_and(|name| name.ends_with(&format!(":route:{route}:discovered")))
+                }));
+            }
+            let comparisons = result.payload.json["result"]["comparisons"]
+                .as_array()
+                .ok_or("comparisons")?;
+            assert!(comparisons.iter().any(|comparison| {
+                comparison["fact"]
+                    .as_str()
+                    .is_some_and(|fact| fact.ends_with(":discovered"))
+                    && comparison["expected"] == "required"
+                    && comparison["result"] == "unknown"
+            }));
+            assert_eq!(fs::read(&path)?, bytes);
+            assert_eq!(fs::read(root.join("eqm.toml"))?, authored);
+            assert_eq!(fs::read(root.join("eqm.lock"))?, locked);
+            assert_eq!(fs::read_to_string(&binding_path)?, binding);
             assert!(!root.join(".eqm").exists());
         }
+
+        let wrong_adapter = eqm_domain::AdapterId::new("adapter.other")?;
+        assert!(
+            read_inventory_claim(
+                root,
+                graph,
+                &RepoPath::new("inventory.valid.json")?,
+                &target,
+                Some(&wrong_adapter),
+            )
+            .is_err()
+        );
+        assert!(
+            read_inventory_claim(
+                root,
+                graph,
+                &RepoPath::new("inventory.valid.json")?,
+                &TargetId::new("ios")?,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            parse([
+                "discover",
+                "--target",
+                "android",
+                "--adapter",
+                "adapter.test",
+                "--inventory",
+                "inventory.valid.json",
+                "--approve-plan",
+                &adapter_digest,
+            ])
+            .is_err()
+        );
+
+        let mut wrong_subject = inventory;
+        wrong_subject["subject"]["scope"]["target"] = serde_json::json!("ios");
+        set_inventory_digest(&mut wrong_subject)?;
+        let wrong_subject_path = RepoPath::new("inventory.wrong-subject.json")?;
+        fs::write(
+            root.join(wrong_subject_path.as_str()),
+            serde_json::to_vec(&wrong_subject)?,
+        )?;
+        let wrong_subject = read_inventory_claim(root, graph, &wrong_subject_path, &target, None);
+        assert_eq!(
+            wrong_subject
+                .err()
+                .map(|error| error.to_string())
+                .as_deref(),
+            Some("inventory subject does not identify the requested target")
+        );
 
         // The mutant differs only by a second, differently-valued `enabled`
         // member, so it must fail as an ambiguous duplicate parse at the same
@@ -497,11 +597,28 @@ mod tests {
             "duplicate mutation did not apply"
         );
         fs::write(root.join("inventory.duplicate.json"), duplicate_text)?;
-        let duplicate = load_inventory(&session, "inventory.duplicate.json", &target);
+        let duplicate = read_inventory_claim(
+            root,
+            graph,
+            &RepoPath::new("inventory.duplicate.json")?,
+            &target,
+            None,
+        );
         assert_eq!(
             duplicate.err().map(|error| error.to_string()).as_deref(),
             Some("Json")
         );
+        Ok(())
+    }
+
+    fn set_inventory_digest(inventory: &mut serde_json::Value) -> Result<(), Box<dyn Error>> {
+        inventory
+            .as_object_mut()
+            .ok_or("inventory object")?
+            .remove("inventory_digest");
+        let digest =
+            eqm_domain::Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&inventory)?);
+        inventory["inventory_digest"] = serde_json::json!(digest.to_string());
         Ok(())
     }
 }

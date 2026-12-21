@@ -430,6 +430,11 @@ where
                     takes_value: true,
                     repeatable: false,
                 },
+                OptionSpec {
+                    name: "--inventory",
+                    takes_value: true,
+                    repeatable: false,
+                },
             ],
         ),
         "reconcile" => (
@@ -716,6 +721,14 @@ fn validate_command(
     }
     if options.contains_key("--check") && options.contains_key("--dry-run") {
         return Err(usage("fmt --check cannot be combined with --dry-run"));
+    }
+    if name == CommandName::Discover
+        && options.contains_key("--inventory")
+        && options.contains_key("--approve-plan")
+    {
+        return Err(usage(
+            "discover --inventory cannot be combined with --approve-plan",
+        ));
     }
     if name == CommandName::McpServe
         && options.contains_key("--allow-verify") != options.contains_key("--audit-output")

@@ -1,31 +1,27 @@
-//! Explicit invocation of one digest-pinned, locally installed adapter.
+//! Static inventory inspection and explicitly approved adapter acquisition.
 
 use super::CommandExecution;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use eqm_application::acquisition::{DiscoveryExecutionError, execute_discovery};
+use eqm_application::inventory::{locked_discovery_definition, read_inventory_claim};
+use eqm_application::prepare_inventory_facts;
 use eqm_application::source::inspect_development_identity;
 use eqm_domain::{
-    AdapterDefinition, AdapterId, AdapterLimits, Diagnostic, DiagnosticCode, DurationMillis,
-    InventoryCompleteness, PositiveCount, Severity, Sha256Digest, TargetId,
+    AdapterDefinition, AdapterId, Diagnostic, DiagnosticCode, InventoryCompleteness, RepoPath,
+    Severity, Sha256Digest, TargetId, UtcInstant,
 };
 use eqm_protocol::{
     ADAPTER_REQUEST_SCHEMA, AdapterLimitsDto, AdapterOperationDto, CommandIdentity, DiagnosticDto,
-    DiscoverResultDto, EvaluationModeDto, EvidenceSubjectDto, InventoryDto, InvocationContextDto,
-    ReportEnvelope, ScopeSubjectDto,
+    DiscoverResultV2Dto, DiscoveryOutcomeDto, EvaluationModeDto, EvidenceSubjectDto,
+    InventoryAssessmentDto, InvocationContextDto, ReportEnvelope, ScopeSubjectDto,
 };
 use eqm_runner::{AdapterExecutionAuthority, CancellationToken, validate_inventory_response};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-const TIMEOUT_MS: u64 = 30_000;
-const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_ENTRIES: u64 = 250_000;
-const MAX_DEPTH: u64 = 64;
-
-/// Discovers inventory under the acquisition lifecycle.
+/// Imports a static observation or discovers inventory under the acquisition lifecycle.
 pub fn execute_cancellable(
     parsed: ParsedCli,
     start: &Path,
@@ -41,33 +37,16 @@ pub fn execute_cancellable(
     let target = option(&parsed, "--target")
         .ok_or("target required")?
         .to_owned();
+    let inventory_path = option(&parsed, "--inventory")
+        .map(RepoPath::new)
+        .transpose()?;
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
     if cancellation.is_cancelled() {
         return cancelled_discovery(&session, offline);
     }
-    if offline {
-        return adapter_failure(
-            &session,
-            offline,
-            "native discovery cannot enforce offline execution".into(),
-        );
-    }
     let graph = session.finalized().graph();
     let adapter_id = AdapterId::new(adapter.as_str())?;
-    let matches = graph
-        .adapter_locks()
-        .values()
-        .filter(|lock| lock.id == adapter_id)
-        .collect::<Vec<_>>();
-    if matches.len() != 1 {
-        return adapter_failure(
-            &session,
-            offline,
-            format!("adapter `{adapter}` did not resolve to exactly one committed pin"),
-        );
-    }
-    let lock = matches[0];
     let target_id = TargetId::new(target.as_str())?;
     let Some(target_authority) = graph.targets().get(&target_id) else {
         return adapter_failure(
@@ -76,20 +55,76 @@ pub fn execute_cancellable(
             format!("target `{target}` was not found"),
         );
     };
-    let definition = definition(lock)?;
+    if let Some(path) = inventory_path {
+        let imported = read_inventory_claim(
+            session.repository_root(),
+            graph,
+            &path,
+            &target_id,
+            Some(&adapter_id),
+        )?;
+        if cancellation.is_cancelled() {
+            return cancelled_discovery(&session, offline);
+        }
+        let assessment = prepare_inventory_facts(
+            Some(&imported.observation),
+            Some(&imported.bytes),
+            None,
+            None,
+            session.evaluation_time(),
+            None,
+        )
+        .assessment_dto();
+        let inventory = imported
+            .observation
+            .inventory()
+            .cloned()
+            .ok_or("missing imported inventory")?;
+        return render_observation(
+            &session,
+            offline,
+            DiscoverResultV2Dto {
+                kind: CommandIdentity::Discover,
+                adapter,
+                target,
+                outcome: DiscoveryOutcomeDto::Imported {
+                    inventory: Box::new(inventory),
+                    assessment,
+                },
+            },
+            Vec::new(),
+            imported.observation.completeness(),
+        );
+    }
+    if offline {
+        return adapter_failure(
+            &session,
+            offline,
+            "native discovery cannot enforce offline execution".into(),
+        );
+    }
+    let mut matches = graph
+        .adapter_locks()
+        .values()
+        .filter(|lock| lock.id == adapter_id);
+    let Some(lock) = matches.next().filter(|_| matches.next().is_none()) else {
+        return adapter_failure(
+            &session,
+            offline,
+            format!("adapter `{adapter}` did not resolve to exactly one committed pin"),
+        );
+    };
+    let definition = locked_discovery_definition(lock)?;
     let target_root = session
         .repository_root()
         .join(target_authority.root().as_str());
-    let target_root = match target_root.canonicalize() {
-        Ok(path) => path,
-        Err(_) => {
-            return adapter_failure(
-                &session,
-                offline,
-                format!("adapter target root for `{target}` is unavailable"),
-            );
-        }
-    };
+    if eqm_manifest::confined::directory_posix_identity(&target_root).is_err() {
+        return adapter_failure(
+            &session,
+            offline,
+            format!("adapter target root for `{target}` is unavailable as an exact directory"),
+        );
+    }
     let request = adapter_request(&session, &definition, &target_id, &target_root)?;
     let authority = AdapterExecutionAuthority {
         executable: installed_executable(session.repository_root(), definition.digest()),
@@ -98,6 +133,26 @@ pub fn execute_cancellable(
     };
     let response = match execute_discovery(&definition, &request, &authority, approval, offline) {
         Ok(response) => response,
+        Err(DiscoveryExecutionError::ApprovalRequired(digest)) => {
+            let diagnostic = adapter_diagnostic(format!(
+                "adapter `{adapter}` invocation failed: {}",
+                DiscoveryExecutionError::ApprovalRequired(digest)
+            ))?;
+            return render(
+                &session,
+                offline,
+                Some(DiscoverResultV2Dto {
+                    kind: CommandIdentity::Discover,
+                    adapter,
+                    target,
+                    outcome: DiscoveryOutcomeDto::ApprovalRequired {
+                        plan_digest: digest.to_string(),
+                    },
+                }),
+                vec![DiagnosticDto::from_domain(&diagnostic)],
+                4,
+            );
+        }
         Err(DiscoveryExecutionError::Adapter(eqm_runner::AdapterInvocationError::Cancelled)) => {
             return cancelled_discovery(&session, offline);
         }
@@ -130,48 +185,33 @@ pub fn execute_cancellable(
     if cancellation.is_cancelled() {
         return cancelled_discovery(&session, offline);
     }
-    let blocking = observation.completeness() != InventoryCompleteness::Complete;
-    let mut diagnostics = response_diagnostics;
-    if blocking {
-        diagnostics.push(DiagnosticDto::from_domain(&adapter_diagnostic(format!(
-            "adapter `{adapter}` returned {} inventory",
-            observation.completeness()
-        ))?));
-    }
-    diagnostics.sort_unstable();
-    let result = DiscoverResultDto {
+    // A validated native response carries structural claims. We have neither
+    // the original standalone inventory bytes nor a protected verifier here.
+    let assessment = prepare_inventory_facts(
+        Some(&observation),
+        None,
+        None,
+        None,
+        session.evaluation_time(),
+        None,
+    )
+    .assessment_dto();
+    let result = DiscoverResultV2Dto {
         kind: CommandIdentity::Discover,
         adapter,
         target,
-        inventory,
+        outcome: DiscoveryOutcomeDto::Executed {
+            inventory: Box::new(inventory),
+            assessment,
+        },
     };
-    render(
+    render_observation(
         &session,
         offline,
-        Some(result),
-        diagnostics,
-        if blocking { 4 } else { 0 },
+        result,
+        response_diagnostics,
+        observation.completeness(),
     )
-}
-
-pub(super) fn definition(
-    lock: &eqm_domain::AdapterLockIdentity,
-) -> Result<AdapterDefinition, Box<dyn Error>> {
-    Ok(AdapterDefinition::new(
-        lock.id.clone(),
-        lock.version.clone(),
-        lock.source.clone(),
-        lock.digest,
-        lock.protocol,
-        InventoryCompleteness::Complete,
-        AdapterLimits::new(
-            DurationMillis::new(TIMEOUT_MS)?,
-            PositiveCount::new(MAX_INPUT_BYTES)?,
-            PositiveCount::new(MAX_OUTPUT_BYTES)?,
-            PositiveCount::new(MAX_ENTRIES)?,
-            PositiveCount::new(MAX_DEPTH)?,
-        )?,
-    )?)
 }
 
 fn adapter_request(
@@ -196,6 +236,7 @@ fn adapter_request_with_random(
     let (repository, source_commit) =
         inspect_development_identity(session.repository_root(), &git)?;
     let request_id = invocation_request_id(random)?;
+    let limits = definition.limits();
     Ok(eqm_protocol::AdapterRequestDto {
         schema: ADAPTER_REQUEST_SCHEMA.to_string(),
         request_id,
@@ -217,11 +258,11 @@ fn adapter_request_with_random(
         target: target.as_str().to_owned(),
         target_root: target_root.to_string_lossy().into_owned(),
         limits: AdapterLimitsDto {
-            timeout_ms: TIMEOUT_MS,
-            max_input_bytes: MAX_INPUT_BYTES,
-            max_output_bytes: MAX_OUTPUT_BYTES,
-            max_entries: MAX_ENTRIES,
-            max_depth: MAX_DEPTH,
+            timeout_ms: limits.timeout().get(),
+            max_input_bytes: limits.max_input_bytes().get(),
+            max_output_bytes: limits.max_output_bytes().get(),
+            max_entries: limits.max_entries().get(),
+            max_depth: limits.max_depth().get(),
         },
     })
 }
@@ -250,7 +291,7 @@ fn adapter_failure(
     message: String,
 ) -> Result<CommandExecution, Box<dyn Error>> {
     let diagnostic = adapter_diagnostic(message)?;
-    render::<InventoryDto>(
+    render(
         session,
         offline,
         None,
@@ -263,7 +304,7 @@ fn cancelled_discovery(
     session: &PreparedSession,
     offline: bool,
 ) -> Result<CommandExecution, Box<dyn Error>> {
-    render::<InventoryDto>(
+    render(
         session,
         offline,
         None,
@@ -283,23 +324,62 @@ fn adapter_diagnostic(message: String) -> Result<Diagnostic, Box<dyn Error>> {
     )?)
 }
 
-fn render<I: serde::Serialize>(
+fn render_observation(
     session: &PreparedSession,
     offline: bool,
-    result: Option<DiscoverResultDto<I>>,
+    result: DiscoverResultV2Dto,
+    mut diagnostics: Vec<DiagnosticDto>,
+    completeness: InventoryCompleteness,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    let complete = completeness == InventoryCompleteness::Complete;
+    if !complete {
+        diagnostics.push(DiagnosticDto::from_domain(&adapter_diagnostic(format!(
+            "adapter `{}` claimed {completeness} inventory",
+            result.adapter
+        ))?));
+    }
+    diagnostics.sort_unstable();
+    render(
+        session,
+        offline,
+        Some(result),
+        diagnostics,
+        if complete { 0 } else { 4 },
+    )
+}
+
+fn render(
+    session: &PreparedSession,
+    offline: bool,
+    result: Option<DiscoverResultV2Dto>,
     diagnostics: Vec<DiagnosticDto>,
     exit_code: u8,
 ) -> Result<CommandExecution, Box<dyn Error>> {
-    let human = match exit_code {
-        0 => "adapter discovery completed",
-        super::ACQUISITION_CANCELLED_EXIT => "adapter discovery cancelled",
-        _ => "adapter discovery failed",
-    }
-    .to_owned();
+    let human = match result.as_ref().map(|result| &result.outcome) {
+        Some(DiscoveryOutcomeDto::ApprovalRequired { plan_digest }) => {
+            format!("executable discovery requires approval of plan {plan_digest}")
+        }
+        Some(DiscoveryOutcomeDto::Executed { assessment, .. }) => {
+            format!(
+                "adapter discovery recorded an observation with {} eligibility",
+                eligibility(assessment)
+            )
+        }
+        Some(DiscoveryOutcomeDto::Imported { assessment, .. }) => {
+            format!(
+                "static discovery read an observation with {} eligibility",
+                eligibility(assessment)
+            )
+        }
+        None if exit_code == super::ACQUISITION_CANCELLED_EXIT => {
+            "adapter discovery cancelled".into()
+        }
+        None => "adapter discovery failed".into(),
+    };
     let envelope = ReportEnvelope::new(
         CommandIdentity::Discover,
         Some(session.workspace_digest()),
-        context(offline)?,
+        context(offline, session.evaluation_time())?,
         result,
         diagnostics,
     )?;
@@ -316,6 +396,13 @@ fn render<I: serde::Serialize>(
     })
 }
 
+const fn eligibility(assessment: &InventoryAssessmentDto) -> &'static str {
+    match assessment {
+        InventoryAssessmentDto::Unknown { .. } => "unknown",
+        InventoryAssessmentDto::CurrentVerified { .. } => "current verified",
+    }
+}
+
 fn option<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
     parsed
         .command
@@ -325,8 +412,10 @@ fn option<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
         .and_then(Option::as_deref)
 }
 
-fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    let instant = eqm_application::host_evaluation_second()?;
+fn context(
+    offline: bool,
+    instant: UtcInstant,
+) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
     Ok(InvocationContextDto::new(
         EvaluationModeDto::Development,
         Vec::new(),
@@ -403,7 +492,14 @@ mod tests {
             ],
         )?;
         let lock_path = root.join("eqm.lock");
-        let script = b"#!/bin/sh\nprintf ran > adapter-marker\nexit 9\n";
+        let script = br#"#!/bin/sh
+IFS= read -r request || [ -n "$request" ] || exit 8
+nonce=${request#*\"request_id\":\"}
+nonce=${nonce%%\"*}
+printf ran > adapter-marker
+printf '{"request_id":"%s",' "$nonce"
+/bin/cat response-body.json
+"#;
         let digest = Sha256Digest::hash_content(script);
         let executable = installed_executable(root, digest);
         fs::create_dir_all(executable.parent().ok_or("adapter parent")?)?;
@@ -413,6 +509,48 @@ mod tests {
             "schema = \"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/manifest/lock.schema.json\"\nversion = 1\n\n[[adapters]]\nid = \"adapter.test\"\nversion = \"1.0.0\"\nsource = \"https://example.com/adapters/test\"\nresolved = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndigest = \"{digest}\"\nprotocol = 1\n"
         );
         fs::write(&lock_path, lock)?;
+        let session = prepare(
+            &SessionRequest::new(Default::default(), crate::cli::CommandName::Discover),
+            root,
+        )?;
+        let graph = session.finalized().graph();
+        let definition = locked_discovery_definition(
+            graph
+                .adapter_locks()
+                .values()
+                .next()
+                .ok_or("fixture lock")?,
+        )?;
+        let target = TargetId::new("android")?;
+        let target_root = root.join("apps/android").canonicalize()?;
+        let request = adapter_request(&session, &definition, &target, &target_root)?;
+        let mut inventory = serde_json::json!({
+            "schema": eqm_protocol::INVENTORY_SCHEMA.to_string(),
+            "adapter": request.adapter,
+            "adapter_digest": request.adapter_digest,
+            "target": request.target,
+            "subject": request.subject,
+            "generated_at": "2026-08-07T12:00:00Z",
+            "completeness": "complete",
+            "entries": [],
+            "diagnostics": []
+        });
+        inventory["inventory_digest"] = serde_json::json!(
+            Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(&inventory)?).to_string()
+        );
+        let response = serde_json::to_string(&serde_json::json!({
+            "schema": eqm_protocol::ADAPTER_RESPONSE_SCHEMA.to_string(),
+            "adapter": inventory["adapter"],
+            "adapter_digest": inventory["adapter_digest"],
+            "status": "ok",
+            "inventory": inventory,
+            "diagnostics": []
+        }))?;
+        fs::write(
+            target_root.join("response-body.json"),
+            response.strip_prefix('{').ok_or("response object")?,
+        )?;
+        let validator = jsonschema::draft202012::new(&eqm_protocol::command_result_schema_v2()?)?;
         (|| {
             let ParseOutcome::Run(parsed) = parse([
                 "discover",
@@ -433,14 +571,29 @@ mod tests {
                 execution.payload.json["diagnostics"][0]["code"],
                 "EQM-E0700"
             );
-            assert!(execution.payload.json["result"].is_null());
+            let outcome = &execution.payload.json["result"]["outcome"];
+            assert_eq!(outcome["kind"], "approval_required");
+            assert!(validator.is_valid(&execution.payload.json));
             let marker = root.join("apps/android/adapter-marker");
             assert!(!marker.exists());
-            let message = execution.payload.json["diagnostics"][0]["message"]
-                .as_str()
-                .ok_or("approval diagnostic")?;
-            let digest = message.strip_prefix("adapter `adapter.test` invocation failed: discovery requires approval of plan ")
-                .ok_or("approval digest")?;
+            let digest = outcome["plan_digest"].as_str().ok_or("approval digest")?;
+            let stale_digest = Sha256Digest::hash_content(b"stale approval").to_string();
+            let ParseOutcome::Run(stale) = parse([
+                "discover",
+                "--adapter",
+                "adapter.test",
+                "--target",
+                "android",
+                "--approve-plan",
+                &stale_digest,
+            ])?
+            else {
+                return Err("unexpected help".into());
+            };
+            let stale = execute(stale, root)?;
+            assert_eq!(stale.exit_code, 4);
+            assert_eq!(stale.payload.json["result"]["outcome"], *outcome);
+            assert!(!marker.exists());
             let ParseOutcome::Run(approved) = parse([
                 "discover",
                 "--adapter",
@@ -454,7 +607,32 @@ mod tests {
                 return Err("unexpected help".into());
             };
             let approved = execute(approved, root)?;
-            assert_eq!(approved.exit_code, 4);
+            assert_eq!(approved.exit_code, 0, "{}", approved.payload.json);
+            assert!(validator.is_valid(&approved.payload.json));
+            let observed = &approved.payload.json["result"]["outcome"];
+            assert_eq!(observed["kind"], "executed");
+            assert_eq!(observed["inventory"], inventory);
+            assert_eq!(observed["assessment"]["status"], "unknown");
+            assert_eq!(observed["assessment"]["completeness"], "complete");
+            assert!(observed["assessment"].get("raw_digest").is_none());
+            let mut invalid = approved.payload.json.clone();
+            invalid["result"]["outcome"]["inventory"] = serde_json::json!({});
+            assert!(!validator.is_valid(&invalid));
+            let mut invalid = approved.payload.json.clone();
+            invalid["result"]["outcome"]["assessment"]["status"] =
+                serde_json::json!("current_verified");
+            assert!(!validator.is_valid(&invalid));
+            invalid["result"]["outcome"]["assessment"]["raw_digest"] =
+                inventory["inventory_digest"].clone();
+            assert!(
+                !validator.is_valid(&invalid),
+                "rejected reasons imply Unknown"
+            );
+            invalid["result"]["outcome"]["assessment"]
+                .as_object_mut()
+                .ok_or("assessment object")?
+                .remove("reasons");
+            assert!(validator.is_valid(&invalid));
             assert_eq!(fs::read_to_string(&marker)?, "ran");
             fs::remove_file(&marker)?;
             let ParseOutcome::Run(offline) = parse([
@@ -494,6 +672,29 @@ mod tests {
                     .ok_or("pin diagnostic")?
                     .contains("PinMismatch")
             );
+            let alias_destination = root.join("apps/other");
+            fs::rename(root.join("apps/android"), &alias_destination)?;
+            std::os::unix::fs::symlink(&alias_destination, root.join("apps/android"))?;
+            let ParseOutcome::Run(aliased) = parse([
+                "discover",
+                "--adapter",
+                "adapter.test",
+                "--target",
+                "android",
+            ])?
+            else {
+                return Err("unexpected help".into());
+            };
+            let aliased = execute(aliased, root)?;
+            assert_eq!(aliased.exit_code, 4);
+            assert!(aliased.payload.json.get("result").is_none());
+            assert!(
+                aliased.payload.json["diagnostics"][0]["message"]
+                    .as_str()
+                    .ok_or("aliased directory diagnostic")?
+                    .contains("unavailable as an exact directory")
+            );
+            assert!(!alias_destination.join("adapter-marker").exists());
             Ok::<_, Box<dyn Error>>(())
         })()
     }
