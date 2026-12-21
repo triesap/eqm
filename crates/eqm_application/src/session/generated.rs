@@ -95,7 +95,7 @@ fn inspect_namespace(repository: &Path, mut remaining: usize) -> Result<(), Box<
                 &mut remaining,
                 WorkspaceWalkLimits::default().depth,
             )?,
-            Some("results" | "adapters" | "releases" | "runtime-facts") => {
+            Some("results" | "adapters" | "releases" | "runtime-facts" | "audit") => {
                 let files = entries(repository, &area, &mut remaining)?;
                 inspect_files(repository, &area, &files)?;
             }

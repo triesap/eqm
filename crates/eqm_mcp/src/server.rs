@@ -1,7 +1,8 @@
 //! Current-version line-framed JSON-RPC MCP stdio server.
 
+use crate::tools::{call_verify_tool, validate_verify_input};
 use crate::{
-    McpReadToolHandler, McpResourceUri, PreparedMcpSession, call_read_tool, call_verify_tool,
+    McpReadToolHandler, McpResourceUri, PreparedMcpSession, ResourceTrust, call_read_tool,
     list_resources, read_resource, read_tool_schemas, verify_tool_schema,
 };
 use eqm_domain::Sha256Digest;
@@ -21,8 +22,9 @@ pub fn serve(
     mut input: impl BufRead,
     mut output: impl Write,
     allow_verify: bool,
-    mut audit: Option<&mut dyn Write>,
+    audit: Option<&mut dyn Write>,
 ) -> Result<(), McpServerError> {
+    let mut verification_audit = audit.filter(|_| allow_verify);
     let mut initialized = false;
     let mut frame = Vec::new();
     loop {
@@ -69,8 +71,7 @@ pub fn serve(
             handler,
             object,
             &mut initialized,
-            allow_verify,
-            &mut audit,
+            &mut verification_audit,
         );
         if !notification {
             write_response(&mut output, response.unwrap_or_else(|response| response))?;
@@ -123,8 +124,7 @@ fn dispatch(
     handler: &impl McpReadToolHandler,
     object: &Map<String, Value>,
     initialized: &mut bool,
-    allow_verify: bool,
-    audit: &mut Option<&mut dyn Write>,
+    verification_audit: &mut Option<&mut dyn Write>,
 ) -> Result<Value, Value> {
     let id = object.get("id").cloned().unwrap_or(Value::Null);
     if object
@@ -181,9 +181,13 @@ fn dispatch(
                 .map_err(|_| error(id.clone(), -32602, "invalid resource URI"))?;
             let resource = read_resource(session, &uri)
                 .map_err(|_| error(id.clone(), -32602, "resource unavailable"))?;
+            let trust = match resource.trust {
+                ResourceTrust::TrustedAuthority => "eqm_authority",
+                ResourceTrust::Mixed => "mixed_with_untrusted_product_data",
+            };
             Ok(success(
                 id,
-                json!({"contents":[{"uri":resource.uri.to_string(),"mimeType":"application/json","text":resource.text}]}),
+                json!({"contents":[{"uri":resource.uri.to_string(),"mimeType":"application/json","text":resource.text,"_meta":{"eqm.dev/contentTrust":trust}}]}),
             ))
         }
         "tools/list" => {
@@ -191,7 +195,7 @@ fn dispatch(
                 .into_iter()
                 .map(|(name, input_schema)| json!({"name":name,"inputSchema":input_schema}))
                 .collect::<Vec<_>>();
-            if allow_verify {
+            if verification_audit.is_some() {
                 tools.push(json!({"name":"eqm_verify","inputSchema":verify_tool_schema()}));
             }
             Ok(success(id, json!({"tools":tools})))
@@ -215,10 +219,15 @@ fn dispatch(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let result = if name == "eqm_verify" {
-                if !allow_verify || audit.is_none() {
+                if id.is_null() {
                     return Err(error(id, -32601, "tool not available"));
                 }
-                write_audit(session, audit, &arguments, "authorized")
+                let audit = verification_audit
+                    .as_deref_mut()
+                    .ok_or_else(|| error(id.clone(), -32601, "tool not available"))?;
+                validate_verify_input(&arguments)
+                    .map_err(|_| error(id.clone(), -32602, "tool call rejected"))?;
+                write_audit(session, audit, &arguments, "admitted")
                     .map_err(|_| error(id.clone(), -32603, "audit unavailable"))?;
                 let result = call_verify_tool(handler, &arguments);
                 write_audit(
@@ -226,7 +235,7 @@ fn dispatch(
                     audit,
                     &arguments,
                     if result.is_ok() {
-                        "executed"
+                        "result_returned"
                     } else {
                         "rejected"
                     },
@@ -248,7 +257,7 @@ fn dispatch(
 
 fn write_audit(
     session: &PreparedMcpSession<'_>,
-    audit: &mut Option<&mut dyn Write>,
+    audit: &mut dyn Write,
     arguments: &Value,
     decision: &str,
 ) -> Result<(), McpServerError> {
@@ -261,9 +270,8 @@ fn write_audit(
     });
     let mut bytes = serde_json::to_vec(&record).map_err(|_| McpServerError::Protocol)?;
     bytes.push(b'\n');
-    let sink = audit.as_deref_mut().ok_or(McpServerError::Io)?;
-    sink.write_all(&bytes).map_err(|_| McpServerError::Io)?;
-    sink.flush().map_err(|_| McpServerError::Io)
+    audit.write_all(&bytes).map_err(|_| McpServerError::Io)?;
+    audit.flush().map_err(|_| McpServerError::Io)
 }
 
 fn success(id: Value, result: Value) -> Value {

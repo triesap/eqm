@@ -1,6 +1,7 @@
 //! Closed read-only tool schemas and delegation boundary.
 
 use eqm_application::query::{CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE};
+use eqm_domain::{TargetId, UnitId};
 use eqm_protocol::RESULT_SCHEMA;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -41,7 +42,7 @@ pub trait McpReadToolHandler {
     /// Invokes one already validated read-only tool.
     fn invoke(&self, tool: ReadTool, input: &Value) -> Result<Value, McpToolError>;
 
-    /// Invokes the separately authorized evidence-executing tool.
+    /// Returns a preview for an admitted verification request.
     fn invoke_verify(&self, _input: &Value) -> Result<Value, McpToolError> {
         Err(McpToolError::Invocation)
     }
@@ -78,18 +79,17 @@ pub fn read_tool_schemas() -> BTreeMap<&'static str, Value> {
     .collect()
 }
 
-/// Returns the closed schema for the separately authorized verify tool.
+/// Returns the closed schema for the separately authorized verification preview.
 #[must_use]
 pub fn verify_tool_schema() -> Value {
-    schema(&[], &["unit", "target", "affected", "baseline", "dry_run"])
+    schema(&["dry_run"], &["unit", "target", "dry_run"])
 }
 
-/// Validates and invokes an already authorized verify request.
-pub fn call_verify_tool(
+/// Invokes a verify request admitted and audited by the server.
+pub(super) fn call_verify_tool(
     handler: &impl McpReadToolHandler,
     input: &Value,
 ) -> Result<McpToolResult, McpToolError> {
-    validate_verify_input(input)?;
     let structured_content = handler.invoke_verify(input)?;
     validate_command_envelope("verify", &structured_content)?;
     Ok(McpToolResult { structured_content })
@@ -155,25 +155,25 @@ fn validate_input(tool: ReadTool, input: &Value) -> Result<(), McpToolError> {
     Ok(())
 }
 
-fn validate_verify_input(input: &Value) -> Result<(), McpToolError> {
+pub(super) fn validate_verify_input(input: &Value) -> Result<(), McpToolError> {
     let object = input.as_object().ok_or(McpToolError::InvalidInput)?;
-    let allowed = ["unit", "target", "affected", "baseline", "dry_run"];
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+    if object.get("dry_run").and_then(Value::as_bool) != Some(true) {
         return Err(McpToolError::InvalidInput);
     }
     for (key, value) in object {
         let valid = match key.as_str() {
-            "affected" | "dry_run" => value.is_boolean(),
-            _ => value.as_str().is_some_and(|value| !value.is_empty()),
+            "dry_run" => true,
+            "unit" => value
+                .as_str()
+                .is_some_and(|value| UnitId::new(value).is_ok()),
+            "target" => value
+                .as_str()
+                .is_some_and(|value| TargetId::new(value).is_ok()),
+            _ => false,
         };
         if !valid {
             return Err(McpToolError::InvalidInput);
         }
-    }
-    if object.get("affected").and_then(Value::as_bool) == Some(true)
-        && !object.contains_key("baseline")
-    {
-        return Err(McpToolError::InvalidInput);
     }
     Ok(())
 }
@@ -209,7 +209,7 @@ fn schema(required: &[&str], allowed: &[&str]) -> Value {
                     "maximum":CONTEXT_BYTE_BUDGET_RANGE.end()}),
                 "max_depth" => json!({"type":"integer","minimum":CONTEXT_DEPTH_RANGE.start(),
                     "maximum":CONTEXT_DEPTH_RANGE.end()}),
-                "affected" | "dry_run" => json!({"type":"boolean"}),
+                "dry_run" => json!({"type":"boolean","const":true}),
                 "paths" | "units" | "targets" => {
                     json!({"type":"array","items":{"type":"string"},"uniqueItems":true})
                 }
@@ -278,6 +278,11 @@ mod tests {
                 .any(|name| name.contains("waiver"))
         );
         assert_eq!(verify_tool_schema()["additionalProperties"], false);
+        assert_eq!(verify_tool_schema()["required"], json!(["dry_run"]));
+        assert_eq!(verify_tool_schema()["properties"]["dry_run"]["const"], true);
+        assert!(validate_verify_input(&json!({"dry_run":true})).is_ok());
+        assert!(validate_verify_input(&json!({})).is_err());
+        assert!(validate_verify_input(&json!({"dry_run":false})).is_err());
         assert!(call_verify_tool(&Handler, &json!({"dry_run":true})).is_err());
     }
 }

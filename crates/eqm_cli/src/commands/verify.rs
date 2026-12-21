@@ -1,7 +1,7 @@
 //! Verification plan presentation and authorized application dispatch.
 
 use super::{CommandExecution, evaluation};
-use crate::cli::ParsedCli;
+use crate::cli::{GlobalOptions, ParsedCli};
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest};
 use eqm_application::acquisition::{
@@ -23,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::Path;
 
-/// Executes selected executable evidence specifications or reports a dry-run plan.
-pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+#[cfg(test)]
+fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
     execute_cancellable(parsed, start, &CancellationToken::default())
 }
 
@@ -84,8 +84,6 @@ fn execute_authorized_with_report(
     render: impl FnOnce(&VerifyExecutionReportV2Dto, u8) -> Result<CommandExecution, Box<dyn Error>>,
 ) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
-    let legacy_mcp_report = parsed.global.legacy_mcp_report;
-    let format = parsed.global.format;
     let profiles = parsed.global.profiles.clone();
     let scenarios = parsed.global.scenarios.clone();
     let policy = parsed.global.policy.clone();
@@ -113,53 +111,10 @@ fn execute_authorized_with_report(
             offline,
         },
     )?;
-    let diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
     if dry_run {
-        let preview = plan.preview()?;
-        let exit_code = u8::from(!preview.unresolved.is_empty());
-        let heading = if preview.invocations.is_empty() && preview.unresolved.is_empty() {
-            "Verification dry run\nNo invocations selected\n".to_owned()
-        } else {
-            format!(
-                "Verification dry run\nResolved invocations {}\nUnresolved invocations {}\n",
-                preview.invocations.len(),
-                preview.unresolved.len()
-            )
-        };
-        let envelope = ReportEnvelope::new(
-            CommandIdentity::Verify,
-            Some(session.workspace_digest()),
-            context(offline, session.evaluation_time())?,
-            Some(VerifyResultDto {
-                kind: CommandIdentity::Verify,
-                selection: plan.selections(),
-                evidence_results: BTreeSet::<String>::new(),
-                summary: BTreeMap::new(),
-                plan: Some(preview),
-            }),
-            diagnostics.iter().map(DiagnosticDto::from_domain).collect(),
-        )?;
-        let json = serde_json::from_slice(&crate::renderer::result_bytes(
-            &envelope,
-            legacy_mcp_report,
-            eqm_protocol::MAX_REPORT_JSON_BYTES,
-        )?)?;
-        let human = crate::renderer::bounded_human_json(
-            &json,
-            &heading,
-            format,
-            eqm_protocol::MAX_REPORT_JSON_BYTES,
-        )?;
-        return Ok(CommandExecution {
-            payload: OutputPayload {
-                human,
-                json,
-                sarif: None,
-                markdown: None,
-            },
-            exit_code,
-        });
+        return render_preview(&session, &plan, &request.global);
     }
+    let diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
     let acquired = execute_verification_plan(
         &plan,
         &VerificationExecutionRequest {
@@ -182,6 +137,58 @@ fn execute_authorized_with_report(
     )
     .and_then(|(report, exit_code)| render(&report, exit_code))
     .map_err(|error| acquired.preserve_publications(error))
+}
+
+pub(super) fn render_preview(
+    session: &PreparedSession,
+    plan: &PreparedVerificationPlan<'_>,
+    options: &GlobalOptions,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    let diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
+    let preview = plan.preview()?;
+    let exit_code = u8::from(!preview.unresolved.is_empty());
+    let heading = if preview.invocations.is_empty() && preview.unresolved.is_empty() {
+        "Verification dry run\nNo invocations selected\n".to_owned()
+    } else {
+        format!(
+            "Verification dry run\nResolved invocations {}\nUnresolved invocations {}\n",
+            preview.invocations.len(),
+            preview.unresolved.len()
+        )
+    };
+    let envelope = ReportEnvelope::new(
+        CommandIdentity::Verify,
+        Some(session.workspace_digest()),
+        context(options.offline, session.evaluation_time())?,
+        Some(VerifyResultDto {
+            kind: CommandIdentity::Verify,
+            selection: plan.selections(),
+            evidence_results: BTreeSet::<String>::new(),
+            summary: BTreeMap::new(),
+            plan: Some(preview),
+        }),
+        diagnostics.iter().map(DiagnosticDto::from_domain).collect(),
+    )?;
+    let json = serde_json::from_slice(&crate::renderer::result_bytes(
+        &envelope,
+        options.legacy_mcp_report,
+        eqm_protocol::MAX_REPORT_JSON_BYTES,
+    )?)?;
+    let human = crate::renderer::bounded_human_json(
+        &json,
+        &heading,
+        options.format,
+        eqm_protocol::MAX_REPORT_JSON_BYTES,
+    )?;
+    Ok(CommandExecution {
+        payload: OutputPayload {
+            human,
+            json,
+            sarif: None,
+            markdown: None,
+        },
+        exit_code,
+    })
 }
 
 fn execution_report(
