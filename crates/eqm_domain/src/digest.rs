@@ -69,6 +69,8 @@ pub enum DigestDomain {
     ReleaseAuthorizationRequest,
     /// Exact release authorization record projection (v2).
     ReleaseAuthorizationRecord,
+    /// Exact release promotion receipt projection (v2).
+    ReleasePromotionReceipt,
 }
 
 impl DigestDomain {
@@ -105,6 +107,7 @@ impl DigestDomain {
             Self::SubjectManifest => b"eqm:v2:subject-manifest",
             Self::ReleaseAuthorizationRequest => b"eqm:v2:release-authorization-request",
             Self::ReleaseAuthorizationRecord => b"eqm:v2:release-authorization-record",
+            Self::ReleasePromotionReceipt => b"eqm:v2:release-promotion-receipt",
         }
     }
 }
@@ -320,6 +323,12 @@ define_identity_digest!(
 );
 
 define_identity_digest!(
+    /// Exact release promotion receipt projection.
+    ReleasePromotionReceiptDigest,
+    DigestDomain::ReleasePromotionReceipt
+);
+
+define_identity_digest!(
     /// Complete finalized v2 semantic graph projection.
     SemanticGraphV2Digest,
     DigestDomain::SemanticGraphV2
@@ -514,6 +523,7 @@ mod tests {
             DigestDomain::ComparisonContext,
             DigestDomain::ReleaseAuthorizationRequest,
             DigestDomain::ReleaseAuthorizationRecord,
+            DigestDomain::ReleasePromotionReceipt,
         ];
         let mut labels = BTreeSet::new();
         for domain in domains {

@@ -131,9 +131,18 @@ An independently selected existing v1 release original supplies the recorded
 promotion witness in this use case. Its target, source, build, artifact and
 approved channel must match the checked occurrence. The protected manifest pins
 repository and configuration, which the runtime subject must also match.
-The later deployment-consumer contract owns production of an authorization-bound
-receipt. The existing v1 release record, command, result and signed originals
-retain their established wire contracts.
+The deployment integration checks its proposed operation ID, artifact pairs,
+destination and channel against the issued authorization before committing
+the promotion. After commitment it confirms the independently observed
+operation facts, time and existing v1 release original against that checked
+permission. The receipt binds the reported v1 original so the lifecycle can
+match its independently selected release witness. Consumption can occur at the validity
+start or later, before the exclusive end, and never before issuance. A
+different operation ID cannot reuse the authorization. Revalidating the same
+issued authorization and facts yields the same receipt. The deployment caller
+owns durable operation identity and effect deduplication. The existing v1
+release record, command, result and signed originals retain their established
+wire contracts.
 
 S170 selects an exact recorded decision with `eqm attest --decision <digest>`
 and reads it through the existing bounded archive. Evidence paths and

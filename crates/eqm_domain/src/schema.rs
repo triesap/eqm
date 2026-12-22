@@ -134,6 +134,8 @@ pub enum SchemaKind {
     ReleaseAuthorization,
     /// Exact v2 context for a release evaluation phase.
     ReleaseEvaluationContext,
+    /// Exact v2 release promotion receipt.
+    ReleasePromotionReceipt,
     /// Exact release record.
     ReleaseRecord,
     /// EQM attestation predicate.
@@ -149,7 +151,9 @@ pub enum SchemaKind {
 impl SchemaKind {
     const fn default_version(self) -> SchemaVersion {
         match self {
-            Self::ReleaseAuthorization | Self::ReleaseEvaluationContext => SchemaVersion::V2,
+            Self::ReleaseAuthorization
+            | Self::ReleaseEvaluationContext
+            | Self::ReleasePromotionReceipt => SchemaVersion::V2,
             _ => SchemaVersion::CURRENT,
         }
     }
@@ -158,14 +162,16 @@ impl SchemaKind {
         !matches!(
             (self, version),
             (
-                Self::ReleaseAuthorization | Self::ReleaseEvaluationContext,
+                Self::ReleaseAuthorization
+                    | Self::ReleaseEvaluationContext
+                    | Self::ReleasePromotionReceipt,
                 SchemaVersion::V1
             )
         )
     }
 
     /// Every accepted kind in stable lexical-identity order.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::AdapterRequest,
         Self::AdapterResponse,
         Self::Attestation,
@@ -188,6 +194,7 @@ impl SchemaKind {
         Self::Provider,
         Self::ReleaseAuthorization,
         Self::ReleaseEvaluationContext,
+        Self::ReleasePromotionReceipt,
         Self::ReleaseRecord,
         Self::Result,
         Self::Runner,
@@ -235,6 +242,7 @@ impl SchemaKind {
             Self::RuntimeFacts => "runtime-facts",
             Self::ReleaseAuthorization => "release-authorization",
             Self::ReleaseEvaluationContext => "release-evaluation-context",
+            Self::ReleasePromotionReceipt => "release-promotion-receipt",
             Self::ReleaseRecord => "release-record",
             Self::Attestation => "attestation",
             Self::AdapterRequest => "adapter-request",
@@ -276,6 +284,7 @@ impl SchemaKind {
             | Self::RuntimeFacts
             | Self::ReleaseAuthorization
             | Self::ReleaseEvaluationContext
+            | Self::ReleasePromotionReceipt
             | Self::ReleaseRecord
             | Self::Attestation
             | Self::AdapterRequest
@@ -457,6 +466,7 @@ mod tests {
             assert_eq!(uri.kind(), kind);
             if kind != SchemaKind::ReleaseEvaluationContext
                 && kind != SchemaKind::ReleaseAuthorization
+                && kind != SchemaKind::ReleasePromotionReceipt
             {
                 assert_eq!(uri.version(), SchemaVersion::V1);
             }

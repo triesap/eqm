@@ -1,0 +1,100 @@
+{
+  "$defs": {
+    "CanonicalInstant": {
+      "format": "date-time",
+      "pattern": "^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{2}[1-9]|\\.[0-9][1-9][0-9]|\\.[1-9][0-9]{2}|\\.[0-9]{3}([0-9]{2}[1-9]|[0-9][1-9][0-9]|[1-9][0-9]{2})|\\.[0-9]{6}([0-9]{2}[1-9]|[0-9][1-9][0-9]|[1-9][0-9]{2}))?Z$",
+      "type": "string"
+    },
+    "ReleasePromotionArtifactV2Dto": {
+      "additionalProperties": false,
+      "description": "One occurrence and its exact artifact selected for promotion.",
+      "properties": {
+        "artifact": {
+          "description": "Artifact digest of that occurrence.",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "occurrence": {
+          "description": "Occurrence in the complete subject manifest.",
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "occurrence",
+        "artifact"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/protocol/release-promotion-receipt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Wire claims about the artifacts and context of an actual promotion.",
+  "properties": {
+    "artifacts": {
+      "description": "Nonempty set of actual artifact digests keyed by occurrence.",
+      "items": {
+        "$ref": "#/$defs/ReleasePromotionArtifactV2Dto"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "authorization": {
+      "description": "Claimed semantic identity of the authorization record.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "channel": {
+      "description": "Actual release channel.",
+      "enum": [
+        "development",
+        "internal",
+        "beta",
+        "production"
+      ],
+      "type": "string"
+    },
+    "destination": {
+      "description": "Actual destination.",
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]*$",
+      "type": "string"
+    },
+    "promoted_at": {
+      "$ref": "#/$defs/CanonicalInstant",
+      "description": "Actual promotion instant."
+    },
+    "promotion": {
+      "description": "Exact planned promotion identity reported by the deployment consumer.",
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]*$",
+      "type": "string"
+    },
+    "release_record_original": {
+      "description": "Claimed raw-object identity of the independently checked release record original.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "schema": {
+      "const": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/protocol/release-promotion-receipt.schema.json",
+      "description": "Exact v2 schema URI.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "authorization",
+    "release_record_original",
+    "promotion",
+    "artifacts",
+    "destination",
+    "channel",
+    "promoted_at"
+  ],
+  "title": "ReleasePromotionReceiptV2Dto",
+  "type": "object"
+}

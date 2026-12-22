@@ -99,7 +99,7 @@ pub(super) fn assert_protected_authorization(
         artifacts: vec![promoted],
         promotion: SelectorText::new("fixture.promotion-1")?,
         destination: SelectorText::new("fixture.destination-1")?,
-        channel: ReleaseChannel::Beta,
+        channel: ReleaseChannel::Production,
         valid_from: "2026-08-08T00:00:04Z".parse()?,
         valid_until: "2026-08-10T00:01:00Z".parse()?,
         allowed_deviations: Vec::new(),
@@ -170,7 +170,7 @@ pub(super) fn assert_protected_authorization(
             ..terms.clone()
         },
         ReleaseAuthorizationRequestInput {
-            channel: ReleaseChannel::Production,
+            channel: ReleaseChannel::Beta,
             ..terms.clone()
         },
         ReleaseAuthorizationRequestInput {

@@ -1,0 +1,447 @@
+//! Validation of an exact promotion and receipt of the completed operation.
+
+use super::IssuedReleaseAuthorization;
+use eqm_domain::{
+    RawObjectDigest, ReleaseAuthorizationRecord, ReleaseAuthorizationRequestInput, ReleaseChannel,
+    ReleasePromotionArtifact, SelectorText, Sha256Digest, UtcInstantV2,
+};
+use eqm_protocol::{CheckedReleasePromotionReceiptV2, ReleasePromotionReceiptInput};
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+/// Exact operation facts supplied independently by the trusted deployment integration.
+#[derive(Debug)]
+pub struct ReleasePromotionFacts {
+    /// Identity of the operation in the deployment integration.
+    pub promotion: SelectorText,
+    /// Complete set of occurrence/artifact pairs for the operation.
+    pub artifacts: Vec<ReleasePromotionArtifact>,
+    /// Destination selected by the deployment integration.
+    pub destination: SelectorText,
+    /// Release channel selected by the deployment integration.
+    pub channel: ReleaseChannel,
+}
+
+/// The completed operation as independently observed by the trusted integration.
+#[derive(Debug)]
+pub struct ObservedReleasePromotion {
+    /// Facts from the completed operation.
+    pub facts: ReleasePromotionFacts,
+    /// Actual operation time from the deployment integration.
+    pub promoted_at: UtcInstantV2,
+    /// Raw identity of the exact v1 release record observed for this operation.
+    pub release_record_original: RawObjectDigest,
+}
+
+/// Proof that an exact proposed operation matched an issued authorization at
+/// the pre-promotion boundary. Receipt creation requires a completed observation.
+///
+/// ```compile_fail
+/// use eqm_application::release::{IssuedReleaseAuthorization, ValidatedReleasePromotion};
+/// fn bypass(issued: &IssuedReleaseAuthorization, validated_at: eqm_domain::UtcInstantV2) {
+///     let _ = ValidatedReleasePromotion { issued, validated_at };
+/// }
+/// ```
+#[derive(Debug)]
+pub struct ValidatedReleasePromotion<'a> {
+    issued: &'a IssuedReleaseAuthorization,
+    validated_at: UtcInstantV2,
+}
+
+/// Proof that a completed operation matched an issued authorization.
+/// Wire receipts remain claims when read back and cannot construct this proof.
+///
+/// ```compile_fail
+/// use eqm_application::release::ConsumedReleaseAuthorization;
+/// fn bypass(receipt: eqm_protocol::CheckedReleasePromotionReceiptV2, readiness: eqm_domain::Sha256Digest) {
+///     let _ = ConsumedReleaseAuthorization { receipt, readiness };
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use eqm_application::release::ConsumedReleaseAuthorization;
+/// fn bypass(bytes: &str) -> serde_json::Result<ConsumedReleaseAuthorization> {
+///     serde_json::from_str(bytes)
+/// }
+/// ```
+#[derive(Debug)]
+pub struct ConsumedReleaseAuthorization {
+    receipt: CheckedReleasePromotionReceiptV2,
+    readiness: Sha256Digest,
+}
+
+impl ConsumedReleaseAuthorization {
+    /// Returns the canonical receipt describing the completed operation.
+    #[must_use]
+    pub const fn receipt(&self) -> &CheckedReleasePromotionReceiptV2 {
+        &self.receipt
+    }
+
+    /// Exact readiness decision whose issued authorization was consumed.
+    #[must_use]
+    pub const fn readiness_decision(&self) -> Sha256Digest {
+        self.readiness
+    }
+}
+
+/// The proposed or completed promotion does not match the issued authorization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseAuthorizationConsumptionError {
+    /// The operation identity differs from the planned promotion.
+    Promotion,
+    /// The actual artifacts differ or contain a repeated occurrence.
+    Artifacts,
+    /// The actual destination differs from the approved destination.
+    Destination,
+    /// The actual channel differs from the approved channel.
+    Channel,
+    /// The clock predates issuance, exceeds validity, or the operation predates validation.
+    Time,
+    /// The checked receipt could not be encoded.
+    Receipt,
+}
+
+impl Display for ReleaseAuthorizationConsumptionError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Promotion => "actual promotion differs from the authorized operation",
+            Self::Artifacts => "actual promotion artifacts differ from the authorized set",
+            Self::Destination => "actual promotion destination differs from the authorization",
+            Self::Channel => "actual promotion channel differs from the authorization",
+            Self::Time => "promotion time is outside the validated authorization interval",
+            Self::Receipt => "checked promotion receipt could not be encoded",
+        })
+    }
+}
+
+impl Error for ReleaseAuthorizationConsumptionError {}
+
+/// Validates an exact operation at its pre-promotion boundary. The trusted
+/// deployment caller supplies the operation facts and its current time.
+///
+/// ```compile_fail
+/// use eqm_application::release::{
+///     BoundReleaseAuthorizationRecord, ReleasePromotionFacts, validate_release_promotion,
+/// };
+/// fn bypass(bound: &BoundReleaseAuthorizationRecord<'_>, facts: &ReleasePromotionFacts, now: eqm_domain::UtcInstantV2) {
+///     let _ = validate_release_promotion(bound, facts, now);
+/// }
+/// ```
+pub fn validate_release_promotion<'a>(
+    issued: &'a IssuedReleaseAuthorization,
+    facts: &ReleasePromotionFacts,
+    now: UtcInstantV2,
+) -> Result<ValidatedReleasePromotion<'a>, ReleaseAuthorizationConsumptionError> {
+    let record = issued.record().record();
+    validate_promotion_time(record, now)?;
+    checked_promotion_artifacts(record.terms(), facts)?;
+    Ok(ValidatedReleasePromotion {
+        issued,
+        validated_at: now,
+    })
+}
+
+/// Checks the completed operation against the validated promotion and emits its receipt.
+///
+/// Successfully checking the same authorization and operation facts yields the
+/// same receipt. The deployment integration owns durable operation identity,
+/// concurrency and idempotence. This function performs no deployment or writes.
+///
+/// ```compile_fail
+/// use eqm_application::release::{
+///     IssuedReleaseAuthorization, ObservedReleasePromotion, consume_release_authorization,
+/// };
+/// fn bypass(issued: &IssuedReleaseAuthorization, observed: &ObservedReleasePromotion) {
+///     let _ = consume_release_authorization(issued, observed);
+/// }
+/// ```
+pub fn consume_release_authorization(
+    validated: &ValidatedReleasePromotion<'_>,
+    observed: &ObservedReleasePromotion,
+) -> Result<ConsumedReleaseAuthorization, ReleaseAuthorizationConsumptionError> {
+    use ReleaseAuthorizationConsumptionError::{Receipt, Time};
+
+    let authorization = validated.issued.record();
+    let record = authorization.record();
+    validate_promotion_time(record, observed.promoted_at)?;
+    if observed.promoted_at < validated.validated_at {
+        return Err(Time);
+    }
+    let facts = &observed.facts;
+    let artifacts = checked_promotion_artifacts(record.terms(), facts)?;
+    let receipt = CheckedReleasePromotionReceiptV2::from_promotion(ReleasePromotionReceiptInput {
+        authorization: authorization.digest().as_digest(),
+        promotion: facts.promotion.clone(),
+        artifacts,
+        destination: facts.destination.clone(),
+        channel: facts.channel,
+        promoted_at: observed.promoted_at,
+        release_record_original: observed.release_record_original.as_digest(),
+    })
+    .map_err(|_| Receipt)?;
+    Ok(ConsumedReleaseAuthorization {
+        receipt,
+        readiness: record.terms().decision,
+    })
+}
+
+fn validate_promotion_time(
+    record: &ReleaseAuthorizationRecord,
+    at: UtcInstantV2,
+) -> Result<(), ReleaseAuthorizationConsumptionError> {
+    let terms = record.terms();
+    if at < record.issued_at() || at < terms.valid_from || at >= terms.valid_until {
+        return Err(ReleaseAuthorizationConsumptionError::Time);
+    }
+    Ok(())
+}
+
+fn checked_promotion_artifacts(
+    terms: &ReleaseAuthorizationRequestInput,
+    facts: &ReleasePromotionFacts,
+) -> Result<Vec<ReleasePromotionArtifact>, ReleaseAuthorizationConsumptionError> {
+    use ReleaseAuthorizationConsumptionError::{Artifacts, Channel, Destination, Promotion};
+
+    if facts.promotion != terms.promotion {
+        return Err(Promotion);
+    }
+    if facts.destination != terms.destination {
+        return Err(Destination);
+    }
+    if facts.channel != terms.channel {
+        return Err(Channel);
+    }
+    if facts.artifacts.len() != terms.artifacts.len() {
+        return Err(Artifacts);
+    }
+    let mut artifacts = facts.artifacts.clone();
+    artifacts.sort_unstable_by(|left, right| left.occurrence.cmp(&right.occurrence));
+    if artifacts != terms.artifacts {
+        return Err(Artifacts);
+    }
+    Ok(artifacts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eqm_domain::{
+        OccurrenceId, ReleaseAuthorizationRequest, ReleaseAuthorizationSubjectClaim,
+        ReleaseAuthorizationSubjectConfigurationClaim, ReleaseAuthorizationSubjectManifest,
+        Revision,
+    };
+    use eqm_protocol::CheckedReleaseAuthorizationRecordV2;
+
+    fn artifact(occurrence: &str) -> Result<ReleasePromotionArtifact, Box<dyn Error>> {
+        Ok(ReleasePromotionArtifact {
+            occurrence: OccurrenceId::new(occurrence)?,
+            artifact: Sha256Digest::hash_content(b"identical artifact at distinct occurrences"),
+        })
+    }
+
+    // Constructs only a local test carrier to isolate the pure comparison.
+    // The existing lifecycle fixture supplies actual checked application issuance.
+    fn issued(valid_from: &str) -> Result<IssuedReleaseAuthorization, Box<dyn Error>> {
+        let identity = Sha256Digest::hash_content(b"synthetic binding");
+        let artifacts = vec![artifact("first")?, artifact("second")?];
+        let claim = |artifact: &ReleasePromotionArtifact| {
+            Ok::<_, Box<dyn Error>>(ReleaseAuthorizationSubjectClaim {
+                occurrence: artifact.occurrence.clone(),
+                repository: "https://example.com/fixture".parse()?,
+                source_commit: "a".repeat(40).parse()?,
+                source_content: identity,
+                configuration: ReleaseAuthorizationSubjectConfigurationClaim::Target(identity),
+                build_id: SelectorText::new("fixture-build")?,
+                artifact: artifact.artifact,
+            })
+        };
+        let terms = ReleaseAuthorizationRequestInput {
+            decision: identity,
+            readiness_context: identity,
+            authority: identity,
+            evaluator_receipt: identity,
+            policy_selection: identity,
+            trust_configuration: identity,
+            subjects: ReleaseAuthorizationSubjectManifest::new(
+                SelectorText::new("fixture")?,
+                Revision::new(1)?,
+                artifacts.iter().map(claim).collect::<Result<Vec<_>, _>>()?,
+            )?,
+            artifacts,
+            promotion: SelectorText::new("operation-1")?,
+            destination: SelectorText::new("isolated")?,
+            channel: ReleaseChannel::Internal,
+            valid_from: valid_from.parse()?,
+            valid_until: "2026-12-22T00:00:04Z".parse()?,
+            allowed_deviations: Vec::new(),
+        };
+        let record = ReleaseAuthorizationRecord::new(
+            ReleaseAuthorizationRequest::new(terms)?,
+            identity,
+            identity,
+            "2026-12-22T00:00:02Z".parse()?,
+        )?;
+        Ok(IssuedReleaseAuthorization {
+            record: CheckedReleaseAuthorizationRecordV2::from_record(&record)?,
+        })
+    }
+
+    fn facts() -> Result<ReleasePromotionFacts, Box<dyn Error>> {
+        Ok(ReleasePromotionFacts {
+            promotion: SelectorText::new("operation-1")?,
+            artifacts: vec![artifact("second")?, artifact("first")?],
+            destination: SelectorText::new("isolated")?,
+            channel: ReleaseChannel::Internal,
+        })
+    }
+
+    fn observed() -> Result<ObservedReleasePromotion, Box<dyn Error>> {
+        Ok(ObservedReleasePromotion {
+            facts: facts()?,
+            promoted_at: "2026-12-22T00:00:03Z".parse()?,
+            release_record_original: RawObjectDigest::hash_content(b"independent release original"),
+        })
+    }
+
+    #[test]
+    fn exact_consumption_records_both_occurrences_and_replays_deterministically()
+    -> Result<(), Box<dyn Error>> {
+        let issued = issued("2026-12-22T00:00:03Z")?;
+        let mut observed = observed()?;
+        let validated = validate_release_promotion(&issued, &facts()?, observed.promoted_at)?;
+        let consumption = consume_release_authorization(&validated, &observed)?;
+        let receipt = consumption.receipt();
+        assert_eq!(
+            receipt.receipt().authorization,
+            issued.record().digest().as_digest()
+        );
+        assert_eq!(
+            receipt.receipt().release_record_original,
+            observed.release_record_original.as_digest()
+        );
+        assert_eq!(
+            receipt.receipt().artifacts,
+            issued.record().record().terms().artifacts
+        );
+        assert_eq!(receipt.receipt().promoted_at, observed.promoted_at);
+        observed.facts.artifacts.reverse();
+        let replay = consume_release_authorization(&validated, &observed)?;
+        assert_eq!(replay.receipt().digest(), receipt.digest());
+        assert_eq!(replay.receipt().raw_bytes(), receipt.raw_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn both_boundaries_reject_foreign_operation_artifacts_destination_and_channel()
+    -> Result<(), Box<dyn Error>> {
+        use ReleaseAuthorizationConsumptionError::{Artifacts, Channel, Destination, Promotion};
+        let issued = issued("2026-12-22T00:00:03Z")?;
+        let now = observed()?.promoted_at;
+        let validated = validate_release_promotion(&issued, &facts()?, now)?;
+        let mut changed_digest = artifact("second")?;
+        changed_digest.artifact = Sha256Digest::hash_content(b"substituted bytes");
+        for (actual, reason) in [
+            (
+                ReleasePromotionFacts {
+                    promotion: SelectorText::new("operation-2")?,
+                    ..facts()?
+                },
+                Promotion,
+            ),
+            (
+                ReleasePromotionFacts {
+                    destination: SelectorText::new("foreign")?,
+                    ..facts()?
+                },
+                Destination,
+            ),
+            (
+                ReleasePromotionFacts {
+                    channel: ReleaseChannel::Beta,
+                    ..facts()?
+                },
+                Channel,
+            ),
+            (
+                ReleasePromotionFacts {
+                    artifacts: vec![artifact("first")?, changed_digest],
+                    ..facts()?
+                },
+                Artifacts,
+            ),
+            (
+                ReleasePromotionFacts {
+                    artifacts: vec![artifact("first")?, artifact("first")?],
+                    ..facts()?
+                },
+                Artifacts,
+            ),
+            (
+                ReleasePromotionFacts {
+                    artifacts: vec![artifact("third")?, artifact("first")?],
+                    ..facts()?
+                },
+                Artifacts,
+            ),
+            (
+                ReleasePromotionFacts {
+                    artifacts: vec![artifact("first")?],
+                    ..facts()?
+                },
+                Artifacts,
+            ),
+            (
+                ReleasePromotionFacts {
+                    artifacts: vec![artifact("first")?, artifact("second")?, artifact("third")?],
+                    ..facts()?
+                },
+                Artifacts,
+            ),
+        ] {
+            assert_eq!(
+                validate_release_promotion(&issued, &actual, now).err(),
+                Some(reason)
+            );
+            let observed = ObservedReleasePromotion {
+                facts: actual,
+                ..observed()?
+            };
+            assert_eq!(
+                consume_release_authorization(&validated, &observed).err(),
+                Some(reason)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn requires_both_instants_in_the_issued_interval_and_observation_after_validation()
+    -> Result<(), Box<dyn Error>> {
+        use ReleaseAuthorizationConsumptionError::Time;
+        let later_start = issued("2026-12-22T00:00:03Z")?;
+        let earlier_start = issued("2026-12-22T00:00:01Z")?;
+        let facts = facts()?;
+        for (issued, time) in [
+            (&earlier_start, "2026-12-22T00:00:01Z"), // Before issuance.
+            (&later_start, "2026-12-22T00:00:02Z"),   // Before validity.
+            (&later_start, "2026-12-22T00:00:04Z"),   // At expiration.
+        ] {
+            assert_eq!(
+                validate_release_promotion(issued, &facts, time.parse()?).err(),
+                Some(Time)
+            );
+        }
+        let validated =
+            validate_release_promotion(&earlier_start, &facts, "2026-12-22T00:00:03Z".parse()?)?;
+        let mut actual = observed()?;
+        assert!(consume_release_authorization(&validated, &actual).is_ok());
+        for time in ["2026-12-22T00:00:02.999Z", "2026-12-22T00:00:04Z"] {
+            actual.promoted_at = time.parse()?;
+            assert_eq!(
+                consume_release_authorization(&validated, &actual).err(),
+                Some(Time)
+            );
+        }
+        Ok(())
+    }
+}

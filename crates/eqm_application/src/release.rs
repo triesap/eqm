@@ -10,9 +10,12 @@ mod authorization;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use authorization::{
-    BoundReleaseAuthorizationRecord, IssuedReleaseAuthorization, PreparedReleaseAuthorization,
-    ProtectedReleaseAuthorizationPin, ReleaseAuthorizationAdmissionError,
-    ReleaseAuthorizationIssueError, issue_release_authorization, prepare_release_authorization,
+    BoundReleaseAuthorizationRecord, ConsumedReleaseAuthorization, IssuedReleaseAuthorization,
+    ObservedReleasePromotion, PreparedReleaseAuthorization, ProtectedReleaseAuthorizationPin,
+    ReleaseAuthorizationAdmissionError, ReleaseAuthorizationConsumptionError,
+    ReleaseAuthorizationIssueError, ReleasePromotionFacts, ValidatedReleasePromotion,
+    consume_release_authorization, issue_release_authorization, prepare_release_authorization,
+    validate_release_promotion,
 };
 
 #[cfg(any(
@@ -57,8 +60,9 @@ pub(crate) use lifecycle::checked_frozen_phase_candidate;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use lifecycle::{
-    CandidateReadiness, DeployedConformance, PreparedReleaseEvaluation, ReleaseEvaluation,
-    ReleaseEvaluationError, ReleasePhaseDecision, ReleasePredecessor, prepare_release_evaluation,
+    CandidateReadiness, ConsumedDeploymentConformance, DeployedConformance,
+    PreparedReleaseEvaluation, ReleaseEvaluation, ReleaseEvaluationError, ReleasePhaseDecision,
+    ReleasePredecessor, prepare_release_evaluation,
 };
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),

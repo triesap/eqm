@@ -258,6 +258,7 @@ to material available before the authorization record is formed.
 The request and record use distinct SHA-256 domains
 `eqm:v2:release-authorization-request` and
 `eqm:v2:release-authorization-record` with the approved zero delimiter.
+
 The canonical bytes include the schema URI and the variant discriminator.
 Canonical instant and set rules apply. Validity starts at the inclusive
 `valid_from` and ends at the exclusive `valid_until`. The application
@@ -268,3 +269,15 @@ References carried by the wire record are raw digests. The application
 compares them against the corresponding typed identities obtained from
 protected inputs. The request and record identities are calculated
 directly from their canonical encodings.
+
+## S174 release promotion receipt allocation
+
+The v2 `protocol/release-promotion-receipt.schema.json` records the exact
+issued authorization reference, operation identity, promoted occurrence and
+artifact pairs, destination, channel, and observed promotion time. It also
+names the raw original of the existing v1 release record for that operation.
+The canonical receipt uses the digest label `eqm:v2:release-promotion-receipt`
+with the approved zero delimiter. The authorization and v1 original digests
+remain claims in the parsed receipt. The protected application compares
+independently reported operation facts with its issued authorization before
+producing a checked receipt for the deployment lifecycle.

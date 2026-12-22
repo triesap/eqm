@@ -11,10 +11,11 @@ use eqm_application::evaluation::{
     evaluate_current_release_phase_acceptance,
 };
 use eqm_application::release::{
-    CandidateReadiness, PreparedReleaseAuthorization, PreparedReleaseEvaluation,
-    ReleaseAuthorizationIssueError, ReleaseEvaluation, ReleaseEvaluationError,
-    ReleaseExposureReason, ReleasePredecessor, ReleaseSnapshotInputs, issue_release_authorization,
-    prepare_release_authorization, prepare_release_evaluation,
+    CandidateReadiness, IssuedReleaseAuthorization, PreparedReleaseAuthorization,
+    PreparedReleaseEvaluation, ReleaseAuthorizationIssueError, ReleaseEvaluation,
+    ReleaseEvaluationError, ReleaseExposureReason, ReleasePredecessor, ReleaseSnapshotInputs,
+    consume_release_authorization, issue_release_authorization, prepare_release_authorization,
+    prepare_release_evaluation,
 };
 use eqm_application::storage::sqlite::{
     ArchivedDecision, FreezeEvaluationError, FreezeEvaluationRequest, ReadOnlyEvidenceIndex,
@@ -25,12 +26,12 @@ use eqm_application::{
     authority::{AuthorityError, BaselineMaterial},
     prepare_expected_selections, prepare_obligation_identities,
 };
-use eqm_domain::{ReleaseLifecycleTimeError, Sha256Digest, UtcInstant};
-use eqm_engine::{EvaluationMode, ReleaseCheck};
+use eqm_domain::{RawObjectDigest, ReleaseLifecycleTimeError, Sha256Digest, UtcInstant};
+use eqm_engine::{EvaluationMode, ReleaseCheck, VerificationObject};
 use eqm_protocol::{
     CanonicalInstant, CheckedReleaseEvaluationContextV2, FactValueDto,
     RELEASE_EVALUATION_CONTEXT_SCHEMA_V2, ReleaseEvaluationContextV2Dto,
-    ReleaseEvaluationPhaseV2Dto,
+    ReleaseEvaluationPhaseV2Dto, ReleaseRecordDto,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +43,7 @@ use std::path::Path;
 mod authorization_cohort;
 mod authorization_fixture;
 mod conditional_authorization_fixture;
+mod deployment_consumption_fixture;
 
 fn session_at(root: &Path, now: UtcInstant) -> Result<PreparedSession, Box<dyn Error>> {
     let invocation = release_invocation("pass")?;
@@ -117,8 +119,8 @@ fn phase_inputs<'a>(
 fn application_release_phases_bind_readiness_and_verified_deployment() -> Result<(), Box<dyn Error>>
 {
     let readiness_at: UtcInstant = "2026-08-08T00:00:02Z".parse()?;
-    let deployment_at: UtcInstant = "2026-08-08T00:00:03Z".parse()?;
-    let evaluated_at: UtcInstant = "2026-08-08T00:00:05Z".parse()?;
+    let deployment_at: UtcInstant = "2026-08-08T00:00:04Z".parse()?;
+    let evaluated_at: UtcInstant = "2026-08-08T00:00:06Z".parse()?;
     let repository = release_fixture_with("pass", false, "signed_ci", |root| {
         each_target_only(root)?;
         rewrite_contract(
@@ -137,17 +139,20 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         .ok_or("release receipt")?
         .remove("record_digest");
     seal_field(&mut receipt, "record_digest")?;
-    fs::write(receipt_path, serde_json::to_vec(&receipt)?)?;
+    fs::write(&receipt_path, serde_json::to_vec(&receipt)?)?;
     let mut authority =
         checked_release_authority_with_runtime(root, evaluated_at, None, |runtime| {
-            runtime.observed_at = "2026-08-08T00:00:04Z".to_owned();
-            runtime.expires_at = "2026-08-08T00:00:06Z".to_owned();
+            runtime.observed_at = "2026-08-08T00:00:05Z".to_owned();
+            runtime.expires_at = "2026-08-08T00:00:07Z".to_owned();
             for fact in &mut runtime.facts {
                 if fact.surface == "account.create.signup.identifier" && fact.key == "/signup" {
                     fact.value = FactValueDto::Boolean(false);
                 }
             }
         })?;
+    let observed_release_bytes = fs::read(&receipt_path)?;
+    let (_, observed_release) = ReleaseRecordDto::decode(&observed_release_bytes)?;
+    let observed_release_raw = RawObjectDigest::hash_content(&observed_release_bytes);
     // Keep the prepared template in memory. Readiness opens a fresh store and
     // has neither a retained deployment original nor the CLI ingress files.
     let parked = tempfile::tempdir()?;
@@ -262,6 +267,8 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
     let SupportingRecordExpectation::Release { digest, .. } = receipt.expected else {
         return Err("deployment record digest".into());
     };
+    assert_eq!(receipt.raw, observed_release_raw);
+    assert_eq!(digest, observed_release.record_digest());
     let deployed_phase = ReleaseEvaluationPhaseV2Dto::DeployedConformance {
         readiness_context_digest: ready_context.digest().to_string(),
         readiness_decision_digest: readiness.decision().digest().to_string(),
@@ -269,7 +276,7 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         deployment_receipt_digest: receipt.raw.to_string(),
         runtime_facts_digest: runtime.raw.to_string(),
     };
-    verify_current_readiness(
+    let issued_authorization = verify_current_readiness(
         &mut authority,
         root,
         &ready_record,
@@ -278,6 +285,12 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         (&authorization, &pinned_record),
         &historical_evaluator,
     )?;
+    let (promotion_permission, consumption) =
+        deployment_consumption_fixture::assert_promotion_consumption(
+            &issued_authorization,
+            &observed_release,
+            observed_release_raw,
+        )?;
     // Preserve the readiness originals and evaluate the deployed evidence in a
     // fresh capture. The phase-specific evidence has a different material binding.
     fs::rename(
@@ -292,7 +305,7 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
     let template = authority.snapshot.as_ref().ok_or("release template")?;
     let verifier = authority.verifier.as_deref().ok_or("synthetic verifier")?;
     let deployed = SnapshotPhase::Deployed(&deployed_context);
-    let deployed_fixture = template.seed_phase_from(
+    let mut deployed_fixture = template.seed_phase_from(
         &deployed_session,
         &prepared,
         &identities,
@@ -301,19 +314,21 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         evaluated_at,
     )?;
     let supporting = deployed_fixture.supporting(deployed);
-    let Some(ReleaseEvaluation::DeployedConformance(result)) = deployed_fixture
+    let result = deployed_fixture
         .with_inputs(
             &prepared,
             &identities,
             verifier,
             &BTreeSet::new(),
             &supporting,
-            |inputs| phase.evaluate(&prepared, inputs, ReleasePredecessor::Readiness(&readiness)),
+            |inputs| {
+                phase.evaluate_consumed_deployment(&prepared, inputs, &readiness, &consumption)
+            },
         )
         .map_err(|error| format!("deployed evaluation: {error}"))?
-    else {
-        return Err("expected a deployed conformance decision".into());
-    };
+        .ok_or("expected a consumed deployment decision")?;
+    assert_eq!(result.receipt().digest(), consumption.receipt().digest());
+    let result = result.conformance();
     let recorded: Value = serde_json::from_slice(result.decision().bytes())?;
     assert_ne!(result.decision().digest(), readiness.decision().digest());
     assert_eq!(
@@ -343,6 +358,63 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
             coordinate.surface.as_str() == "account.create.signup.identifier"
         }) && finding.reason == ReleaseExposureReason::RequiredDisabled
     }));
+    let reencoded_original = serde_json::to_vec_pretty(&ReleaseRecordDto::from(&observed_release))?;
+    let (_, reencoded_release) = ReleaseRecordDto::decode(&reencoded_original)?;
+    assert_eq!(
+        reencoded_release.record_digest(),
+        observed_release.record_digest()
+    );
+    let reencoded_raw = RawObjectDigest::hash_content(&reencoded_original);
+    assert_ne!(reencoded_raw, observed_release_raw);
+    let alternate_observation =
+        deployment_consumption_fixture::observed_promotion(&reencoded_release, reencoded_raw)?;
+    let alternate_consumption =
+        consume_release_authorization(&promotion_permission, &alternate_observation)?;
+    let wrong_original = deployed_fixture.with_inputs(
+        &prepared,
+        &identities,
+        verifier,
+        &BTreeSet::new(),
+        &supporting,
+        |inputs| {
+            phase.evaluate_consumed_deployment(
+                &prepared,
+                inputs,
+                &readiness,
+                &alternate_consumption,
+            )
+        },
+    );
+    assert!(
+        matches!(wrong_original, Err(error) if error.downcast_ref() == Some(&ReleaseEvaluationError::Consumption))
+    );
+    let mut later_observation = deployment_consumption_fixture::observed_promotion(
+        &observed_release,
+        observed_release_raw,
+    )?;
+    later_observation.promoted_at = "2026-08-08T00:00:05Z".parse()?;
+    let later_consumption =
+        consume_release_authorization(&promotion_permission, &later_observation)?;
+    assert_eq!(
+        later_consumption
+            .receipt()
+            .receipt()
+            .release_record_original,
+        consumption.receipt().receipt().release_record_original
+    );
+    let mismatched_time = deployed_fixture.with_inputs(
+        &prepared,
+        &identities,
+        verifier,
+        &BTreeSet::new(),
+        &supporting,
+        |inputs| {
+            phase.evaluate_consumed_deployment(&prepared, inputs, &readiness, &later_consumption)
+        },
+    );
+    assert!(
+        matches!(mismatched_time, Err(error) if error.downcast_ref() == Some(&ReleaseEvaluationError::Consumption))
+    );
     let deployed_archive = deployed_fixture.assert_phase_replay(
         &deployed_session,
         &prepared,
@@ -351,6 +423,25 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         &supporting,
         result.decision(),
     )?;
+    drop(supporting);
+    let selected_receipts = deployed_fixture.receipts.clone();
+    deployed_fixture.receipts.retain(|binding, _| {
+        binding.object != VerificationObject::Release(observed_release.record_digest())
+    });
+    assert!(deployed_fixture.receipts.len() < selected_receipts.len());
+    let unverified_supporting = deployed_fixture.supporting(deployed);
+    let unverified_release = deployed_fixture.with_inputs(
+        &prepared,
+        &identities,
+        verifier,
+        &BTreeSet::new(),
+        &unverified_supporting,
+        |inputs| phase.evaluate_consumed_deployment(&prepared, inputs, &readiness, &consumption),
+    );
+    deployed_fixture.receipts = selected_receipts;
+    assert!(
+        matches!(unverified_release, Err(error) if error.downcast_ref() == Some(&ReleaseEvaluationError::Consumption))
+    );
     let original_report = assert_archived_attestation(&deployed_session, &deployed_archive)?;
 
     verify_rejections(
@@ -675,7 +766,8 @@ fn verify_current_readiness(
         &PreparedReleaseAuthorization<'_>,
     ),
     historical_evaluator: &ProtectedEvaluatorReceipt,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<IssuedReleaseAuthorization, Box<dyn Error>> {
+    let mut issued_authorization = None;
     for (time, status) in [
         ("2026-08-08T00:00:03Z", CurrentAcceptanceStatus::Acceptable),
         (
@@ -812,6 +904,7 @@ fn verify_current_readiness(
                     .reasons()
                     .contains(&CurrentAcceptanceReason::ExpiredDecision)
             );
+            issued_authorization = Some(issued);
         } else {
             assert!(matches!(
                 issue_release_authorization(authorization, archive, &current, now, evaluator,),
@@ -833,7 +926,7 @@ fn verify_current_readiness(
         .ok_or("retained readiness decision")?;
     assert_eq!(retained.reference(), archive.reference());
     assert_eq!(retained.decision().bytes(), archive.decision().bytes());
-    Ok(())
+    issued_authorization.ok_or_else(|| "expected protected issuance from current readiness".into())
 }
 
 fn verify_rejections(

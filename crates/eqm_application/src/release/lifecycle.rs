@@ -2,7 +2,9 @@
 
 use super::exposure::evaluate_authored_exposure;
 use super::snapshot::VerifiedReleaseInputs;
-use super::{ReleaseExposure, ReleaseExposureReason, ReleaseSnapshotInputs};
+use super::{
+    ConsumedReleaseAuthorization, ReleaseExposure, ReleaseExposureReason, ReleaseSnapshotInputs,
+};
 use crate::authority::{AuthorityRequest, ProtectedWaiverApproval};
 use crate::evaluation::{
     DecisionSnapshot, evaluate_decision_snapshot_for_release_phase, local_acquisition_profiles,
@@ -17,7 +19,6 @@ use crate::storage::sqlite::{
 use crate::trust::{checked_runtime_v1, checked_runtime_v2};
 use crate::{
     AuthorityProvider, PolicySelectionRequest, PreparedObligations, ProtectedPreparationError,
-    VerificationReport, VerificationRequest,
 };
 use eqm_domain::{
     EvaluationContextDigest, EvidenceScopeSubject, EvidenceSubject, ObligationDigest,
@@ -28,8 +29,9 @@ use eqm_engine::{
     AuthorityOrigin, CompleteParticipantConformance, EvaluationMode, VerificationObject,
 };
 use eqm_protocol::{
-    CheckedReleaseEvaluationContextV2, CheckedReleaseEvaluationPhaseV2, CheckedSubjectManifestV2,
-    ReleaseRecordDto, RuntimeFactsDto, RuntimeFactsV2Dto,
+    CheckedReleaseEvaluationContextV2, CheckedReleaseEvaluationPhaseV2,
+    CheckedReleasePromotionReceiptV2, CheckedSubjectManifestV2, ReleaseRecordDto, RuntimeFactsDto,
+    RuntimeFactsV2Dto,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -165,6 +167,28 @@ impl DeployedConformance {
     }
 }
 
+/// A later conformance assessment paired with matched authorization consumption.
+/// The inner decision records conformance. The receipt separately records the
+/// completed promotion, even when later runtime conformance fails.
+pub struct ConsumedDeploymentConformance<'a> {
+    conformance: DeployedConformance,
+    consumption: &'a ConsumedReleaseAuthorization,
+}
+
+impl ConsumedDeploymentConformance<'_> {
+    /// Returns the evaluated deployment and its exposure.
+    #[must_use]
+    pub const fn conformance(&self) -> &DeployedConformance {
+        &self.conformance
+    }
+
+    /// Returns the consumption receipt matched to the verified release original.
+    #[must_use]
+    pub const fn receipt(&self) -> &CheckedReleasePromotionReceiptV2 {
+        self.consumption.receipt()
+    }
+}
+
 /// An exact lifecycle input was unavailable or did not match its preparation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReleaseEvaluationError {
@@ -178,6 +202,8 @@ pub enum ReleaseEvaluationError {
     MissingOriginal,
     /// Recorded promotion or runtime material differs from the candidate.
     Material,
+    /// Authorization consumption does not match the verified deployment witness.
+    Consumption,
 }
 
 impl Display for ReleaseEvaluationError {
@@ -188,6 +214,9 @@ impl Display for ReleaseEvaluationError {
             Self::Predecessor => "the exact earlier readiness decision is required",
             Self::MissingOriginal => "a phase-bound original is absent from the frozen inputs",
             Self::Material => "recorded promotion or observation differs from the exact subject",
+            Self::Consumption => {
+                "authorization consumption differs from the verified deployment witness"
+            }
         };
         formatter.write_str(message)
     }
@@ -269,6 +298,45 @@ impl PreparedReleaseEvaluation<'_> {
         inputs: ReleaseSnapshotInputs<'_>,
         predecessor: ReleasePredecessor<'_>,
     ) -> Result<Option<ReleaseEvaluation>, Box<dyn Error>> {
+        self.evaluate_with_consumption(prepared, inputs, predecessor, None)
+    }
+
+    /// Evaluates a completed authorized promotion through the existing deployment lifecycle.
+    /// The selected v1 original must independently verify and match the receipt.
+    pub fn evaluate_consumed_deployment<'a>(
+        &self,
+        prepared: &PreparedObligations<'_>,
+        inputs: ReleaseSnapshotInputs<'_>,
+        readiness: &CandidateReadiness,
+        consumption: &'a ConsumedReleaseAuthorization,
+    ) -> Result<Option<ConsumedDeploymentConformance<'a>>, Box<dyn Error>> {
+        let evaluation = self.evaluate_with_consumption(
+            prepared,
+            inputs,
+            ReleasePredecessor::Readiness(readiness),
+            Some(consumption),
+        )?;
+        match evaluation {
+            Some(ReleaseEvaluation::DeployedConformance(conformance)) => {
+                Ok(Some(ConsumedDeploymentConformance {
+                    conformance: *conformance,
+                    consumption,
+                }))
+            }
+            None => Ok(None),
+            Some(ReleaseEvaluation::CandidateReadiness(_)) => {
+                Err(ReleaseEvaluationError::Consumption.into())
+            }
+        }
+    }
+
+    fn evaluate_with_consumption(
+        &self,
+        prepared: &PreparedObligations<'_>,
+        inputs: ReleaseSnapshotInputs<'_>,
+        predecessor: ReleasePredecessor<'_>,
+        consumption: Option<&ConsumedReleaseAuthorization>,
+    ) -> Result<Option<ReleaseEvaluation>, Box<dyn Error>> {
         use ReleaseEvaluationError::{Context, Predecessor};
 
         let target = self.context.target();
@@ -329,6 +397,15 @@ impl PreparedReleaseEvaluation<'_> {
             }
             _ => return Err(Predecessor.into()),
         };
+        if let Some(consumption) = consumption {
+            let matches_predecessor_and_original = previous.is_some_and(|(readiness, raw, _)| {
+                consumption.readiness_decision() == readiness.decision().digest()
+                    && consumption.receipt().receipt().release_record_original == raw
+            });
+            if !matches_predecessor_and_original {
+                return Err(ReleaseEvaluationError::Consumption.into());
+            }
+        }
         let Some(store) = self.workspace.evidence_store()? else {
             return Ok(None);
         };
@@ -374,8 +451,14 @@ impl PreparedReleaseEvaluation<'_> {
             self.context,
         )?;
         let evaluation = if let Some(deployment) = deployment {
+            let verified = VerifiedReleaseInputs::new(
+                decision.result().conformance(),
+                target,
+                &subject,
+                reports,
+            )?;
             let exposure =
-                self.deployed_exposure(prepared, target, &subject, &decision, reports, deployment)?;
+                self.deployed_exposure(prepared, target, &verified, deployment, consumption)?;
             ReleaseEvaluation::DeployedConformance(Box::new(DeployedConformance {
                 decision: ReleasePhaseDecision::from_snapshot(decision),
                 exposure,
@@ -396,26 +479,34 @@ impl PreparedReleaseEvaluation<'_> {
         &self,
         prepared: &PreparedObligations<'_>,
         target: &TargetId,
-        subject: &EvidenceSubject,
-        decision: &DecisionSnapshot<'_>,
-        reports: &[(&VerificationRequest<'_>, &VerificationReport)],
+        verified: &VerifiedReleaseInputs<'_>,
         deployment: DeploymentMaterial<'_>,
+        consumption: Option<&ConsumedReleaseAuthorization>,
     ) -> Result<ReleaseExposure, Box<dyn Error>> {
-        let verified =
-            VerifiedReleaseInputs::new(decision.result().conformance(), target, subject, reports)?;
         let verified_payload =
             |object, payload| verified.trust(object, payload) == Some(TrustLevel::SignedCi);
+        let trusted_release = deployment.record.claimed_trust() == TrustLevel::SignedCi
+            && verified_payload(
+                VerificationObject::Release(deployment.record.record_digest()),
+                deployment.receipt_bytes,
+            );
+        if let Some(consumption) = consumption {
+            let observed = consumption.receipt().receipt();
+            if observed.channel != deployment.record.channel()
+                || deployment.record.released_at().to_string().parse().ok()
+                    != Some(observed.promoted_at)
+                || !trusted_release
+            {
+                return Err(ReleaseEvaluationError::Consumption.into());
+            }
+        }
         let profile_values = local_acquisition_profiles(prepared.selection())?;
         let runtime = if deployment.runtime.target != target.as_str()
             || deployment.runtime.profile_values != profile_values
         {
             Err(ReleaseExposureReason::ForeignContext)
-        } else if deployment.record.claimed_trust() == TrustLevel::SignedCi
+        } else if trusted_release
             && deployment.runtime.claimed_trust == TrustLevel::SignedCi.as_str()
-            && verified_payload(
-                VerificationObject::Release(deployment.record.record_digest()),
-                deployment.receipt_bytes,
-            )
             && verified_payload(
                 VerificationObject::Runtime(deployment.runtime_digest),
                 deployment.runtime_bytes,

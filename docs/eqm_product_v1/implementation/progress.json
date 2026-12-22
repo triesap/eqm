@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S174",
+ "next_step": "S175",
  "implementation": "in_progress",
- "local_verification": "S173 completion is conditional on exact-tree macOS arm64 owning and standard gates, protected issuance controls, package validation and independent source and evidence review.",
+ "local_verification": "S174 completion is conditional on exact-tree macOS arm64 owning and standard gates, protected promotion controls, schema and package validation, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3169,7 +3169,7 @@
   {
    "id": "S173",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "4cdf94268dd867fb4c663b2478dd830cadd597eb",
    "report": "implementation/reports/S173.md",
    "verification": ["issuance requires the exact archived readiness original, independently pinned request and current protected readiness evaluation", "a positive protected web and iOS cohort can authorize a web-only promotion, while removing one current iOS receipt denies issuance", "exact conditional approval permits only actual contributing deviations under the same original approval provenance and subject; wrong, unused, failed and unknown inputs refuse", "wrong archive, stale evidence, wrong current evaluator, mismatched time and record pin refuse", "acceptance requires exact-tree native owning and standard receipts, construction and lifecycle controls, package validation and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3177,11 +3177,12 @@
   },
   {
    "id": "S174",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S174.md",
+   "verification": ["pre-commit validation requires an issued authorization for the exact operation, artifact occurrences, destination, channel and validity window", "an opaque permit is checked again against independently observed completion and emits a deterministic canonical v2 receipt", "the existing deployed lifecycle binds the exact readiness and independently verified v1 original and agrees on channel and promotion time", "synthetic controls require zero effect on refusal, one effect on success, and reject changed identity, same-commit bytes, time, unknown verification and original substitution", "acceptance requires exact-tree native owning and standard receipts, schema freshness, package validation and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S175",
@@ -3803,7 +3804,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S173 acceptance recorded only upon an exact-tree green commit. S174 is next.",
+ "planning_status": "DEV-037 product scope approved. S174 acceptance recorded only upon an exact-tree green commit. S175 is next.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3937,10 +3938,10 @@
    "first_step": "S165",
    "last_step": "S178",
    "status": "in_progress",
-   "completed_steps": 9,
+   "completed_steps": 10,
    "total_steps": 14,
-   "accepted_steps": 9,
-   "next_step": "S174"
+   "accepted_steps": 10,
+   "next_step": "S175"
   },
   {
    "id": "EQM-P13",
@@ -5289,7 +5290,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S174",
+ "first_unfinished_original_step": "S175",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

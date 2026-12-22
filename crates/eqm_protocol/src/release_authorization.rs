@@ -574,7 +574,7 @@ fn authorization_schema_marker(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "const": RELEASE_AUTHORIZATION_SCHEMA_V2.to_string()})
 }
 
-fn promotion_artifacts_schema(generator: &mut SchemaGenerator) -> Schema {
+pub(crate) fn promotion_artifacts_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "type": "array", "minItems": 1, "uniqueItems": true,
         "items": generator.subschema_for::<ReleasePromotionArtifactV2Dto>(),

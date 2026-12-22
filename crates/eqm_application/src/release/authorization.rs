@@ -1,4 +1,11 @@
-//! Identity admission for release authorization requests and retained records.
+//! Protected release authorization admission, issuance, and consumption.
+
+mod consumption;
+pub use consumption::{
+    ConsumedReleaseAuthorization, ObservedReleasePromotion, ReleaseAuthorizationConsumptionError,
+    ReleasePromotionFacts, ValidatedReleasePromotion, consume_release_authorization,
+    validate_release_promotion,
+};
 
 use super::{CandidateReadiness, ReleaseEvaluation};
 use crate::authority::{ProtectedEvaluatorReceipt, ProtectedWaiverApproval};

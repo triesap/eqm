@@ -79,9 +79,10 @@ pub use digest::{
     EvaluationContextDigest, EvidenceSpecificationDigest, ExpectedSelectionManifestDigest,
     ObligationDigest, ParticipationDigest, PlanDigest, PolicySelectionDigest,
     ProviderConfigurationDigest, RawObjectDigest, ReleaseAuthorizationRecordDigest,
-    ReleaseAuthorizationRequestDigest, RequirementScenarioBindingsDigest, RunnerDigest,
-    ScenarioDigest, SemanticEvidenceDigest, SemanticGraphV2Digest, Sha256Digest,
-    SubjectManifestDigest, TargetConfigurationDigest, TrustConfigurationDigest,
+    ReleaseAuthorizationRequestDigest, ReleasePromotionReceiptDigest,
+    RequirementScenarioBindingsDigest, RunnerDigest, ScenarioDigest, SemanticEvidenceDigest,
+    SemanticGraphV2Digest, Sha256Digest, SubjectManifestDigest, TargetConfigurationDigest,
+    TrustConfigurationDigest,
 };
 pub use entity::{
     Applicability, ApplicabilityKind, ApplicabilityView, Artifact, ArtifactSelector, Artifacts,
