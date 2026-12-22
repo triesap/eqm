@@ -1,18 +1,21 @@
 //! Historical reproduction using exact archived context and checked originals.
 
 use super::participants::{frozen_release_candidate, prepare_frozen_inputs};
-use super::snapshot::{evaluator_projection, release_candidate_digest};
+use super::snapshot::{
+    evaluate_decision_snapshot_for_release_phase, evaluator_projection, release_candidate_digest,
+};
 use super::{
     AdmittedFacetRequest, AdmittedParticipantError, DecisionSnapshotError,
     FrozenVerificationReports, PreparedParticipantInputs, evaluate_decision_snapshot,
 };
 use crate::authority::EvaluatorIdentity;
+use crate::release::checked_frozen_phase_candidate;
 use crate::storage::sqlite::{ArchivedDecision, DecisionArchiveError, FrozenEvaluationInputs};
 use crate::trust::provenance::{receipt_bytes, verifier_context};
 use crate::{EvidenceVerifier, VerificationError, VerificationReport, VerificationRequest};
 use eqm_domain::{DurationMillis, Sha256Digest, TrustConfigurationDigest, UtcInstant};
 use eqm_engine::{FinalizedWorkspaceGraph, ObligationKey};
-use eqm_protocol::WireUint;
+use eqm_protocol::{CheckedReleaseEvaluationContextV2, WireUint, canonical_member_bytes};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -197,12 +200,23 @@ pub fn replay_historical_decision(
         return Err(ForeignInputs);
     }
     let record = archive.input_record().map_err(Archive)?;
+    let phase = record["inputs"]
+        .get("release_phase")
+        .map(|record| {
+            let bytes = canonical_member_bytes(record).map_err(|_| ForeignInputs)?;
+            CheckedReleaseEvaluationContextV2::from_bytes(&bytes).map_err(|_| ForeignInputs)
+        })
+        .transpose()?;
     // The recorded digest identifies the preparation rule and is checked
     // against the independently matched frozen originals before evaluation.
     let candidate = record["inputs"]
         .get("release_candidate_subject")
         .map(|recorded| {
-            let candidate = frozen_release_candidate(request.frozen).map_err(Preparation)?;
+            let candidate = match &phase {
+                Some(phase) => checked_frozen_phase_candidate(phase, request.frozen)
+                    .map_err(|_| ForeignInputs)?,
+                None => frozen_release_candidate(request.frozen).map_err(Preparation)?,
+            };
             let digest =
                 release_candidate_digest(&candidate).map_err(HistoricalReplayError::Evaluation)?;
             if recorded.as_str() != Some(digest.to_string().as_str()) {
@@ -236,7 +250,13 @@ pub fn replay_historical_decision(
         candidate.as_ref(),
     )
     .map_err(Preparation)?;
-    replay_prepared(archive, historical_graph, prepared, available_evaluator)
+    replay_prepared(
+        archive,
+        historical_graph,
+        prepared,
+        available_evaluator,
+        phase.as_ref(),
+    )
 }
 
 fn replay_prepared(
@@ -244,6 +264,7 @@ fn replay_prepared(
     historical_graph: &FinalizedWorkspaceGraph,
     prepared: PreparedParticipantInputs<'_, '_, '_>,
     available_evaluator: &EvaluatorIdentity,
+    phase: Option<&CheckedReleaseEvaluationContextV2>,
 ) -> Result<HistoricalDecisionReplay, HistoricalReplayError> {
     use HistoricalReplayError::{
         Archive, DifferentDecision, Evaluation, ForeignInputs, UnsupportedEvaluator,
@@ -260,8 +281,13 @@ fn replay_prepared(
         return Err(ForeignInputs);
     }
     let development_evaluator = protected.is_none().then_some(available_evaluator);
-    let snapshot = evaluate_decision_snapshot(historical_graph, prepared, development_evaluator)
-        .map_err(Evaluation)?;
+    let snapshot = match phase {
+        Some(phase) => {
+            evaluate_decision_snapshot_for_release_phase(historical_graph, prepared, phase)
+        }
+        None => evaluate_decision_snapshot(historical_graph, prepared, development_evaluator),
+    }
+    .map_err(Evaluation)?;
     if !archive
         .matches_reproduced_inputs(snapshot.bytes())
         .map_err(Archive)?

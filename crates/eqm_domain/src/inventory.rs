@@ -510,6 +510,56 @@ impl ReleaseRecord {
     }
 }
 
+/// A deployed release observation violates the required lifecycle chronology.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseLifecycleTimeError {
+    /// Deployment is at or before candidate readiness.
+    DeploymentNotAfterReadiness,
+    /// The observation predates deployment.
+    ObservationBeforeDeployment,
+    /// The observation postdates evaluation.
+    ObservationAfterEvaluation,
+    /// The observation expires at or before evaluation.
+    ExpiryNotAfterEvaluation,
+}
+
+impl Display for ReleaseLifecycleTimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::DeploymentNotAfterReadiness => "deployment must be strictly after readiness",
+            Self::ObservationBeforeDeployment => "observation must be at or after deployment",
+            Self::ObservationAfterEvaluation => "observation must be at or before evaluation",
+            Self::ExpiryNotAfterEvaluation => "expiry must be strictly after evaluation",
+        })
+    }
+}
+
+impl Error for ReleaseLifecycleTimeError {}
+
+/// Checks `readiness < deployment <= observation <= evaluation < expiry`.
+/// The first violated relation in that order is returned.
+pub fn validate_deployed_release_time(
+    readiness_at: UtcInstant,
+    deployed_at: UtcInstant,
+    observed_at: UtcInstant,
+    expires_at: UtcInstant,
+    evaluated_at: UtcInstant,
+) -> Result<(), ReleaseLifecycleTimeError> {
+    if deployed_at <= readiness_at {
+        return Err(ReleaseLifecycleTimeError::DeploymentNotAfterReadiness);
+    }
+    if observed_at < deployed_at {
+        return Err(ReleaseLifecycleTimeError::ObservationBeforeDeployment);
+    }
+    if observed_at > evaluated_at {
+        return Err(ReleaseLifecycleTimeError::ObservationAfterEvaluation);
+    }
+    if expires_at <= evaluated_at {
+        return Err(ReleaseLifecycleTimeError::ExpiryNotAfterEvaluation);
+    }
+    Ok(())
+}
+
 /// Inventory, runtime-facts, or release construction failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InventoryBuildError {
@@ -612,6 +662,44 @@ mod tests {
             BuildNumber::new("01"),
             Err(InventoryBuildError::InvalidBuildNumber)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deployed_release_time_checks_exact_inclusive_and_exclusive_boundaries()
+    -> Result<(), Box<dyn Error>> {
+        use ReleaseLifecycleTimeError::{
+            DeploymentNotAfterReadiness, ExpiryNotAfterEvaluation, ObservationAfterEvaluation,
+            ObservationBeforeDeployment,
+        };
+
+        let instant = |nanos| UtcInstant::from_unix_parts(1_780_000_000, nanos);
+        for ([ready, deployed, observed, expires, evaluated], expected) in [
+            // Deployment and evaluation are inclusive bounds on observation.
+            ([10, 11, 11, 13, 12], Ok(())),
+            ([10, 11, 12, 13, 12], Ok(())),
+            ([10, 11, 11, 12, 11], Ok(())),
+            // Readiness and expiry use strict bounds.
+            ([11, 11, 11, 13, 12], Err(DeploymentNotAfterReadiness)),
+            ([10, 11, 12, 12, 12], Err(ExpiryNotAfterEvaluation)),
+            ([10, 11, 11, 11, 12], Err(ExpiryNotAfterEvaluation)),
+            // An observation cannot be used as a predecessor of its deployment.
+            ([10, 12, 11, 13, 12], Err(ObservationBeforeDeployment)),
+            ([10, 11, 12, 13, 11], Err(ObservationAfterEvaluation)),
+            // The alleged predecessor is in the future of the entire check.
+            ([13, 11, 11, 13, 12], Err(DeploymentNotAfterReadiness)),
+        ] {
+            assert_eq!(
+                validate_deployed_release_time(
+                    instant(ready)?,
+                    instant(deployed)?,
+                    instant(observed)?,
+                    instant(expires)?,
+                    instant(evaluated)?,
+                ),
+                expected
+            );
+        }
         Ok(())
     }
 }

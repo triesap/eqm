@@ -265,7 +265,7 @@ fn coverage_fixture_for(
         runtime_facts_digest: (kind == EvidenceKind::RuntimeSnapshot)
             .then(|| Sha256Digest::hash_content(b"fixture runtime")),
         profiles,
-        release_record_digest: key.release_context,
+        release_record_digest: key.release_record_digest,
     };
     let expected = eqm_engine::CompleteCoverageExpectation {
         structural,
@@ -464,7 +464,7 @@ fn grouped_release_support_binds_the_candidate_and_distinct_runtime_primary()
     let release = fixture
         .expected
         .coordinate
-        .release_context
+        .release_record_digest
         .ok_or("release")?;
     let runtime = Sha256Digest::hash_content(b"peer runtime");
     fixture.expected.structural.runtime_facts_digest = Some(runtime);
@@ -547,6 +547,153 @@ fn grouped_release_support_binds_the_candidate_and_distinct_runtime_primary()
             _ => return Err("unexpected binding".into()),
         }
     }
+    Ok(())
+}
+
+#[test]
+fn release_phases_keep_obligation_identity_separate_from_the_evidence_record()
+-> Result<(), Box<dyn Error>> {
+    use eqm_domain::{EvidenceKind, Sha256Digest, TrustConfigurationDigest};
+    use eqm_engine::{
+        CompleteCoverageError, MonotonicityError, VerificationObject, compare_protected_scope,
+        derive_obligations_and_universe_for_release_phase, derive_obligations_with_scope_bindings,
+        enforce_required_universe_strengthening, evaluate_complete_evidence_coverage,
+        frozen_reference_verification_with_release,
+    };
+
+    let (root, _, _) = checked_count_coverage_fixture(false)?;
+    let graph = finalize(&eqm_manifest::load_workspace(root.path(), None)?)?;
+    let (selection, applicability) = fixture_selection(
+        &graph,
+        Some("us"),
+        1,
+        EvaluationMode::Release,
+        AuthorityOrigin::ProtectedBaseline,
+    )?;
+    let scopes = bindings(REQUIREMENT, SCENARIO, 1)?;
+    let readiness = Sha256Digest::hash_content(b"readiness phase");
+    let deployment = Sha256Digest::hash_content(b"deployed phase");
+    let record = Sha256Digest::hash_content(b"actual release record");
+    let derive = |phase, record, scopes: &RequirementScenarioBindings| {
+        derive_obligations_and_universe_for_release_phase(
+            &graph,
+            &selection,
+            &applicability,
+            phase,
+            record,
+            scopes,
+        )
+    };
+    for (phase, record) in [(readiness, None), (deployment, Some(record))] {
+        let (derivation, universe) = derive(phase, record, &scopes)?;
+        assert_eq!(universe.release_context(), Some(phase));
+        assert_eq!(universe.release_record_digest(), record);
+        assert_eq!(&derivation.obligations, universe.obligations());
+        assert_eq!(&derivation.unresolved, universe.unresolved());
+        assert!(universe.coordinates().iter().all(|key| {
+            key.release_context == Some(phase) && key.release_record_digest == record
+        }));
+        let key = universe
+            .coordinates()
+            .iter()
+            .find(|key| {
+                key.requirement.as_str() == REQUIREMENT && key.facet == eqm_domain::Facet::Behavior
+            })
+            .ok_or("phase scenario obligation")?;
+        let mut fixture = coverage_fixture_for(&graph, key.clone(), EvidenceKind::Test)?;
+        let valid = evaluate_complete_evidence_coverage(&fixture.expected, &[fixture.candidate()])?;
+        assert!(
+            valid
+                .eligible()
+                .contains(&(fixture.identity, fixture.lineage.clone()))
+        );
+
+        let mut foreign = fixture.expected.clone();
+        foreign.structural.release_record_digest = Some(phase);
+        assert!(matches!(
+            evaluate_complete_evidence_coverage(&foreign, &[]),
+            Err(CompleteCoverageError::InvalidExpectation)
+        ));
+        let foreign_result = coverage_assertion(
+            &foreign,
+            fixture.identity,
+            eqm_domain::AttemptOutcome::Passed,
+        )?;
+        let valid_delivery = fixture.candidate();
+        let foreign_delivery = eqm_engine::CompleteEvidenceCandidate {
+            delivery: eqm_engine::EvidenceNormalizationCandidate {
+                result: &foreign_result,
+                ..valid_delivery.delivery
+            },
+            ..valid_delivery
+        };
+        assert!(
+            evaluate_complete_evidence_coverage(&fixture.expected, &[foreign_delivery])?
+                .eligible()
+                .is_empty()
+        );
+
+        let candidate = distinct_release_candidate(&mut fixture.expected, &TargetId::new("ios")?)?;
+        let receipts = frozen_reference_verification_with_release(
+            std::slice::from_ref(&fixture.expected),
+            TrustConfigurationDigest::hash_content(b"test trust"),
+            "2026-01-02T04:00:00Z".parse()?,
+            Some(&candidate),
+        );
+        if let Some(record) = record {
+            assert_eq!(receipts.len(), 1);
+            let binding = receipts.first().ok_or("deployed receipt")?;
+            assert_eq!(binding.object, VerificationObject::Release(record));
+            assert_eq!(binding.subject, candidate);
+        } else {
+            assert!(receipts.is_empty());
+        }
+    }
+
+    // Keep unresolved work and the separate record axis even without the scenario binding.
+    let empty = RequirementScenarioBindings::new(Vec::new())?;
+    let (without_record, readiness_universe) = derive(readiness, None, &empty)?;
+    let (with_record, foreign_universe) = derive(readiness, Some(record), &empty)?;
+    assert!(
+        without_record
+            .unresolved
+            .iter()
+            .any(|item| item.requirement.as_str() == REQUIREMENT
+                && item.release_context == Some(readiness)
+                && item.release_record_digest.is_none())
+    );
+    assert_ne!(without_record, with_record);
+    assert!(!readiness_universe.is_subset_of(&foreign_universe));
+    assert!(matches!(
+        enforce_required_universe_strengthening(&readiness_universe, &foreign_universe),
+        Err(MonotonicityError::IncomparableAuthority)
+    ));
+    assert!(matches!(
+        compare_protected_scope(&readiness_universe, &foreign_universe),
+        Err(MonotonicityError::IncomparableAuthority)
+    ));
+
+    let (explicit_legacy, explicit_universe) = derive(record, Some(record), &scopes)?;
+    assert_eq!(
+        explicit_legacy,
+        derive_obligations_with_scope_bindings(
+            &graph,
+            &selection,
+            &applicability,
+            Some(record),
+            &scopes,
+        )?
+    );
+    assert_eq!(
+        explicit_universe,
+        derive_required_universe_with_scope_bindings(
+            &graph,
+            &selection,
+            &applicability,
+            Some(record),
+            &scopes,
+        )?
+    );
     Ok(())
 }
 
@@ -2133,6 +2280,23 @@ fn universe_with_authority(
     release_context: Option<eqm_domain::Sha256Digest>,
     (mode, origin): (EvaluationMode, AuthorityOrigin),
 ) -> Result<RequiredUniverse, Box<dyn Error>> {
+    let (selection, context) = fixture_selection(graph, region, policy_revision, mode, origin)?;
+    Ok(derive_required_universe_with_scope_bindings(
+        graph,
+        &selection,
+        &context,
+        release_context,
+        map,
+    )?)
+}
+
+fn fixture_selection<'a>(
+    graph: &'a FinalizedWorkspaceGraph,
+    region: Option<&str>,
+    policy_revision: u64,
+    mode: EvaluationMode,
+    origin: AuthorityOrigin,
+) -> Result<(eqm_engine::SelectedPolicyProfiles<'a>, ApplicabilityContext), Box<dyn Error>> {
     let request = PolicyProfileRequest::new(
         origin,
         PolicyRef::new(
@@ -2161,13 +2325,7 @@ fn universe_with_authority(
             region.map(SymbolicValueId::new).transpose()?,
         )]),
     )?;
-    Ok(derive_required_universe_with_scope_bindings(
-        graph,
-        &selection,
-        &context,
-        release_context,
-        map,
-    )?)
+    Ok((selection, context))
 }
 
 // Synthetic facet facts establish only scope completeness, never real evidence

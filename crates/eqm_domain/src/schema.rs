@@ -73,7 +73,7 @@ impl FromStr for SchemaVersion {
     }
 }
 
-/// A closed EQM v1 schema document kind.
+/// A closed EQM schema document kind.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum SchemaKind {
     /// Workspace configuration.
@@ -130,6 +130,8 @@ pub enum SchemaKind {
     Inventory,
     /// Runtime exposure facts.
     RuntimeFacts,
+    /// Exact v2 context for a release evaluation phase.
+    ReleaseEvaluationContext,
     /// Exact release record.
     ReleaseRecord,
     /// EQM attestation predicate.
@@ -143,8 +145,22 @@ pub enum SchemaKind {
 }
 
 impl SchemaKind {
+    const fn default_version(self) -> SchemaVersion {
+        match self {
+            Self::ReleaseEvaluationContext => SchemaVersion::V2,
+            _ => SchemaVersion::CURRENT,
+        }
+    }
+
+    const fn supports_version(self, version: SchemaVersion) -> bool {
+        !matches!(
+            (self, version),
+            (Self::ReleaseEvaluationContext, SchemaVersion::V1)
+        )
+    }
+
     /// Every accepted kind in stable lexical-identity order.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::AdapterRequest,
         Self::AdapterResponse,
         Self::Attestation,
@@ -165,6 +181,7 @@ impl SchemaKind {
         Self::Policy,
         Self::Profile,
         Self::Provider,
+        Self::ReleaseEvaluationContext,
         Self::ReleaseRecord,
         Self::Result,
         Self::Runner,
@@ -210,6 +227,7 @@ impl SchemaKind {
             Self::EvidenceResult => "evidence-result",
             Self::Inventory => "inventory",
             Self::RuntimeFacts => "runtime-facts",
+            Self::ReleaseEvaluationContext => "release-evaluation-context",
             Self::ReleaseRecord => "release-record",
             Self::Attestation => "attestation",
             Self::AdapterRequest => "adapter-request",
@@ -249,6 +267,7 @@ impl SchemaKind {
             | Self::EvidenceResult
             | Self::Inventory
             | Self::RuntimeFacts
+            | Self::ReleaseEvaluationContext
             | Self::ReleaseRecord
             | Self::Attestation
             | Self::AdapterRequest
@@ -283,19 +302,37 @@ pub struct SchemaUri {
 }
 
 impl SchemaUri {
-    /// Creates the current-version URI for a closed schema kind.
+    /// Creates the URI in the default version for this kind.
     #[must_use]
     pub const fn new(kind: SchemaKind) -> Self {
-        Self {
-            kind,
-            version: SchemaVersion::CURRENT,
-        }
+        Self::versioned(kind, kind.default_version())
     }
 
     /// Creates an explicit-version URI for a closed schema kind.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the kind is unavailable in the requested version. Use
+    /// [`Self::try_versioned`] for runtime inputs.
     #[must_use]
     pub const fn versioned(kind: SchemaKind, version: SchemaVersion) -> Self {
+        assert!(
+            kind.supports_version(version),
+            "schema kind is unavailable in the requested version"
+        );
         Self { kind, version }
+    }
+
+    /// Checks an explicit kind and version without changing either.
+    pub const fn try_versioned(
+        kind: SchemaKind,
+        version: SchemaVersion,
+    ) -> Result<Self, SchemaParseError> {
+        if kind.supports_version(version) {
+            Ok(Self { kind, version })
+        } else {
+            Err(SchemaParseError::UnsupportedSchemaVersion)
+        }
     }
 
     /// Returns the document kind.
@@ -329,7 +366,9 @@ impl FromStr for SchemaUri {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         for version in SchemaVersion::ALL {
             for kind in SchemaKind::ALL {
-                let uri = Self { kind, version };
+                let Ok(uri) = Self::try_versioned(kind, version) else {
+                    continue;
+                };
                 if uri.to_string() == value {
                     return Ok(uri);
                 }
@@ -377,9 +416,9 @@ impl FromStr for ToolVersion {
 pub enum SchemaParseError {
     /// The URI prefix, structure, or suffix is invalid.
     InvalidSchemaUri,
-    /// The schema document kind is not in the v1 coordinated set.
+    /// The schema document kind is outside the coordinated set.
     UnsupportedSchemaKind,
-    /// The schema version is not exactly v1.
+    /// The schema version is unrecognized or unavailable for the kind.
     UnsupportedSchemaVersion,
     /// The tool version does not equal the executing build.
     UnsupportedToolVersion,
@@ -403,20 +442,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_current_schema_round_trips() {
+    fn every_default_schema_round_trips() {
         for kind in SchemaKind::ALL {
             let uri = SchemaUri::new(kind);
             assert_eq!(uri.to_string().parse(), Ok(uri));
             assert_eq!(uri.kind(), kind);
-            assert_eq!(uri.version(), SchemaVersion::V1);
+            if kind != SchemaKind::ReleaseEvaluationContext {
+                assert_eq!(uri.version(), SchemaVersion::V1);
+            }
         }
     }
 
     #[test]
-    fn every_explicit_version_schema_round_trips() {
+    fn every_supported_explicit_version_schema_round_trips() {
         for version in SchemaVersion::ALL {
             for kind in SchemaKind::ALL {
-                let uri = SchemaUri::versioned(kind, version);
+                let Ok(uri) = SchemaUri::try_versioned(kind, version) else {
+                    continue;
+                };
+                assert_eq!(SchemaUri::versioned(kind, version), uri);
                 assert_eq!(uri.to_string().parse(), Ok(uri));
                 assert_eq!(uri.kind(), kind);
                 assert_eq!(uri.version(), version);
@@ -427,6 +471,36 @@ mod tests {
             SchemaUri::versioned(SchemaKind::EvidenceResult, SchemaVersion::V2).to_string(),
             SchemaUri::new(SchemaKind::EvidenceResult).to_string()
         );
+    }
+
+    #[test]
+    fn release_evaluation_context_has_only_a_v2_uri() {
+        const KIND: SchemaKind = SchemaKind::ReleaseEvaluationContext;
+        const DEFAULT: SchemaUri = SchemaUri::new(KIND);
+        const EXPLICIT: SchemaUri = SchemaUri::versioned(KIND, SchemaVersion::V2);
+        assert_eq!(DEFAULT, EXPLICIT);
+        assert_eq!(DEFAULT.version(), SchemaVersion::V2);
+        assert_eq!(
+            SchemaUri::try_versioned(KIND, SchemaVersion::V2),
+            Ok(EXPLICIT)
+        );
+        assert_eq!(
+            SchemaUri::try_versioned(KIND, SchemaVersion::V1),
+            Err(SchemaParseError::UnsupportedSchemaVersion)
+        );
+        assert_eq!(
+            EXPLICIT
+                .to_string()
+                .replace("/v2/", "/v1/")
+                .parse::<SchemaUri>(),
+            Err(SchemaParseError::InvalidSchemaUri)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "schema kind is unavailable in the requested version")]
+    fn infallible_constructor_rejects_an_explicit_v1_release_evaluation_context() {
+        let _ = SchemaUri::versioned(SchemaKind::ReleaseEvaluationContext, SchemaVersion::V1);
     }
 
     #[test]

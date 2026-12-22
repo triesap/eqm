@@ -1211,7 +1211,7 @@ fn release_record_decisions_match_the_complete_reference() -> Result<(), Box<dyn
     let deliveries = [fixture.candidate()];
     let campaign = assess_authorized_campaign(&universe, expected, Some(&policy), &deliveries)?;
     let at = fixture.result.observed_at();
-    let digest = key.release_context.ok_or("fixture release digest")?;
+    let digest = key.release_record_digest.ok_or("fixture release digest")?;
     let record = ReleaseRecord::new(
         fixture.result.target().clone(),
         AppVersion::new("1.0.0")?,

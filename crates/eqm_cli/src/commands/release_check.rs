@@ -696,6 +696,12 @@ pub(crate) mod tests {
     ))]
     mod snapshot_fixture;
 
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    mod lifecycle_fixture;
+
     #[test]
     fn release_context_preserves_injected_subsecond_instant() -> Result<(), Box<dyn Error>> {
         let at: UtcInstant = "2026-01-02T03:04:05.000000123Z".parse()?;
@@ -784,6 +790,7 @@ pub(crate) mod tests {
     struct FixtureVerifier(
         eqm_application::authority::AuthorityProgram,
         std::cell::RefCell<Option<eqm_application::AdapterVerification>>,
+        std::cell::Cell<Option<(Sha256Digest, UtcInstant)>>,
     );
 
     impl eqm_application::EvidenceVerifier for FixtureVerifier {
@@ -793,13 +800,21 @@ pub(crate) mod tests {
 
         fn verify(
             &self,
-            _: &eqm_application::VerificationRequest<'_>,
+            request: &eqm_application::VerificationRequest<'_>,
         ) -> Result<eqm_application::AdapterVerification, eqm_application::VerificationError>
         {
-            self.1
+            let mut observation = self
+                .1
                 .borrow()
                 .clone()
-                .ok_or(eqm_application::VerificationError::Unavailable)
+                .ok_or(eqm_application::VerificationError::Unavailable)?;
+            if let Some((original, instant)) = self.2.take() {
+                assert_eq!(observation.request, original);
+                assert_ne!(request.identity(), original);
+                assert_eq!(request.binding().evaluated_at, instant);
+                observation.request = request.identity();
+            }
+            Ok(observation)
         }
     }
 
@@ -2220,6 +2235,7 @@ key = "/signup"
                 artifact: Sha256Digest::hash_content(b"test-verifier"),
             },
             std::cell::RefCell::new(None),
+            std::cell::Cell::new(None),
         ));
         authority.verifier = Some(verifier.clone());
         if let Some(fixture) = waiver_fixture {
@@ -2246,6 +2262,7 @@ key = "/signup"
             if matches!(fixture, WaiverFixture::ForeignRelease) {
                 coordinate.release_context =
                     Some(Sha256Digest::hash_content(b"other release context"));
+                coordinate.release_record_digest = coordinate.release_context;
             }
             let waiver = graph
                 .graph()

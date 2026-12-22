@@ -113,6 +113,7 @@ pub fn compare_protected_scope(
 ) -> Result<Vec<ProtectedScopeIssue>, MonotonicityError> {
     if baseline.mode() != candidate.mode()
         || baseline.release_context() != candidate.release_context()
+        || baseline.release_record_digest() != candidate.release_record_digest()
     {
         return Err(MonotonicityError::IncomparableAuthority);
     }
@@ -260,6 +261,7 @@ fn compare_protected_coordinates(
                 &key.subject,
                 &key.profiles,
                 key.release_context,
+                key.release_record_digest,
             )
         })
         .collect();
@@ -275,6 +277,7 @@ fn compare_protected_coordinates(
                     subject,
                     &unresolved.profiles,
                     unresolved.release_context,
+                    unresolved.release_record_digest,
                 ))
             });
         if !retained {

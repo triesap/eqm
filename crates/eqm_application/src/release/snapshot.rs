@@ -2,7 +2,6 @@
 
 use super::PreparedReleaseCandidate;
 use super::exposure::{ReleaseExposureReason, runtime_time};
-use crate::PreparedObligationIdentities;
 use crate::evaluation::{
     AdmittedFacetRequest, FrozenVerificationReports, evaluate_decision_snapshot,
     prepare_frozen_release_participant_inputs,
@@ -12,12 +11,13 @@ use crate::storage::sqlite::{
     SupportingRecordExpectation, VerificationReceiptError,
 };
 use crate::trust::{checked_runtime_v1, checked_runtime_v2};
+use crate::{PreparedObligationIdentities, VerificationReport, VerificationRequest};
 use eqm_domain::{
     EvidenceSubject, RawObjectDigest, ScenarioSubject, Sha256Digest, TargetId, TrustLevel,
 };
 use eqm_engine::{
     CompleteCoverageExpectation, CompleteParticipantConformance, EvaluationMode, ObligationKey,
-    ScopeSubject, VerificationObject, VerificationStatus,
+    ScopeSubject, VerificationBinding, VerificationObject, VerificationStatus,
 };
 use eqm_protocol::{RuntimeFactsDto, RuntimeFactsV2Dto};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,6 +53,58 @@ pub struct ReleaseSnapshot {
 enum RuntimeFormat {
     V1,
     V2,
+}
+
+pub(super) struct VerifiedReleaseInputs<'a> {
+    subject: &'a EvidenceSubject,
+    reports: BTreeMap<&'a VerificationBinding, &'a VerificationReport>,
+    current: BTreeSet<&'a VerificationBinding>,
+}
+
+impl<'a> VerifiedReleaseInputs<'a> {
+    pub(super) fn new(
+        participants: &'a CompleteParticipantConformance,
+        target: &TargetId,
+        subject: &'a EvidenceSubject,
+        reports: &[(&'a VerificationRequest<'_>, &'a VerificationReport)],
+    ) -> Result<Self, eqm_engine::ConformanceError> {
+        let participant = participants
+            .target(target)
+            .ok_or(eqm_engine::ConformanceError::UnexpectedTarget)?;
+        let decisions = participants.resolution().decisions();
+        let current = participant
+            .required()
+            .iter()
+            .filter_map(|key| decisions.get(key))
+            .flat_map(|decision| decision.verification())
+            .filter(|check| check.status() == VerificationStatus::MeetsMinimum)
+            .map(|check| check.binding())
+            .collect();
+        Ok(Self {
+            subject,
+            reports: reports
+                .iter()
+                .map(|&(request, report)| (request.binding(), report))
+                .collect(),
+            current,
+        })
+    }
+
+    pub(super) fn trust(&self, object: VerificationObject, original: &[u8]) -> Option<TrustLevel> {
+        let payload = Sha256Digest::hash_content(original);
+        let mut levels = self
+            .reports
+            .iter()
+            .filter(|(binding, report)| {
+                binding.object == object
+                    && &binding.subject == self.subject
+                    && report.payload_digest() == payload
+                    && self.current.contains(*binding)
+            })
+            .map(|(_, report)| report.effective_trust());
+        let first = levels.next()??;
+        levels.try_fold(first, |trust, next| next.map(|next| trust.min(next)))
+    }
 }
 
 impl ReleaseSnapshot {
@@ -212,11 +264,7 @@ impl PreparedReleaseCandidate<'_> {
                         })
                     })
             });
-        let reports: BTreeMap<_, _> = verification
-            .reports
-            .iter()
-            .map(|&(request, report)| (request.binding(), report))
-            .collect();
+        let reports = verification.reports;
         let prepared = prepare_frozen_release_participant_inputs(
             &frozen,
             facets,
@@ -230,33 +278,14 @@ impl PreparedReleaseCandidate<'_> {
             .target(self.record.target())
             .ok_or(eqm_engine::ConformanceError::UnexpectedTarget)?;
         let decisions = participants.resolution().decisions();
-        let current_checks: BTreeSet<_> = participant
-            .required()
-            .iter()
-            .filter_map(|key| decisions.get(key))
-            .flat_map(|decision| decision.verification())
-            .filter(|check| check.status() == VerificationStatus::MeetsMinimum)
-            .map(|check| check.binding())
-            .collect();
-        let supporting_trust = |object: VerificationObject, original: &[u8]| {
-            let payload = Sha256Digest::hash_content(original);
-            let mut levels = reports
-                .iter()
-                .filter(|(binding, report)| {
-                    binding.object == object
-                        && binding.subject == subject
-                        && report.payload_digest() == payload
-                        && current_checks.contains(*binding)
-                })
-                .map(|(_, report)| report.effective_trust());
-            let first = levels.next()??;
-            levels.try_fold(first, |trust, next| next.map(|next| trust.min(next)))
-        };
-        let record_trust = supporting_trust(
-            VerificationObject::Release(self.record.record_digest()),
-            &self.original,
-        )
-        .map(|trust| trust.min(self.record.claimed_trust()));
+        let verified =
+            VerifiedReleaseInputs::new(participants, self.record.target(), &subject, reports)?;
+        let record_trust = verified
+            .trust(
+                VerificationObject::Release(self.record.record_digest()),
+                &self.original,
+            )
+            .map(|trust| trust.min(self.record.claimed_trust()));
         let mut runtime_trust = None;
         let runtime = if let Some((raw, digest, format)) = runtime_input
             && let Some(original) = frozen
@@ -275,10 +304,10 @@ impl PreparedReleaseCandidate<'_> {
             if let Some(reason) = runtime_time(&record, now)? {
                 Err(reason)
             } else {
-                runtime_trust =
-                    supporting_trust(VerificationObject::Runtime(digest), original.bytes())
-                        .zip(record.claimed_trust.parse::<TrustLevel>().ok())
-                        .map(|(trust, claimed)| trust.min(claimed));
+                runtime_trust = verified
+                    .trust(VerificationObject::Runtime(digest), original.bytes())
+                    .zip(record.claimed_trust.parse::<TrustLevel>().ok())
+                    .map(|(trust, claimed)| trust.min(claimed));
                 if runtime_trust == Some(TrustLevel::SignedCi) {
                     Ok(record)
                 } else {
@@ -314,7 +343,7 @@ impl PreparedReleaseCandidate<'_> {
                                 if check.status() != VerificationStatus::MeetsMinimum {
                                     return None;
                                 }
-                                let report = reports.get(check.binding())?;
+                                let report = verified.reports.get(check.binding())?;
                                 let effective = report.effective_trust()?;
                                 Some(trust.min(effective))
                             })

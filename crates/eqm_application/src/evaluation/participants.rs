@@ -391,7 +391,7 @@ fn release_subject_from_manifest(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
-pub(super) fn prepare_frozen_inputs<'p, 'a, 'v>(
+pub(crate) fn prepare_frozen_inputs<'p, 'a, 'v>(
     frozen: &'p crate::storage::sqlite::FrozenEvaluationInputs,
     requests: BTreeMap<ObligationKey, Option<AdmittedFacetRequest<'a>>>,
     trust_configuration: TrustConfigurationDigest,

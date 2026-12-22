@@ -62,7 +62,7 @@ impl ScopeSubject {
 }
 
 /// Stable identity of one independently evaluated obligation facet.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ObligationKey {
     /// Selected policy ID.
     pub policy: PolicyId,
@@ -80,6 +80,29 @@ pub struct ObligationKey {
     pub facet: Facet,
     /// Exact optional release-context digest.
     pub release_context: Option<Sha256Digest>,
+    /// Exact release record expected in evidence, if the context requires one.
+    pub release_record_digest: Option<Sha256Digest>,
+}
+
+// Development capture identities include coordinate debug projections.
+// Keep the established shape when the record and context were one identity.
+impl fmt::Debug for ObligationKey {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let mut fields = formatter.debug_struct("ObligationKey");
+        fields
+            .field("policy", &self.policy)
+            .field("policy_revision", &self.policy_revision)
+            .field("profiles", &self.profiles)
+            .field("unit", &self.unit)
+            .field("requirement", &self.requirement)
+            .field("subject", &self.subject)
+            .field("facet", &self.facet)
+            .field("release_context", &self.release_context);
+        if self.release_record_digest != self.release_context {
+            fields.field("release_record_digest", &self.release_record_digest);
+        }
+        fields.finish()
+    }
 }
 
 /// Strongest monotonic composition for one obligation key.
@@ -125,7 +148,7 @@ pub enum UnresolvedReason {
 /// The exact subject, selected profiles and immutable release context are
 /// retained so an unresolved coordinate cannot be collapsed into a
 /// requirement-only marker and cannot be attributed to a different context.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct UnresolvedCoordinate {
     /// Owning surface-derived unit.
     pub unit: UnitId,
@@ -137,8 +160,26 @@ pub struct UnresolvedCoordinate {
     pub profiles: BTreeMap<ProfileId, SelectedProfile>,
     /// Exact optional release-context digest.
     pub release_context: Option<Sha256Digest>,
+    /// Exact release record expected by this context, if any.
+    pub release_record_digest: Option<Sha256Digest>,
     /// Why the requirement is not an obligation.
     pub reason: UnresolvedReason,
+}
+
+impl fmt::Debug for UnresolvedCoordinate {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let mut fields = formatter.debug_struct("UnresolvedCoordinate");
+        fields
+            .field("unit", &self.unit)
+            .field("requirement", &self.requirement)
+            .field("subject", &self.subject)
+            .field("profiles", &self.profiles)
+            .field("release_context", &self.release_context);
+        if self.release_record_digest != self.release_context {
+            fields.field("release_record_digest", &self.release_record_digest);
+        }
+        fields.field("reason", &self.reason).finish()
+    }
 }
 
 /// Complete derivation, including non-obligation outcomes that remain visible.
@@ -180,6 +221,21 @@ pub struct RequiredUniverse {
     pub(crate) context: std::sync::Arc<EvaluationContext>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReleaseBinding {
+    context: Option<Sha256Digest>,
+    record: Option<Sha256Digest>,
+}
+
+impl ReleaseBinding {
+    const fn legacy(context: Option<Sha256Digest>) -> Self {
+        Self {
+            context,
+            record: context,
+        }
+    }
+}
+
 /// Private semantic provenance; only checked derivation can construct it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EvaluationContext {
@@ -190,7 +246,7 @@ pub(crate) struct EvaluationContext {
     applicability: ApplicabilityContext,
     mode: crate::EvaluationMode,
     origin: crate::AuthorityOrigin,
-    release_context: Option<Sha256Digest>,
+    release: ReleaseBinding,
     pub(crate) obligations: BTreeMap<ObligationKey, Obligation>,
     pub(crate) expected_selections: Option<crate::expected_selection::ExpectedSelectionMap>,
 }
@@ -219,7 +275,12 @@ impl RequiredUniverse {
     /// Actual optional immutable release context captured before evidence.
     #[must_use]
     pub fn release_context(&self) -> Option<Sha256Digest> {
-        self.context.release_context
+        self.context.release.context
+    }
+    /// Actual optional release record independently bound before evidence.
+    #[must_use]
+    pub fn release_record_digest(&self) -> Option<Sha256Digest> {
+        self.context.release.record
     }
     /// Complete composed obligations, never a caller-replaced visible-key map.
     #[must_use]
@@ -278,7 +339,7 @@ pub fn enforce_required_universe_strengthening(
         || c.applicability != b.applicability
         || c.mode != b.mode
         || c.origin != b.origin
-        || c.release_context != b.release_context
+        || c.release != b.release
         || c.expected_selections != b.expected_selections
     {
         return Err(MonotonicityError::IncomparableAuthority);
@@ -322,6 +383,7 @@ pub fn enforce_required_universe_strengthening(
                     && coordinate.subject.as_ref() == Some(&key.subject)
                     && key.profiles == coordinate.profiles
                     && key.release_context == coordinate.release_context
+                    && key.release_record_digest == coordinate.release_record_digest
             });
         if !promoted {
             return Err(MonotonicityError::Weakening);
@@ -365,7 +427,7 @@ pub fn derive_obligations_with_scope_bindings(
         finalized,
         selection,
         applicability,
-        release_context,
+        ReleaseBinding::legacy(release_context),
         bindings,
     )
 }
@@ -397,14 +459,57 @@ pub fn derive_required_universe_with_scope_bindings(
     release_context: Option<Sha256Digest>,
     bindings: &RequirementScenarioBindings,
 ) -> Result<RequiredUniverse, ObligationError> {
-    let derived = derive_derivation(
+    let release = ReleaseBinding::legacy(release_context);
+    let derived = derive_derivation(finalized, selection, applicability, release, bindings)?;
+    Ok(required_universe(
         finalized,
         selection,
         applicability,
-        release_context,
+        release,
         bindings,
-    )?;
-    Ok(RequiredUniverse {
+        derived,
+    ))
+}
+
+/// Derives a complete release phase once, retaining the phase and expected
+/// evidence record as separate identities. Readiness may supply no record.
+/// The caller independently fixes the phase digest and the record it binds.
+pub fn derive_obligations_and_universe_for_release_phase(
+    finalized: &FinalizedWorkspaceGraph,
+    selection: &SelectedPolicyProfiles<'_>,
+    applicability: &ApplicabilityContext,
+    phase_context: Sha256Digest,
+    release_record_digest: Option<Sha256Digest>,
+    bindings: &RequirementScenarioBindings,
+) -> Result<(ObligationDerivation, RequiredUniverse), ObligationError> {
+    if selection.mode() != crate::EvaluationMode::Release {
+        return Err(ObligationError::ForeignSelection);
+    }
+    let release = ReleaseBinding {
+        context: Some(phase_context),
+        record: release_record_digest,
+    };
+    let derived = derive_derivation(finalized, selection, applicability, release, bindings)?;
+    let universe = required_universe(
+        finalized,
+        selection,
+        applicability,
+        release,
+        bindings,
+        derived.clone(),
+    );
+    Ok((derived, universe))
+}
+
+fn required_universe(
+    finalized: &FinalizedWorkspaceGraph,
+    selection: &SelectedPolicyProfiles<'_>,
+    applicability: &ApplicabilityContext,
+    release: ReleaseBinding,
+    bindings: &RequirementScenarioBindings,
+    derived: ObligationDerivation,
+) -> RequiredUniverse {
+    RequiredUniverse {
         coordinates: derived.obligations.keys().cloned().collect(),
         unresolved: derived.unresolved,
         context: std::sync::Arc::new(EvaluationContext {
@@ -415,18 +520,18 @@ pub fn derive_required_universe_with_scope_bindings(
             applicability: applicability.clone(),
             mode: selection.mode(),
             origin: selection.origin(),
-            release_context,
+            release,
             obligations: derived.obligations,
             expected_selections: None,
         }),
-    })
+    }
 }
 
 fn derive_derivation(
     finalized: &FinalizedWorkspaceGraph,
     selection: &SelectedPolicyProfiles<'_>,
     applicability: &ApplicabilityContext,
-    release_context: Option<Sha256Digest>,
+    release: ReleaseBinding,
     bindings: &RequirementScenarioBindings,
 ) -> Result<ObligationDerivation, ObligationError> {
     let graph = finalized.graph();
@@ -467,7 +572,7 @@ fn derive_derivation(
                             &full,
                             subject,
                             selection,
-                            release_context,
+                            release,
                             UnresolvedReason::NotApplicable,
                         ));
                     }
@@ -523,12 +628,7 @@ fn derive_derivation(
                             UnresolvedReason::UnknownApplicability
                         };
                         result.unresolved.insert(unresolved_coordinate(
-                            &unit,
-                            &full,
-                            subject,
-                            selection,
-                            release_context,
-                            reason,
+                            &unit, &full, subject, selection, release, reason,
                         ));
                     }
                     continue;
@@ -551,7 +651,7 @@ fn derive_derivation(
                         &full,
                         subject,
                         selection,
-                        release_context,
+                        release,
                         UnresolvedReason::UnmatchedPolicy,
                     ));
                 }
@@ -564,12 +664,7 @@ fn derive_derivation(
             let resolved = resolved_subjects(&base, &full, applicability, graph.participation())?;
             for (subject, reason) in resolved.unresolved {
                 result.unresolved.insert(unresolved_coordinate(
-                    &unit,
-                    &full,
-                    subject,
-                    selection,
-                    release_context,
-                    reason,
+                    &unit, &full, subject, selection, release, reason,
                 ));
             }
             for subject in resolved.subjects {
@@ -590,7 +685,8 @@ fn derive_derivation(
                         requirement: full.clone(),
                         subject: subject.clone(),
                         facet: *facet,
-                        release_context,
+                        release_context: release.context,
+                        release_record_digest: release.record,
                     };
                     let obligation = Obligation {
                         key: key.clone(),
@@ -611,7 +707,7 @@ fn unresolved_coordinate(
     requirement: &FullRequirementId,
     subject: Option<ScopeSubject>,
     selection: &SelectedPolicyProfiles<'_>,
-    release_context: Option<Sha256Digest>,
+    release: ReleaseBinding,
     reason: UnresolvedReason,
 ) -> UnresolvedCoordinate {
     UnresolvedCoordinate {
@@ -619,7 +715,8 @@ fn unresolved_coordinate(
         requirement: requirement.clone(),
         subject,
         profiles: selection.profiles().clone(),
-        release_context,
+        release_context: release.context,
+        release_record_digest: release.record,
         reason,
     }
 }
@@ -848,8 +945,7 @@ pub enum ObligationError {
     InvalidFinalizedGraph,
     /// Applicability named undeclared profile authority.
     Applicability(ApplicabilityError),
-    /// The selection policy, or a selected profile definition, is not the exact
-    /// definition of this checked graph.
+    /// The selection mode, policy or profile definitions do not match the operation.
     ForeignSelection,
     /// The supplied applicability context was not resolved from this graph's
     /// exact selected profile definitions.

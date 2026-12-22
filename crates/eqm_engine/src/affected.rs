@@ -146,6 +146,7 @@ mod tests {
             subject: ScopeSubject::Target(TargetId::new("web")?),
             facet: Facet::Behavior,
             release_context: None,
+            release_record_digest: None,
         })
     }
 

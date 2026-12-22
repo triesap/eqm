@@ -1,11 +1,17 @@
 //! Synthetic protected inputs for the release and matrix command paths.
 
 use super::FixtureVerifier;
-use eqm_application::evaluation::{AdmittedFacetRequest, FrozenVerificationReports};
-use eqm_application::release::{PreparedReleaseCandidate, ReleaseSnapshot, ReleaseSnapshotInputs};
+use eqm_application::evaluation::{
+    AdmittedFacetRequest, FrozenVerificationReports, HistoricalReplayRequest,
+    recheck_historical_decision_receipt, replay_historical_decision,
+};
+use eqm_application::release::{
+    PreparedReleaseCandidate, ReleasePhaseDecision, ReleaseSnapshot, ReleaseSnapshotInputs,
+};
+use eqm_application::session::PreparedSession;
 use eqm_application::storage::sqlite::{
-    FreezeEvaluationRequest, FrozenSupportingInput, FrozenVerificationInput, StoreEvidenceIndex,
-    SupportingRecordExpectation,
+    FreezeEvaluationRequest, FrozenSupportingInput, FrozenVerificationInput, ReadOnlyEvidenceIndex,
+    StoreEvidenceIndex, SupportingRecordExpectation,
 };
 use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
@@ -32,10 +38,11 @@ use eqm_engine::{
 };
 use eqm_protocol::{
     AdmittedEvidenceV2, AttemptV2Dto, CanonicalInstant, CanonicalSet, CheckedEvidenceResultV2,
-    CheckedSubjectManifestV2, CountsV2Dto, EVIDENCE_RESULT_SCHEMA_V2, EvidenceAdmissionContext,
-    EvidencePayloadV2Dto, EvidenceResultV2Dto, EvidenceSubjectV2Dto, ExecutionPayloadV2Dto,
-    ExpectedSubjectAxis, ExpectedSubjectConfiguration, ExpectedSubjectContext, ProfileValueV2Dto,
-    RuntimeFactsDto, SUBJECT_MANIFEST_SCHEMA_V2, ScopeSubjectV2Dto, SubjectMatchMode, WireUint,
+    CheckedReleaseEvaluationContextV2, CheckedSubjectManifestV2, CountsV2Dto,
+    EVIDENCE_RESULT_SCHEMA_V2, EvidenceAdmissionContext, EvidencePayloadV2Dto, EvidenceResultV2Dto,
+    EvidenceSubjectV2Dto, ExecutionPayloadV2Dto, ExpectedSubjectAxis, ExpectedSubjectConfiguration,
+    ExpectedSubjectContext, ProfileValueV2Dto, RuntimeFactsDto, SUBJECT_MANIFEST_SCHEMA_V2,
+    ScopeSubjectV2Dto, SubjectMatchMode, WireUint,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +51,7 @@ use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
+#[derive(Clone)]
 pub(super) struct SignerFixture {
     pub policy: VerificationPolicy,
     pub evidence: SignerAuthorization,
@@ -86,12 +94,72 @@ pub(super) struct SnapshotFixture {
     required: BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SnapshotPhase<'a> {
+    Legacy,
+    Readiness,
+    Deployed(&'a CheckedReleaseEvaluationContextV2),
+}
+
 impl SnapshotFixture {
     pub(super) fn seed(
         seed: SnapshotSeed<'_>,
         prepared: &PreparedObligations<'_>,
         identities: &PreparedObligationIdentities,
         verifier: &FixtureVerifier,
+    ) -> Result<Self, Box<dyn Error>> {
+        let evidence_at = seed.now;
+        Self::seed_phase(
+            seed,
+            prepared,
+            identities,
+            verifier,
+            SnapshotPhase::Legacy,
+            evidence_at,
+        )
+    }
+
+    pub(super) fn seed_phase_from(
+        &self,
+        session: &PreparedSession,
+        prepared: &PreparedObligations<'_>,
+        identities: &PreparedObligationIdentities,
+        verifier: &FixtureVerifier,
+        phase: SnapshotPhase<'_>,
+        evidence_at: UtcInstant,
+    ) -> Result<Self, Box<dyn Error>> {
+        let (_, record) = eqm_protocol::ReleaseRecordDto::decode(&self.release_bytes)?;
+        Self::seed_phase(
+            SnapshotSeed {
+                root: session.repository_root(),
+                graph: session.finalized(),
+                record: &record,
+                release_bytes: self.release_bytes.clone(),
+                runtime_digest: self.runtime_digest,
+                runtime_bytes: self.runtime_bytes.clone(),
+                subject: self.subject.clone(),
+                signer: self.signer.clone(),
+                selections: identities
+                    .universe()
+                    .expected_selections()
+                    .ok_or("phase selections")?,
+                now: session.evaluation_time(),
+            },
+            prepared,
+            identities,
+            verifier,
+            phase,
+            evidence_at,
+        )
+    }
+
+    fn seed_phase(
+        seed: SnapshotSeed<'_>,
+        prepared: &PreparedObligations<'_>,
+        identities: &PreparedObligationIdentities,
+        verifier: &FixtureVerifier,
+        phase: SnapshotPhase<'_>,
+        evidence_at: UtcInstant,
     ) -> Result<Self, Box<dyn Error>> {
         let target = seed
             .graph
@@ -104,10 +172,14 @@ impl SnapshotFixture {
         if target_configuration.as_digest() != seed.subject.target_configuration_digest() {
             return Err("fixture subject differs from the canonical target configuration".into());
         }
-        let runtime = RuntimeFactsDto::from_exact_json(&seed.runtime_bytes)?;
-        let runtime_current = (runtime.observed_at.parse::<UtcInstant>()?
-            ..runtime.expires_at.parse::<UtcInstant>()?)
-            .contains(&seed.now);
+        let runtime_current = if matches!(phase, SnapshotPhase::Readiness) {
+            false
+        } else {
+            let runtime = RuntimeFactsDto::from_exact_json(&seed.runtime_bytes)?;
+            (runtime.observed_at.parse::<UtcInstant>()?
+                ..runtime.expires_at.parse::<UtcInstant>()?)
+                .contains(&seed.now)
+        };
         let store = initialize_store_roots(StoreLocation::Development {
             repository: seed.root,
         })?;
@@ -144,7 +216,7 @@ impl SnapshotFixture {
             receipts: BTreeMap::new(),
             required: BTreeMap::new(),
         };
-        for (input, original) in fixture.supporting().into_iter().zip([
+        for (input, original) in fixture.supporting(phase).into_iter().zip([
             fixture.release_bytes.as_slice(),
             fixture.runtime_bytes.as_slice(),
         ]) {
@@ -158,6 +230,8 @@ impl SnapshotFixture {
             identities,
             seed.selections,
             target_configuration,
+            phase,
+            evidence_at,
         )?;
         if fixture.expectations.is_empty() {
             return Err("fixture selected no release coordinates".into());
@@ -184,14 +258,69 @@ impl SnapshotFixture {
         Ok(fixture)
     }
 
-    fn supporting(&self) -> [FrozenSupportingInput<'_>; 2] {
-        [
+    pub(super) fn manifest_digest(&self) -> eqm_domain::SubjectManifestDigest {
+        self.subject_manifest.1
+    }
+
+    pub(super) fn subjects(&self) -> FrozenSupportingInput<'_> {
+        FrozenSupportingInput {
+            raw: self.subject_manifest.0,
+            expected: SupportingRecordExpectation::SubjectManifest {
+                digest: self.subject_manifest.1,
+                context: &self.subject_context,
+                mode: SubjectMatchMode::Completeness,
+            },
+        }
+    }
+
+    pub(super) fn trust_configuration(
+        &self,
+    ) -> Result<eqm_domain::TrustConfigurationDigest, Box<dyn Error>> {
+        Ok(self.signer.policy.digest()?)
+    }
+
+    pub(super) fn retain_reencoded_supporting(
+        &self,
+        root: &Path,
+    ) -> Result<Vec<RawObjectDigest>, Box<dyn Error>> {
+        let store = initialize_store_roots(StoreLocation::Development { repository: root })?;
+        let mut index = StoreEvidenceIndex::open(&store)?;
+        self.supporting(SnapshotPhase::Legacy)
+            .into_iter()
+            .zip([&self.release_bytes, &self.runtime_bytes])
+            .map(|(input, original)| {
+                let reencoded =
+                    serde_json::to_vec_pretty(&serde_json::from_slice::<Value>(original)?)?;
+                let digest = retain(&store, &reencoded, |installed| {
+                    index.commit_supporting_original(installed, &input.expected)?;
+                    Ok(())
+                })?;
+                assert_ne!(digest, input.raw);
+                Ok(digest)
+            })
+            .collect()
+    }
+
+    pub(super) fn supporting<'a>(
+        &'a self,
+        phase: SnapshotPhase<'a>,
+    ) -> Vec<FrozenSupportingInput<'a>> {
+        let release = match phase {
+            SnapshotPhase::Legacy => SupportingRecordExpectation::Release {
+                subject: &self.release,
+                digest: self.release_digest,
+            },
+            SnapshotPhase::Readiness => return Vec::new(),
+            SnapshotPhase::Deployed(phase) => SupportingRecordExpectation::ReleaseForPhase {
+                subject: &self.release,
+                digest: self.release_digest,
+                phase,
+            },
+        };
+        vec![
             FrozenSupportingInput {
                 raw: RawObjectDigest::hash_content(&self.release_bytes),
-                expected: SupportingRecordExpectation::Release {
-                    subject: &self.release,
-                    digest: self.release_digest,
-                },
+                expected: release,
             },
             FrozenSupportingInput {
                 raw: RawObjectDigest::hash_content(&self.runtime_bytes),
@@ -209,6 +338,8 @@ impl SnapshotFixture {
         identities: &PreparedObligationIdentities,
         selections: &ExpectedSelectionMap,
         target_configuration: TargetConfigurationDigest,
+        phase: SnapshotPhase<'_>,
+        evidence_at: UtcInstant,
     ) -> Result<(), Box<dyn Error>> {
         let trust_configuration = self.signer.policy.digest()?;
         let contract = eqm_manifest::canonicalize_contract_v2(graph.graph())?.digest();
@@ -264,9 +395,11 @@ impl SnapshotFixture {
                 policy_digest: policy.as_digest(),
                 runner_digest: runner.map(RunnerDigest::as_digest),
                 adapter_digest: None,
-                runtime_facts_digest: Some(self.runtime_digest),
+                runtime_facts_digest: (!matches!(phase, SnapshotPhase::Readiness))
+                    .then_some(self.runtime_digest),
                 profiles: profiles.clone(),
-                release_record_digest: Some(self.release_digest),
+                release_record_digest: (!matches!(phase, SnapshotPhase::Readiness))
+                    .then_some(self.release_digest),
             };
             let expected = CompleteCoverageExpectation {
                 structural,
@@ -301,24 +434,26 @@ impl SnapshotFixture {
                         target_configuration,
                         runner,
                         run,
-                        now: self.now,
+                        now: evidence_at,
                     })?)
                 }
             };
-            let bindings = [
+            let deployment = (!matches!(phase, SnapshotPhase::Readiness)).then_some([
                 VerificationObject::Release(self.release_digest),
                 VerificationObject::Runtime(self.runtime_digest),
-                VerificationObject::Evidence(original.semantic_identity()),
-            ]
-            .map(|object| VerificationBinding {
-                object,
-                obligation: identity.digest(),
-                subject: self.subject.clone(),
-                grouped_subjects: None,
-                trust_configuration,
-                evaluated_at: self.now,
-            });
-            self.required.insert(key.clone(), BTreeSet::from(bindings));
+            ]);
+            let bindings =
+                std::iter::once(VerificationObject::Evidence(original.semantic_identity()))
+                    .chain(deployment.into_iter().flatten())
+                    .map(|object| VerificationBinding {
+                        object,
+                        obligation: identity.digest(),
+                        subject: self.subject.clone(),
+                        grouped_subjects: None,
+                        trust_configuration,
+                        evaluated_at: self.now,
+                    });
+            self.required.insert(key.clone(), bindings.collect());
             self.campaigns.push(CampaignPolicy {
                 coordinate: key.clone(),
                 identity: identity.digest(),
@@ -403,6 +538,27 @@ impl SnapshotFixture {
             _ => return Err("fixture cannot verify this object family".into()),
         };
         let request = request.with_signer_authorization(grant)?;
+        self.configure_verifier(verifier, key, &request)?;
+        let report = verify_protected_input(&request, verifier, binding.evaluated_at)?;
+        assert_eq!(
+            report.effective_trust(),
+            Some(TrustLevel::SignedCi),
+            "{:?}",
+            report.assessment()
+        );
+        Ok((request, report))
+    }
+
+    fn configure_verifier(
+        &self,
+        verifier: &FixtureVerifier,
+        key: &ObligationKey,
+        request: &VerificationRequest<'_>,
+    ) -> Result<(), Box<dyn Error>> {
+        let grant = request
+            .signer_authorization()
+            .ok_or("fixture signer grant")?;
+        let policy = &self.signer.policy;
         let selection =
             eqm_manifest::canonicalize_expected_selection_v2(&self.expectations[key][0].selection)?
                 .digest();
@@ -412,7 +568,7 @@ impl SnapshotFixture {
                 .into_iter()
                 .map(|dimension| (dimension, VerificationCheck::Passed))
                 .collect(),
-            authenticated_signing_times: BTreeSet::from([binding.evaluated_at]),
+            authenticated_signing_times: BTreeSet::from([request.binding().evaluated_at]),
             signer: Some(grant.signer.clone()),
             signer_identity_kind: Some(grant.identity_kind),
             issuer: Some(grant.issuer.clone()),
@@ -434,14 +590,87 @@ impl SnapshotFixture {
             effective_trust: Some(TrustLevel::SignedCi),
             source_content: None,
         }));
-        let report = verify_protected_input(&request, verifier, binding.evaluated_at)?;
-        assert_eq!(
-            report.effective_trust(),
-            Some(TrustLevel::SignedCi),
-            "{:?}",
-            report.assessment()
-        );
-        Ok((request, report))
+        Ok(())
+    }
+
+    pub(super) fn assert_phase_replay(
+        &self,
+        session: &PreparedSession,
+        prepared: &PreparedObligations<'_>,
+        identities: &PreparedObligationIdentities,
+        verifier: &FixtureVerifier,
+        supporting: &[FrozenSupportingInput<'_>],
+        decision: &ReleasePhaseDecision,
+    ) -> Result<(), Box<dyn Error>> {
+        let store = initialize_store_roots(StoreLocation::Development {
+            repository: session.repository_root(),
+        })?;
+        let archived =
+            StoreEvidenceIndex::open(&store)?.archive_release_phase(decision.digest(), decision)?;
+        let store = session.evidence_store()?.ok_or("archived phase store")?;
+        let mut reader = ReadOnlyEvidenceIndex::open(&store)?.ok_or("archived phase index")?;
+        let opened = reader
+            .read_decision_archive(
+                archived.decision(),
+                NonZeroUsize::new(2 * eqm_domain::MAX_RAW_EVIDENCE_BYTES)
+                    .ok_or("archive read budget")?,
+            )?
+            .ok_or("archived phase decision")?;
+        assert_eq!(opened.reference(), archived);
+        assert_eq!(opened.decision().bytes(), decision.bytes());
+        let coordinates: BTreeMap<_, _> = identities
+            .identities()
+            .iter()
+            .map(|(key, identity)| (identity.digest(), key))
+            .collect();
+        self.with_inputs(
+            prepared,
+            identities,
+            verifier,
+            &BTreeSet::new(),
+            supporting,
+            |inputs| {
+                let frozen = reader.freeze_archived_decision_inputs(&opened, inputs.capture)?;
+                assert_eq!(frozen.supporting().len(), supporting.len());
+                let receipts = inputs
+                    .verification
+                    .reports
+                    .iter()
+                    .map(|&(request, _)| {
+                        let binding = request.binding();
+                        let key = coordinates
+                            .get(&binding.obligation)
+                            .ok_or("archived obligation")?;
+                        self.configure_verifier(verifier, key, request)?;
+                        verifier
+                            .2
+                            .set(Some((request.identity(), binding.evaluated_at)));
+                        Ok(recheck_historical_decision_receipt(
+                            &opened, &frozen, request, verifier,
+                        )?)
+                    })
+                    .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+                assert!(!receipts.is_empty());
+                assert_eq!(receipts.len(), frozen.verification().len());
+                let replay = replay_historical_decision(
+                    &opened,
+                    session.finalized(),
+                    HistoricalReplayRequest {
+                        frozen: &frozen,
+                        facets: inputs.facets,
+                        trust_configuration: self.trust_configuration()?,
+                        receipts: &receipts,
+                    },
+                    &super::configured_baseline::evaluator_identity()?,
+                )?;
+                assert_eq!(replay.evaluated_at(), session.evaluation_time());
+                assert_eq!(replay.decision(), decision.digest());
+                assert_eq!(replay.bytes(), decision.bytes());
+                Ok(Some(()))
+            },
+        )?
+        .ok_or("phase replay fixture evaluator")?;
+        Ok(())
     }
 
     pub(super) fn evaluate(
@@ -452,6 +681,25 @@ impl SnapshotFixture {
         verifier: &FixtureVerifier,
         extra_required: &BTreeSet<VerificationBinding>,
     ) -> Result<Option<ReleaseSnapshot>, Box<dyn Error>> {
+        self.with_inputs(
+            prepared,
+            identities,
+            verifier,
+            extra_required,
+            &self.supporting(SnapshotPhase::Legacy),
+            |inputs| candidate.evaluate_snapshot(identities, inputs),
+        )
+    }
+
+    pub(super) fn with_inputs<T>(
+        &self,
+        prepared: &PreparedObligations<'_>,
+        identities: &PreparedObligationIdentities,
+        verifier: &FixtureVerifier,
+        extra_required: &BTreeSet<VerificationBinding>,
+        supporting: &[FrozenSupportingInput<'_>],
+        evaluate: impl FnOnce(ReleaseSnapshotInputs<'_>) -> Result<Option<T>, Box<dyn Error>>,
+    ) -> Result<Option<T>, Box<dyn Error>> {
         if Some(self.evaluator) != identities.evaluator_receipt() {
             return Ok(None);
         }
@@ -529,36 +777,26 @@ impl SnapshotFixture {
                 (key.clone(), facet)
             })
             .collect();
-        candidate.evaluate_snapshot(
-            identities,
-            ReleaseSnapshotInputs {
-                capture: FreezeEvaluationRequest {
-                    identities,
-                    evaluator: prepared.evaluator_receipt(),
-                    campaigns: &self.campaigns,
-                    subjects: FrozenSupportingInput {
-                        raw: self.subject_manifest.0,
-                        expected: SupportingRecordExpectation::SubjectManifest {
-                            digest: self.subject_manifest.1,
-                            context: &self.subject_context,
-                            mode: SubjectMatchMode::Completeness,
-                        },
-                    },
-                    supporting: &self.supporting(),
-                    verification: &verification,
-                    required_verification: &required,
-                    comparisons: &BTreeMap::new(),
-                    evaluated_at: self.now,
-                    references: NonZeroUsize::new(256).ok_or("fixture reference budget")?,
-                    bytes: NonZeroUsize::new(512 * 1024).ok_or("fixture byte budget")?,
-                },
-                facets,
-                verification: FrozenVerificationReports {
-                    reports: &reports,
-                    future_skew: Some(eqm_domain::DurationMillis::ZERO),
-                },
+        evaluate(ReleaseSnapshotInputs {
+            capture: FreezeEvaluationRequest {
+                identities,
+                evaluator: prepared.evaluator_receipt(),
+                campaigns: &self.campaigns,
+                subjects: self.subjects(),
+                supporting,
+                verification: &verification,
+                required_verification: &required,
+                comparisons: &BTreeMap::new(),
+                evaluated_at: self.now,
+                references: NonZeroUsize::new(256).ok_or("fixture reference budget")?,
+                bytes: NonZeroUsize::new(512 * 1024).ok_or("fixture byte budget")?,
             },
-        )
+            facets,
+            verification: FrozenVerificationReports {
+                reports: &reports,
+                future_skew: Some(eqm_domain::DurationMillis::ZERO),
+            },
+        })
     }
 }
 

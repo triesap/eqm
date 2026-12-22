@@ -180,7 +180,7 @@ fn expected_valid(expected: &CompleteCoverageExpectation) -> bool {
     if base.unit != key.unit
         || base.requirement != key.requirement
         || base.facet != key.facet
-        || base.release_record_digest != key.release_context
+        || base.release_record_digest != key.release_record_digest
         || base.evidence_spec_id != source.specification
         || base.evidence_spec_digest != source.specification_digest.as_digest()
         || base.binding_digest != source.binding_digest.as_digest()

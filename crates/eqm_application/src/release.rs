@@ -9,6 +9,11 @@ mod exposure;
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
+mod lifecycle;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 mod snapshot;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
@@ -16,6 +21,19 @@ mod snapshot;
 ))]
 pub use exposure::{
     ReleaseExposure, ReleaseExposureCoordinate, ReleaseExposureFinding, ReleaseExposureReason,
+};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) use lifecycle::checked_frozen_phase_candidate;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use lifecycle::{
+    CandidateReadiness, DeployedConformance, PreparedReleaseEvaluation, ReleaseEvaluation,
+    ReleaseEvaluationError, ReleasePhaseDecision, ReleasePredecessor, prepare_release_evaluation,
 };
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),

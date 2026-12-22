@@ -531,6 +531,7 @@ fn check_receipt_contexts(
         .ok_or("test target obligation")?;
     let mut other_key = key.clone();
     other_key.release_context = other_receipt.request().release_context();
+    other_key.release_record_digest = other_key.release_context;
     let other_identity = second_ids
         .identities()
         .get(&other_key)
@@ -2513,6 +2514,7 @@ provider = "provider.fixture"
     let selection_digest = eqm_manifest::canonicalize_expected_selection_v2(&expected)?.digest();
     let mut baseline_key = key.clone();
     baseline_key.release_context = None;
+    baseline_key.release_record_digest = None;
     authority
         .material
         .expected_selections

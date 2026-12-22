@@ -168,7 +168,7 @@ pub fn protected_verification_binding_digest(
         || matches!(
             &binding.object,
             VerificationObject::Release(digest)
-                if evaluator.request().release_context() != Some(*digest)
+                if evaluator.request().release_record_reference() != Some(*digest)
         )
     {
         return Err(VerificationBindingDigestError::EvaluatorContext);

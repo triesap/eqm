@@ -14,9 +14,9 @@ use eqm_domain::{
 };
 use eqm_engine::{FinalizedWorkspaceGraph, ObligationKey, ReferenceExpectation};
 use eqm_protocol::{
-    CanonicalInstant, CanonicalSet, CheckedSubjectManifestV2, ObligationQueryFiltersV2,
-    ObligationViewV2Dto, ObligationsReportV2Dto, WireInt, canonical_evidence_subject_v2,
-    canonical_member_bytes,
+    CanonicalInstant, CanonicalSet, CheckedReleaseEvaluationContextV2, CheckedSubjectManifestV2,
+    ObligationQueryFiltersV2, ObligationViewV2Dto, ObligationsReportV2Dto, WireInt,
+    canonical_evidence_subject_v2, canonical_member_bytes,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -55,8 +55,12 @@ impl<'a> DecisionSnapshot<'a> {
         &self.originals
     }
 
-    pub(super) fn into_bytes(self) -> Vec<u8> {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.bytes
+    }
+
+    pub(crate) fn into_archive_parts(self) -> (Vec<u8>, BTreeMap<RawObjectDigest, NonZeroUsize>) {
+        (self.bytes, self.originals)
     }
 }
 
@@ -365,6 +369,23 @@ pub fn evaluate_decision_snapshot<'a>(
     prepared: PreparedParticipantInputs<'_, 'a, '_>,
     development_evaluator: Option<&EvaluatorIdentity>,
 ) -> Result<DecisionSnapshot<'a>, DecisionSnapshotError> {
+    evaluate_decision_snapshot_with_phase(graph, prepared, development_evaluator, None)
+}
+
+pub(crate) fn evaluate_decision_snapshot_for_release_phase<'a>(
+    graph: &FinalizedWorkspaceGraph,
+    prepared: PreparedParticipantInputs<'_, 'a, '_>,
+    phase: &CheckedReleaseEvaluationContextV2,
+) -> Result<DecisionSnapshot<'a>, DecisionSnapshotError> {
+    evaluate_decision_snapshot_with_phase(graph, prepared, None, Some(phase))
+}
+
+fn evaluate_decision_snapshot_with_phase<'a>(
+    graph: &FinalizedWorkspaceGraph,
+    prepared: PreparedParticipantInputs<'_, 'a, '_>,
+    development_evaluator: Option<&EvaluatorIdentity>,
+    phase: Option<&CheckedReleaseEvaluationContextV2>,
+) -> Result<DecisionSnapshot<'a>, DecisionSnapshotError> {
     use DecisionSnapshotError::{Context, Encoding, Evaluation, Evaluator};
     let captured = prepared.frozen;
     let time: UtcInstantV2 = captured
@@ -377,8 +398,22 @@ pub fn evaluate_decision_snapshot<'a>(
         (None, Some(identity)) => (identity, None),
         _ => return Err(Evaluator),
     };
+    if receipt.is_some_and(|value| value.request().release_phase_record().is_some())
+        != phase.is_some()
+        || phase.is_some_and(|phase| {
+            prepared.release_candidate().is_none()
+                || phase.evaluated_at() != time
+                || captured.identities().universe().release_context()
+                    != Some(phase.digest().as_digest())
+        })
+    {
+        return Err(Context);
+    }
     let scope = scope_projection(graph, captured, time)?;
-    let inputs = input_projection(&prepared)?;
+    let mut inputs = input_projection(&prepared)?;
+    if let Some(phase) = phase {
+        inputs["release_phase"] = serde_json::to_value(phase.record()).map_err(|_| Encoding)?;
+    }
     let skew = prepared.future_skew();
     let result = evaluate_frozen_participant_conformance(prepared).map_err(Evaluation)?;
     let (_, trust) = result.conformance().evaluation_context().ok_or(Context)?;

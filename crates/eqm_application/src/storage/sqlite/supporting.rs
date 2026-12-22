@@ -12,9 +12,10 @@ use eqm_domain::{
 };
 use eqm_engine::ReleaseSubject;
 use eqm_protocol::{
-    CheckedSubjectManifestV2, EvidenceSubjectDto, EvidenceSubjectV2Dto, ExpectedSubjectContext,
-    ReleaseRecordDto, RuntimeFactsDto, RuntimeFactsV2Dto, SubjectMatchMode,
-    canonical_evidence_subject_v2, match_subjects,
+    CheckedReleaseEvaluationContextV2, CheckedReleaseEvaluationPhaseV2, CheckedSubjectManifestV2,
+    EvidenceSubjectDto, EvidenceSubjectV2Dto, ExpectedSubjectContext, ReleaseRecordDto,
+    RuntimeFactsDto, RuntimeFactsV2Dto, SubjectMatchMode, canonical_evidence_subject_v2,
+    match_subjects,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::error::Error;
@@ -52,6 +53,15 @@ pub enum SupportingRecordExpectation<'a> {
         subject: &'a ReleaseSubject,
         /// Exact canonical release record digest.
         digest: Sha256Digest,
+    },
+    /// An existing v1 release original selected as a later promotion witness.
+    ReleaseForPhase {
+        /// Exact release subject tuple selected independently of the original.
+        subject: &'a ReleaseSubject,
+        /// Exact canonical release record digest.
+        digest: Sha256Digest,
+        /// Checked phase which names this exact raw original.
+        phase: &'a CheckedReleaseEvaluationContextV2,
     },
 }
 
@@ -96,7 +106,10 @@ impl SupportingRecordExpectation<'_> {
                 (kind, Sha256Digest::hash_content(&bytes), *digest)
             }
             Self::SubjectManifest { digest, .. } => (3, digest.as_digest(), digest.as_digest()),
-            Self::Release { subject, digest } => {
+            Self::Release { subject, digest }
+            | Self::ReleaseForPhase {
+                subject, digest, ..
+            } => {
                 // The typed tuple members cannot contain an ASCII NUL.
                 let artifact = subject.artifact_digest.to_string();
                 let channel = subject.channel.to_string();
@@ -139,10 +152,26 @@ impl SupportingRecordExpectation<'_> {
                             .map_err(|_| SupportingRecordError::WrongContext)?
             }
             Self::SubjectManifest { .. } => return self.matched_subjects(bytes).map(|_| ()),
-            Self::Release { subject, digest } => {
+            Self::Release { subject, digest }
+            | Self::ReleaseForPhase {
+                subject, digest, ..
+            } => {
                 let (_, decoded) = ReleaseRecordDto::decode(bytes)
                     .map_err(|_| SupportingRecordError::InvalidRecord)?;
-                decoded.record_digest() == *digest && ReleaseSubject::from(&decoded) == **subject
+                let phase_matched = match self {
+                    Self::ReleaseForPhase { phase, .. } => {
+                        phase.target() == &subject.target
+                            && matches!(phase.phase(),
+                                CheckedReleaseEvaluationPhaseV2::DeployedConformance {
+                                    deployment_receipt_digest, deployment_record_digest, ..
+                                } if deployment_record_digest == *digest
+                                    && deployment_receipt_digest == RawObjectDigest::hash_content(bytes).as_digest())
+                    }
+                    _ => true,
+                };
+                phase_matched
+                    && decoded.record_digest() == *digest
+                    && ReleaseSubject::from(&decoded) == **subject
             }
         };
         if matches {

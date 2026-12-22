@@ -5,7 +5,7 @@ use crate::expected_selection::{PreparedExpectedSelections, freeze_expected_sele
 use crate::obligation_identity::prepare_obligation_identities;
 use crate::provenance::canonical_selected_policy;
 use crate::selection::{
-    PolicySelectionRequest, PreparedObligations, prepare_obligations_from_request,
+    PolicySelectionRequest, PreparedObligations, prepare_obligations_from_authority_request,
 };
 use eqm_domain::{AuthorityDigest, RequirementScenarioBindings};
 use eqm_engine::{AuthorityOrigin, ExpectedSelectionMap, FinalizedWorkspaceGraph};
@@ -65,7 +65,7 @@ pub(super) fn prepare_baseline<'a>(
         || material
             .expected_selections
             .keys()
-            .any(|key| key.release_context.is_some())
+            .any(|key| key.release_context.is_some() || key.release_record_digest.is_some())
     {
         return Err(AuthorityError::Invalid);
     }
@@ -141,19 +141,15 @@ pub(super) fn prepare_material<'a>(
         .clone()
         .with_origin(origin)
         .with_scope_bindings(material.scope_bindings.clone());
-    let prepared = prepare_obligations_from_request(
-        material.graph,
-        request.mode,
-        &selection,
-        request.release_context(),
-    )
-    .map_err(|_| AuthorityError::Invalid)?;
+    let prepared = prepare_obligations_from_authority_request(material.graph, &selection, request)
+        .map_err(|_| AuthorityError::Invalid)?;
     let expected = material
         .expected_selections
         .iter()
         .map(|(key, manifests)| {
             let mut key = key.clone();
             key.release_context = request.release_context();
+            key.release_record_digest = request.release_record_reference();
             (key, manifests.clone())
         })
         .collect();

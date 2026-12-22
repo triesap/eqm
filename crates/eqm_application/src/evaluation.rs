@@ -28,6 +28,11 @@ pub use acceptance::{
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 mod snapshot;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) use participants::prepare_frozen_inputs;
 pub use participants::{
     AdmittedFacetRequest, AdmittedParticipantConformance, AdmittedParticipantError,
     AdmittedReferenceInputs, AdmittedVerificationInputs, PreparedParticipantInputs,
@@ -51,6 +56,11 @@ pub use replay::{
     HistoricalDecisionReceipt, HistoricalDecisionReplay, HistoricalReplayError,
     HistoricalReplayRequest, recheck_historical_decision_receipt, replay_historical_decision,
 };
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) use snapshot::evaluate_decision_snapshot_for_release_phase;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")

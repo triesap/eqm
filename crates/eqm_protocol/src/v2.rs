@@ -2324,6 +2324,10 @@ mod tests {
                 crate::COMPARISON_CONTEXT_SCHEMA_V2,
                 eqm_domain::SchemaKind::ComparisonContext,
             ),
+            (
+                crate::RELEASE_EVALUATION_CONTEXT_SCHEMA_V2,
+                eqm_domain::SchemaKind::ReleaseEvaluationContext,
+            ),
             (crate::RESULT_SCHEMA_V2, eqm_domain::SchemaKind::Result),
             (
                 crate::COMMAND_FAILURE_SCHEMA_V2,

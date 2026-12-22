@@ -1,0 +1,471 @@
+use super::snapshot_fixture::{SnapshotFixture, SnapshotPhase};
+use super::{
+    SyntheticReleaseAuthority, checked_release_authority_with_runtime, configured_baseline,
+    each_target_only, evaluation, release_fixture_with, release_invocation, seal_field,
+};
+use crate::session::{PreparedSession, SessionRequest, prepare};
+use eqm_application::evaluation::FrozenVerificationReports;
+use eqm_application::release::{
+    CandidateReadiness, PreparedReleaseEvaluation, ReleaseEvaluation, ReleaseEvaluationError,
+    ReleaseExposureReason, ReleasePredecessor, ReleaseSnapshotInputs, prepare_release_evaluation,
+};
+use eqm_application::storage::sqlite::{
+    FreezeEvaluationError, FreezeEvaluationRequest, SupportingRecordError,
+    SupportingRecordExpectation,
+};
+use eqm_application::{
+    AuthorityRequest, PreparedObligationIdentities, PreparedObligations, ProtectedPreparationError,
+    authority::{AuthorityError, BaselineMaterial},
+    prepare_expected_selections, prepare_obligation_identities,
+};
+use eqm_domain::{ReleaseLifecycleTimeError, Sha256Digest, UtcInstant};
+use eqm_engine::{EvaluationMode, ReleaseCheck};
+use eqm_protocol::{
+    CanonicalInstant, CheckedReleaseEvaluationContextV2, FactValueDto,
+    RELEASE_EVALUATION_CONTEXT_SCHEMA_V2, ReleaseEvaluationContextV2Dto,
+    ReleaseEvaluationPhaseV2Dto,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fs;
+use std::num::NonZeroUsize;
+use std::path::Path;
+
+fn session_at(root: &Path, now: UtcInstant) -> Result<PreparedSession, Box<dyn Error>> {
+    let invocation = release_invocation("pass")?;
+    Ok(prepare(
+        &SessionRequest::at(invocation.global, invocation.command.name, now),
+        root,
+    )?)
+}
+
+fn context_at(
+    record: &ReleaseEvaluationContextV2Dto,
+    now: UtcInstant,
+    phase: ReleaseEvaluationPhaseV2Dto,
+) -> Result<CheckedReleaseEvaluationContextV2, Box<dyn Error>> {
+    let record = ReleaseEvaluationContextV2Dto {
+        evaluated_at: CanonicalInstant::new(now.to_string().parse()?),
+        phase,
+        ..record.clone()
+    };
+    Ok(CheckedReleaseEvaluationContextV2::from_bytes(
+        &serde_json::to_vec(&record)?,
+    )?)
+}
+
+fn pin_authority(
+    authority: &mut SyntheticReleaseAuthority,
+    context: &CheckedReleaseEvaluationContextV2,
+) -> Result<(), Box<dyn Error>> {
+    let pin = context.digest().as_digest();
+    authority.configuration = configured_baseline::configuration_with_pins(
+        AuthorityRequest::new(EvaluationMode::Release),
+        &BaselineMaterial {
+            graph: &authority.graph,
+            scope_bindings: &authority.scope_bindings,
+            selection: authority.selection.clone(),
+            expected_selections: authority.selections.clone(),
+        },
+        configured_baseline::evaluator_identity()?,
+        authority
+            .snapshot
+            .as_ref()
+            .ok_or("release template")?
+            .trust_configuration()?,
+    )?
+    .with_release_phase(pin)?;
+    Ok(())
+}
+
+type PhaseInputs<'a> = (
+    PreparedReleaseEvaluation<'a>,
+    PreparedObligations<'a>,
+    PreparedObligationIdentities,
+);
+
+fn phase_inputs<'a>(
+    session: &'a PreparedSession,
+    context: &'a CheckedReleaseEvaluationContextV2,
+    authority: &'a SyntheticReleaseAuthority,
+) -> Result<PhaseInputs<'a>, Box<dyn Error>> {
+    let phase = prepare_release_evaluation(session, context)?;
+    let claims = evaluation::release_selection_request(
+        Some("consumer.critical_flow@1"),
+        &["audience.default@1=region:us".to_owned()],
+        &[],
+    )?;
+    let prepared = phase.prepare_authority(&claims, Some(authority))?;
+    let frozen = prepare_expected_selections(session.finalized(), &prepared, None)?;
+    let identities = prepare_obligation_identities(session.finalized(), &frozen)?;
+    Ok((phase, prepared, identities))
+}
+
+#[test]
+fn application_release_phases_bind_readiness_and_verified_deployment() -> Result<(), Box<dyn Error>>
+{
+    let readiness_at: UtcInstant = "2026-08-08T00:00:02Z".parse()?;
+    let deployment_at: UtcInstant = "2026-08-08T00:00:03Z".parse()?;
+    let evaluated_at: UtcInstant = "2026-08-08T00:00:05Z".parse()?;
+    let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
+    let root = repository.path();
+    let receipt_path = root.join(".eqm/releases/pass.generated.json");
+    let mut receipt: Value = serde_json::from_slice(&fs::read(&receipt_path)?)?;
+    receipt["released_at"] = json!(deployment_at.to_string());
+    receipt
+        .as_object_mut()
+        .ok_or("release receipt")?
+        .remove("record_digest");
+    seal_field(&mut receipt, "record_digest")?;
+    fs::write(receipt_path, serde_json::to_vec(&receipt)?)?;
+    let mut authority =
+        checked_release_authority_with_runtime(root, evaluated_at, None, |runtime| {
+            runtime.observed_at = "2026-08-08T00:00:04Z".to_owned();
+            runtime.expires_at = "2026-08-08T00:00:06Z".to_owned();
+            for fact in &mut runtime.facts {
+                if fact.surface == "account.create.signup.identifier" && fact.key == "/signup" {
+                    fact.value = FactValueDto::Boolean(false);
+                }
+            }
+        })?;
+    // Keep the prepared template in memory. Readiness opens a fresh store and
+    // has neither a retained deployment original nor the CLI ingress files.
+    let parked = tempfile::tempdir()?;
+    for name in ["store", "releases", "runtime-facts"] {
+        fs::rename(root.join(".eqm").join(name), parked.path().join(name))?;
+    }
+    let template = authority.snapshot.as_ref().ok_or("release template")?;
+    let ready_record = ReleaseEvaluationContextV2Dto {
+        schema: RELEASE_EVALUATION_CONTEXT_SCHEMA_V2.to_string(),
+        candidate_manifest_digest: template.manifest_digest().to_string(),
+        target: "web".to_owned(),
+        evaluated_at: CanonicalInstant::new(readiness_at.to_string().parse()?),
+        phase: ReleaseEvaluationPhaseV2Dto::CandidateReadiness {},
+    };
+    let ready_context =
+        CheckedReleaseEvaluationContextV2::from_bytes(&serde_json::to_vec(&ready_record)?)?;
+    let ready_session = session_at(root, readiness_at)?;
+    let wrong_instant_session = session_at(root, deployment_at)?;
+    assert!(matches!(
+        prepare_release_evaluation(&wrong_instant_session, &ready_context),
+        Err(ReleaseEvaluationError::Context)
+    ));
+    pin_authority(&mut authority, &ready_context)?;
+    let (phase, prepared, identities) = phase_inputs(&ready_session, &ready_context, &authority)?;
+    let template = authority.snapshot.as_ref().ok_or("release template")?;
+    let verifier = authority.verifier.as_deref().ok_or("synthetic verifier")?;
+    let ready_fixture = template.seed_phase_from(
+        &ready_session,
+        &prepared,
+        &identities,
+        verifier,
+        SnapshotPhase::Readiness,
+        readiness_at,
+    )?;
+    let Some(ReleaseEvaluation::CandidateReadiness(readiness)) = ready_fixture
+        .with_inputs(
+            &prepared,
+            &identities,
+            verifier,
+            &BTreeSet::new(),
+            &[],
+            |inputs| phase.evaluate(&prepared, inputs, ReleasePredecessor::None),
+        )
+        .map_err(|error| format!("readiness evaluation: {error}"))?
+    else {
+        return Err("expected candidate readiness without deployment inputs".into());
+    };
+    let ready: Value = serde_json::from_slice(readiness.decision().bytes())?;
+    assert_eq!(
+        ready["scope"]["release_context"],
+        ready_context.digest().to_string()
+    );
+    assert_eq!(ready["inputs"]["supporting"], json!([]));
+    assert!(
+        ready["inputs"]["evidence"]
+            .as_array()
+            .is_some_and(|values| !values.is_empty())
+    );
+    assert!(
+        ready["outcome"]["facets"]
+            .as_array()
+            .is_some_and(|facets| { facets.iter().any(|facet| facet["status"] == "satisfied") }),
+        "readiness must evaluate a checked normal facet: {ready}"
+    );
+    ready_fixture.assert_phase_replay(
+        &ready_session,
+        &prepared,
+        &identities,
+        verifier,
+        &[],
+        readiness.decision(),
+    )?;
+
+    let [receipt, runtime] = template
+        .supporting(SnapshotPhase::Legacy)
+        .try_into()
+        .map_err(|_| "two retained deployment originals")?;
+    let SupportingRecordExpectation::Release { digest, .. } = receipt.expected else {
+        return Err("deployment record digest".into());
+    };
+    let deployed_phase = ReleaseEvaluationPhaseV2Dto::DeployedConformance {
+        readiness_context_digest: ready_context.digest().to_string(),
+        readiness_decision_digest: readiness.decision().digest().to_string(),
+        deployment_record_digest: digest.to_string(),
+        deployment_receipt_digest: receipt.raw.to_string(),
+        runtime_facts_digest: runtime.raw.to_string(),
+    };
+    // Preserve the readiness originals and evaluate the deployed evidence in a
+    // fresh capture. The phase-specific evidence has a different material binding.
+    fs::rename(
+        root.join(".eqm/store"),
+        parked.path().join("readiness-store"),
+    )?;
+    let deployed_context = context_at(&ready_record, evaluated_at, deployed_phase.clone())?;
+    pin_authority(&mut authority, &deployed_context)?;
+    let deployed_session = session_at(root, evaluated_at)?;
+    let (phase, prepared, identities) =
+        phase_inputs(&deployed_session, &deployed_context, &authority)?;
+    let template = authority.snapshot.as_ref().ok_or("release template")?;
+    let verifier = authority.verifier.as_deref().ok_or("synthetic verifier")?;
+    let deployed = SnapshotPhase::Deployed(&deployed_context);
+    let deployed_fixture = template.seed_phase_from(
+        &deployed_session,
+        &prepared,
+        &identities,
+        verifier,
+        deployed,
+        evaluated_at,
+    )?;
+    let supporting = deployed_fixture.supporting(deployed);
+    let Some(ReleaseEvaluation::DeployedConformance(result)) = deployed_fixture
+        .with_inputs(
+            &prepared,
+            &identities,
+            verifier,
+            &BTreeSet::new(),
+            &supporting,
+            |inputs| phase.evaluate(&prepared, inputs, ReleasePredecessor::Readiness(&readiness)),
+        )
+        .map_err(|error| format!("deployed evaluation: {error}"))?
+    else {
+        return Err("expected a deployed conformance decision".into());
+    };
+    let recorded: Value = serde_json::from_slice(result.decision().bytes())?;
+    assert_ne!(result.decision().digest(), readiness.decision().digest());
+    assert_eq!(
+        recorded["scope"]["release_context"],
+        deployed_context.digest().to_string()
+    );
+    assert_eq!(recorded["inputs"]["subjects"], ready["inputs"]["subjects"]);
+    assert!(
+        recorded["outcome"]["facets"]
+            .as_array()
+            .is_some_and(|facets| { facets.iter().any(|facet| facet["status"] == "satisfied") }),
+        "deployment must evaluate its record-bound evidence: {recorded}"
+    );
+    let raw = recorded["inputs"]["supporting"]
+        .as_array()
+        .ok_or("deployed originals")?;
+    assert_eq!(raw.len(), 2);
+    assert!(
+        supporting
+            .iter()
+            .all(|input| raw.contains(&json!(input.raw.to_string())))
+    );
+    assert_eq!(result.exposure().status(), ReleaseCheck::Mismatch);
+    assert!(result.exposure().runtime_matches_context());
+    assert!(result.exposure().findings().iter().any(|finding| {
+        finding.coordinate.as_ref().is_some_and(|coordinate| {
+            coordinate.surface.as_str() == "account.create.signup.identifier"
+        }) && finding.reason == ReleaseExposureReason::RequiredDisabled
+    }));
+    deployed_fixture.assert_phase_replay(
+        &deployed_session,
+        &prepared,
+        &identities,
+        verifier,
+        &supporting,
+        result.decision(),
+    )?;
+
+    verify_rejections(
+        &mut authority,
+        root,
+        &ready_record,
+        &readiness,
+        evaluated_at,
+        deployment_at,
+        deployed_phase,
+    )
+}
+
+fn verify_rejections(
+    authority: &mut SyntheticReleaseAuthority,
+    root: &Path,
+    ready_record: &ReleaseEvaluationContextV2Dto,
+    readiness: &CandidateReadiness,
+    evaluated_at: UtcInstant,
+    deployment_at: UtcInstant,
+    exact: ReleaseEvaluationPhaseV2Dto,
+) -> Result<(), Box<dyn Error>> {
+    #[derive(Clone, Copy, Debug)]
+    enum Control {
+        UnapprovedPhase,
+        MissingPredecessor,
+        WrongContext,
+        WrongDecision,
+        WrongDeploymentRecord,
+        SwappedReceipt,
+        SwappedRuntime,
+        ReencodedOriginals,
+        FutureObservation,
+    }
+
+    let [alternate_receipt, alternate_runtime] = authority
+        .snapshot
+        .as_ref()
+        .ok_or("release template")?
+        .retain_reencoded_supporting(root)?
+        .try_into()
+        .map_err(|_| "two reencoded originals")?;
+    for control in [
+        Control::UnapprovedPhase,
+        Control::MissingPredecessor,
+        Control::WrongContext,
+        Control::WrongDecision,
+        Control::WrongDeploymentRecord,
+        Control::SwappedReceipt,
+        Control::SwappedRuntime,
+        Control::ReencodedOriginals,
+        Control::FutureObservation,
+    ] {
+        let mut pins = exact.clone();
+        let ReleaseEvaluationPhaseV2Dto::DeployedConformance {
+            readiness_context_digest,
+            readiness_decision_digest,
+            deployment_record_digest,
+            deployment_receipt_digest,
+            runtime_facts_digest,
+            ..
+        } = &mut pins
+        else {
+            return Err("deployment controls require a deployed context".into());
+        };
+        let foreign_pin = Sha256Digest::hash_content(b"another protected predecessor").to_string();
+        match control {
+            Control::UnapprovedPhase => {
+                *deployment_receipt_digest = alternate_receipt.to_string();
+                *runtime_facts_digest = alternate_runtime.to_string();
+            }
+            Control::WrongContext => *readiness_context_digest = foreign_pin,
+            Control::WrongDecision => *readiness_decision_digest = foreign_pin,
+            Control::WrongDeploymentRecord => *deployment_record_digest = foreign_pin,
+            Control::SwappedReceipt => *deployment_receipt_digest = alternate_receipt.to_string(),
+            Control::SwappedRuntime => *runtime_facts_digest = alternate_runtime.to_string(),
+            _ => {}
+        }
+        let time = if matches!(control, Control::FutureObservation) {
+            deployment_at
+        } else {
+            evaluated_at
+        };
+        let session = session_at(root, time)?;
+        let context = context_at(ready_record, time, pins)?;
+        if matches!(control, Control::UnapprovedPhase) {
+            // The substituted context reaches authority preparation while
+            // the operator still authorizes the original deployed phase.
+            let error = match phase_inputs(&session, &context, authority) {
+                Err(error) => error,
+                Ok(_) => return Err("operator accepted the jointly substituted phase".into()),
+            };
+            assert!(
+                matches!(
+                    error.downcast_ref::<ProtectedPreparationError>(),
+                    Some(ProtectedPreparationError::Authority(
+                        AuthorityError::Invalid
+                    ))
+                ),
+                "substituted phase must reach independent authority refusal: {error}"
+            );
+            continue;
+        }
+        pin_authority(authority, &context)?;
+        let (phase, prepared, identities) = phase_inputs(&session, &context, authority)?;
+        let template: &SnapshotFixture = authority.snapshot.as_ref().ok_or("release template")?;
+        let mut supporting = template.supporting(SnapshotPhase::Deployed(&context));
+        if matches!(control, Control::ReencodedOriginals) {
+            for (input, replaced) in supporting
+                .iter_mut()
+                .zip([alternate_receipt, alternate_runtime])
+            {
+                input.raw = replaced;
+            }
+        }
+        let error = match phase.evaluate(
+            &prepared,
+            ReleaseSnapshotInputs {
+                capture: FreezeEvaluationRequest {
+                    identities: &identities,
+                    evaluator: prepared.evaluator_receipt(),
+                    campaigns: &[],
+                    subjects: template.subjects(),
+                    supporting: &supporting,
+                    verification: &[],
+                    required_verification: &BTreeMap::new(),
+                    comparisons: &BTreeMap::new(),
+                    evaluated_at: time,
+                    references: NonZeroUsize::new(32).ok_or("reference budget")?,
+                    bytes: NonZeroUsize::new(512 * 1024).ok_or("byte budget")?,
+                },
+                facets: identities
+                    .universe()
+                    .coordinates()
+                    .iter()
+                    .cloned()
+                    .map(|key| (key, None))
+                    .collect(),
+                verification: FrozenVerificationReports {
+                    reports: &[],
+                    future_skew: None,
+                },
+            },
+            if matches!(control, Control::MissingPredecessor) {
+                ReleasePredecessor::None
+            } else {
+                ReleasePredecessor::Readiness(readiness)
+            },
+        ) {
+            Err(error) => error,
+            Ok(_) => return Err(format!("{control:?} did not reject").into()),
+        };
+        match control {
+            Control::WrongDeploymentRecord
+            | Control::SwappedReceipt
+            | Control::ReencodedOriginals => assert!(
+                matches!(
+                    error.downcast_ref::<FreezeEvaluationError>(),
+                    Some(FreezeEvaluationError::Supporting(
+                        SupportingRecordError::WrongContext
+                    ))
+                ),
+                "{control:?}: {error}"
+            ),
+            Control::SwappedRuntime => assert_eq!(
+                error.downcast_ref(),
+                Some(&ReleaseEvaluationError::MissingOriginal)
+            ),
+            Control::FutureObservation => assert_eq!(
+                error.downcast_ref(),
+                Some(&ReleaseLifecycleTimeError::ObservationAfterEvaluation)
+            ),
+            _ => assert_eq!(
+                error.downcast_ref(),
+                Some(&ReleaseEvaluationError::Predecessor),
+                "{control:?}: {error}"
+            ),
+        }
+    }
+    Ok(())
+}

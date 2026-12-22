@@ -42,6 +42,8 @@ pub enum ProtectedPreparationError {
     CandidateSelectionMismatch,
     /// The exact release target is outside the protected policy's subject set.
     CandidateSubjectMismatch,
+    /// Candidate readiness selected a required post-deployment record.
+    ReadinessRequiresDeploymentEvidence,
     /// Exact selection or obligation preparation failed.
     Preparation(ObligationPreparationError),
 }
@@ -69,6 +71,8 @@ impl Display for ProtectedPreparationError {
             ),
             Self::CandidateSubjectMismatch => formatter
                 .write_str("release candidate target is outside the protected policy scope"),
+            Self::ReadinessRequiresDeploymentEvidence => formatter
+                .write_str("candidate readiness policy requires a deployment record; select a readiness policy"),
             Self::Preparation(error) => write!(formatter, "protected preparation failed: {error}"),
         }
     }
@@ -84,7 +88,8 @@ impl Error for ProtectedPreparationError {
             | Self::CandidateMismatch
             | Self::CandidateScopeMismatch
             | Self::CandidateSelectionMismatch
-            | Self::CandidateSubjectMismatch => None,
+            | Self::CandidateSubjectMismatch
+            | Self::ReadinessRequiresDeploymentEvidence => None,
         }
     }
 }
@@ -103,6 +108,21 @@ pub fn prepare_protected_obligations<'a>(
     provider: Option<&'a dyn AuthorityProvider>,
     release_context: Option<Sha256Digest>,
 ) -> Result<PreparedObligations<'a>, ProtectedPreparationError> {
+    prepare_protected_obligations_for_request(
+        candidate,
+        input,
+        provider,
+        AuthorityRequest::new(mode).with_release_context(release_context),
+    )
+}
+
+pub(crate) fn prepare_protected_obligations_for_request<'a>(
+    candidate: &FinalizedWorkspaceGraph,
+    input: &PolicySelectionRequest,
+    provider: Option<&'a dyn AuthorityProvider>,
+    request: AuthorityRequest,
+) -> Result<PreparedObligations<'a>, ProtectedPreparationError> {
+    let mode = request.mode;
     if mode == EvaluationMode::Development {
         return Err(ProtectedPreparationError::DevelopmentMode);
     }
@@ -124,7 +144,6 @@ pub fn prepare_protected_obligations<'a>(
             .map_err(ObligationPreparationError::Obligations)
             .map_err(ProtectedPreparationError::Preparation)?;
     }
-    let request = AuthorityRequest::new(mode).with_release_context(release_context);
     let authority = provider
         .ok_or(ProtectedPreparationError::Authority(
             AuthorityError::MissingProvider,
@@ -726,18 +745,30 @@ pub fn prepare_obligations_from_request<'a>(
     request: &PolicySelectionRequest,
     release_context: Option<Sha256Digest>,
 ) -> Result<PreparedObligations<'a>, ObligationPreparationError> {
+    prepare_obligations_from_authority_request(
+        finalized,
+        request,
+        AuthorityRequest::new(mode).with_release_context(release_context),
+    )
+}
+
+pub(crate) fn prepare_obligations_from_authority_request<'a>(
+    finalized: &'a FinalizedWorkspaceGraph,
+    request: &PolicySelectionRequest,
+    authority_request: AuthorityRequest,
+) -> Result<PreparedObligations<'a>, ObligationPreparationError> {
+    let mode = authority_request.mode;
     let resolved = resolve_selection_request(finalized, mode, request)
         .map_err(ObligationPreparationError::SelectionPreparation)?;
     let empty = RequirementScenarioBindings::new(Vec::new()).map_err(|_| {
         ObligationPreparationError::Obligations(ObligationError::InvalidFinalizedGraph)
     })?;
-    prepare_obligations_with_scope_bindings(
+    prepare_obligations_with_authority(
         finalized,
-        mode,
         Some(&resolved),
         None,
-        release_context,
         request.scope_bindings().unwrap_or(&empty),
+        authority_request,
     )
 }
 
@@ -828,26 +859,57 @@ pub fn prepare_obligations_with_scope_bindings<'a>(
     release_context: Option<Sha256Digest>,
     scope_bindings: &RequirementScenarioBindings,
 ) -> Result<PreparedObligations<'a>, ObligationPreparationError> {
+    prepare_obligations_with_authority(
+        finalized,
+        explicit,
+        development_default,
+        scope_bindings,
+        AuthorityRequest::new(mode).with_release_context(release_context),
+    )
+}
+
+fn prepare_obligations_with_authority<'a>(
+    finalized: &'a FinalizedWorkspaceGraph,
+    explicit: Option<&PolicyProfileRequest>,
+    development_default: Option<&PolicyProfileRequest>,
+    scope_bindings: &RequirementScenarioBindings,
+    request: AuthorityRequest,
+) -> Result<PreparedObligations<'a>, ObligationPreparationError> {
     let graph = finalized.graph();
-    let selection = select_policy_profiles(graph, mode, explicit, development_default)
+    let selection = select_policy_profiles(graph, request.mode, explicit, development_default)
         .map_err(ObligationPreparationError::Selection)?;
     let applicability = applicability_context(graph, &selection)?;
-    let derivation = derive_obligations_with_scope_bindings(
-        finalized,
-        &selection,
-        &applicability,
-        release_context,
-        scope_bindings,
-    )
-    .map_err(ObligationPreparationError::Obligations)?;
-    let universe = derive_required_universe_with_scope_bindings(
-        finalized,
-        &selection,
-        &applicability,
-        release_context,
-        scope_bindings,
-    )
-    .map_err(ObligationPreparationError::Obligations)?;
+    let release_context = request.release_context();
+    let (derivation, universe) =
+        if let (Some(context), Some(record)) = (release_context, request.release_phase_record()) {
+            eqm_engine::derive_obligations_and_universe_for_release_phase(
+                finalized,
+                &selection,
+                &applicability,
+                context,
+                record,
+                scope_bindings,
+            )
+            .map_err(ObligationPreparationError::Obligations)?
+        } else {
+            let derivation = derive_obligations_with_scope_bindings(
+                finalized,
+                &selection,
+                &applicability,
+                release_context,
+                scope_bindings,
+            )
+            .map_err(ObligationPreparationError::Obligations)?;
+            let universe = derive_required_universe_with_scope_bindings(
+                finalized,
+                &selection,
+                &applicability,
+                release_context,
+                scope_bindings,
+            )
+            .map_err(ObligationPreparationError::Obligations)?;
+            (derivation, universe)
+        };
     Ok(PreparedObligations {
         evaluator_receipt: None,
         protected_expected_selections: None,

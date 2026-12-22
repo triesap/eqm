@@ -116,7 +116,8 @@ pub use id::{
 };
 pub use inventory::{
     AppVersion, BuildNumber, FactValue, Inventory, InventoryBuildError, InventoryEntry,
-    ReconcileStatus, ReleaseRecord, RuntimeFact, RuntimeFactsSnapshot,
+    ReconcileStatus, ReleaseLifecycleTimeError, ReleaseRecord, RuntimeFact, RuntimeFactsSnapshot,
+    validate_deployed_release_time,
 };
 pub use obligation_identity::{
     ExpectedSelectionIdentityV2, ObligationIdentityInputV2, ObligationModeV2, ObligationOriginV2,

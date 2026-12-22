@@ -1,0 +1,123 @@
+{
+  "$defs": {
+    "CanonicalInstant": {
+      "format": "date-time",
+      "pattern": "^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{2}[1-9]|\\.[0-9][1-9][0-9]|\\.[1-9][0-9]{2}|\\.[0-9]{3}([0-9]{2}[1-9]|[0-9][1-9][0-9]|[1-9][0-9]{2})|\\.[0-9]{6}([0-9]{2}[1-9]|[0-9][1-9][0-9]|[1-9][0-9]{2}))?Z$",
+      "type": "string"
+    },
+    "ReleaseEvaluationPhaseV2Dto": {
+      "description": "The exact release operation represented by a v2 context.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Readiness evaluation before deployment.",
+          "properties": {
+            "kind": {
+              "const": "candidate_readiness",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Conformance evaluation against an exact observed deployment.",
+          "properties": {
+            "deployment_receipt_digest": {
+              "description": "Raw identity of the retained deployment receipt original.",
+              "maxLength": 71,
+              "minLength": 71,
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "deployment_record_digest": {
+              "description": "Canonical semantic identity of the v1 release record.",
+              "maxLength": 71,
+              "minLength": 71,
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "kind": {
+              "const": "deployed_conformance",
+              "type": "string"
+            },
+            "readiness_context_digest": {
+              "description": "Canonical identity of the readiness context.",
+              "maxLength": 71,
+              "minLength": 71,
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "readiness_decision_digest": {
+              "description": "Canonical identity of the readiness decision.",
+              "maxLength": 71,
+              "minLength": 71,
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "runtime_facts_digest": {
+              "description": "Raw identity of the retained runtime facts original.",
+              "maxLength": 71,
+              "minLength": 71,
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "readiness_context_digest",
+            "readiness_decision_digest",
+            "deployment_record_digest",
+            "deployment_receipt_digest",
+            "runtime_facts_digest"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/protocol/release-evaluation-context.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Wire record binding a release evaluation to a candidate and shipped target.",
+  "properties": {
+    "candidate_manifest_digest": {
+      "description": "Semantic identity of the exact candidate subject manifest.",
+      "maxLength": 71,
+      "minLength": 71,
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "evaluated_at": {
+      "$ref": "#/$defs/CanonicalInstant",
+      "description": "Canonical instant at which the phase is evaluated."
+    },
+    "phase": {
+      "$ref": "#/$defs/ReleaseEvaluationPhaseV2Dto",
+      "description": "Selected phase and any required deployment references."
+    },
+    "schema": {
+      "const": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/protocol/release-evaluation-context.schema.json",
+      "description": "Exact v2 release evaluation context schema URI.",
+      "type": "string"
+    },
+    "target": {
+      "description": "Target selected for this release evaluation.",
+      "maxLength": 255,
+      "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})*$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "candidate_manifest_digest",
+    "target",
+    "evaluated_at",
+    "phase"
+  ],
+  "title": "ReleaseEvaluationContextV2Dto",
+  "type": "object"
+}

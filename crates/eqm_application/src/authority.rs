@@ -32,6 +32,7 @@ pub struct AuthorityRequest {
     /// Evaluation mode whose protected authority is required.
     pub mode: EvaluationMode,
     release_context: Option<Sha256Digest>,
+    release_phase_record: Option<Option<Sha256Digest>>,
 }
 
 impl AuthorityRequest {
@@ -41,6 +42,7 @@ impl AuthorityRequest {
         Self {
             mode,
             release_context: None,
+            release_phase_record: None,
         }
     }
 
@@ -48,7 +50,29 @@ impl AuthorityRequest {
     #[must_use]
     pub const fn with_release_context(mut self, release_context: Option<Sha256Digest>) -> Self {
         self.release_context = release_context;
+        self.release_phase_record = None;
         self
+    }
+
+    pub(crate) const fn with_release_phase(
+        mut self,
+        context: Sha256Digest,
+        record: Option<Sha256Digest>,
+    ) -> Self {
+        self.release_context = Some(context);
+        self.release_phase_record = Some(record);
+        self
+    }
+
+    pub(crate) const fn release_phase_record(self) -> Option<Option<Sha256Digest>> {
+        self.release_phase_record
+    }
+
+    pub(crate) const fn release_record_reference(self) -> Option<Sha256Digest> {
+        match self.release_phase_record {
+            Some(reference) => reference,
+            None => self.release_context,
+        }
     }
 
     /// Returns the exact consuming context, when one was supplied.
@@ -138,6 +162,8 @@ pub enum AuthorityConfigurationError {
     InvalidDimensions,
     /// A waiver approval lacks protected authority or duplicates an exact exception.
     InvalidWaiverApproval,
+    /// A release-phase context was configured for another mode.
+    InvalidReleasePhase,
 }
 
 impl Display for AuthorityConfigurationError {
@@ -147,6 +173,7 @@ impl Display for AuthorityConfigurationError {
             Self::MissingVerifier => "no verifier is configured for protected evaluation",
             Self::DuplicateIdentity => "protected authority repeats a program identity",
             Self::InvalidWaiverApproval => "invalid or duplicate protected waiver approval",
+            Self::InvalidReleasePhase => "a release phase requires protected release mode",
             Self::InvalidDimensions => "verifier must declare each required check exactly once",
         })
     }
@@ -166,6 +193,7 @@ pub struct ProtectedAuthorityConfiguration {
     evaluator: EvaluatorIdentity,
     verifiers: BTreeMap<ProducerRef, (Sha256Digest, BTreeSet<VerificationDimension>)>,
     trust_configuration: TrustConfigurationDigest,
+    release_phase: Option<Sha256Digest>,
     waiver_approvals: BTreeMap<(WaiverId, ObligationDigest, Sha256Digest), ProtectedWaiverApproval>,
 }
 
@@ -215,8 +243,21 @@ impl ProtectedAuthorityConfiguration {
             evaluator,
             verifiers: configured,
             trust_configuration,
+            release_phase: None,
             waiver_approvals: BTreeMap::new(),
         })
+    }
+
+    /// Pins the exact phase independently of the candidate input.
+    pub fn with_release_phase(
+        mut self,
+        context: Sha256Digest,
+    ) -> Result<Self, AuthorityConfigurationError> {
+        if self.mode != EvaluationMode::Release {
+            return Err(AuthorityConfigurationError::InvalidReleasePhase);
+        }
+        self.release_phase = Some(context);
+        Ok(self)
     }
 
     /// Installs the complete independently approved exception set for this
@@ -248,6 +289,11 @@ impl ProtectedAuthorityConfiguration {
     #[must_use]
     pub fn matches_request(&self, request: AuthorityRequest) -> bool {
         self.mode == request.mode
+            && (if request.release_phase_record().is_some() {
+                self.release_phase.is_some() && self.release_phase == request.release_context()
+            } else {
+                self.release_phase.is_none()
+            })
     }
 
     /// Returns the origin chosen at the operator boundary.

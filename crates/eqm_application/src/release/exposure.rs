@@ -4,8 +4,8 @@ use super::{PreparedReleaseCandidate, ReleaseSnapshot};
 use crate::{PreparedObligationIdentities, PreparedObligations, ProtectedPreparationError};
 use eqm_domain::{IntendedExposureState, RouteSelector, SurfaceId, TargetId, UnitId, UtcInstant};
 use eqm_engine::{
-    ExpectedExposure, ExposureComparison, ObservedExposure, ReleaseCheck, TruthValue,
-    compare_exposure, evaluate_applicability,
+    ExpectedExposure, ExposureComparison, FinalizedWorkspaceGraph, ObservedExposure, ReleaseCheck,
+    TruthValue, compare_exposure, evaluate_applicability,
 };
 use eqm_protocol::{FactValueDto, ProfileValueDto, RuntimeFactsDto};
 use std::collections::BTreeMap;
@@ -157,37 +157,46 @@ impl PreparedReleaseCandidate<'_> {
         let target = self.record.target();
         let profiles = crate::evaluation::local_acquisition_profiles(prepared.selection())?;
         let runtime = runtime_context(snapshot, target, &profiles);
-        let mut declarations = BTreeMap::<_, _>::new();
-        for binding in self.workspace.finalized().graph().bindings().values() {
-            if binding.target() != target {
+        evaluate_authored_exposure(self.workspace.finalized(), prepared, target, runtime)
+    }
+}
+
+pub(super) fn evaluate_authored_exposure(
+    graph: &FinalizedWorkspaceGraph,
+    prepared: &PreparedObligations<'_>,
+    target: &TargetId,
+    runtime: Result<&RuntimeFactsDto, ReleaseExposureReason>,
+) -> Result<ReleaseExposure, Box<dyn Error>> {
+    let mut declarations = BTreeMap::<_, _>::new();
+    for binding in graph.graph().bindings().values() {
+        if binding.target() != target {
+            continue;
+        }
+        for exposure in binding.exposures() {
+            let applicable =
+                evaluate_applicability(exposure.applicability(), prepared.applicability())?;
+            if applicable == TruthValue::False {
                 continue;
             }
-            for exposure in binding.exposures() {
-                let applicable =
-                    evaluate_applicability(exposure.applicability(), prepared.applicability())?;
-                if applicable == TruthValue::False {
-                    continue;
-                }
-                let coordinate = ReleaseExposureCoordinate {
-                    unit: binding.unit().clone(),
-                    surface: exposure.surface().clone(),
-                    route: exposure.route().cloned(),
-                };
-                let expectation = Declaration {
-                    unknown: applicable == TruthValue::Unknown,
-                    required: applicable == TruthValue::True
-                        && exposure.state() == IntendedExposureState::Required,
-                    prohibited: applicable == TruthValue::True
-                        && exposure.state() == IntendedExposureState::Prohibited,
-                };
-                declarations
-                    .entry(coordinate)
-                    .and_modify(|current: &mut Declaration| current.merge(expectation))
-                    .or_insert(expectation);
-            }
+            let coordinate = ReleaseExposureCoordinate {
+                unit: binding.unit().clone(),
+                surface: exposure.surface().clone(),
+                route: exposure.route().cloned(),
+            };
+            let expectation = Declaration {
+                unknown: applicable == TruthValue::Unknown,
+                required: applicable == TruthValue::True
+                    && exposure.state() == IntendedExposureState::Required,
+                prohibited: applicable == TruthValue::True
+                    && exposure.state() == IntendedExposureState::Prohibited,
+            };
+            declarations
+                .entry(coordinate)
+                .and_modify(|current: &mut Declaration| current.merge(expectation))
+                .or_insert(expectation);
         }
-        Ok(compare_declarations(declarations, runtime))
     }
+    Ok(compare_declarations(declarations, runtime))
 }
 
 fn runtime_context<'a>(

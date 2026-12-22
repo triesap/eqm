@@ -1487,6 +1487,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
     )?;
     let mut baseline_key = key.clone();
     baseline_key.release_context = None;
+    baseline_key.release_record_digest = None;
     let verifier = FixtureVerifier(
         AuthorityProgram {
             identity: policy.verifier.clone(),
@@ -2202,6 +2203,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         let stronger_authority = if current_acceptance {
             let mut stronger_key = key.clone();
             stronger_key.release_context = None;
+            stronger_key.release_record_digest = None;
             stronger_key.policy_revision = Revision::new(2)?;
             Some(ObservationSelectionAuthority {
                 graph,
@@ -2497,6 +2499,7 @@ fn prepared_coordinates_with_selection(
     let claims = BTreeMap::from([(key.clone(), vec![selected.clone()])]);
     let mut baseline_key = key.clone();
     baseline_key.release_context = None;
+    baseline_key.release_record_digest = None;
     let selection_authority = ObservationSelectionAuthority {
         graph: session.finalized(),
         scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,

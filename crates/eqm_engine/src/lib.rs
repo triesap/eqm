@@ -99,8 +99,9 @@ pub use monotonicity::{
 pub use obligations::{
     Obligation, ObligationDerivation, ObligationError, ObligationKey, ObligationStrength,
     RequiredUniverse, ScopeSubject, UnresolvedCoordinate, UnresolvedReason, derive_obligations,
-    derive_obligations_with_scope_bindings, derive_required_universe,
-    derive_required_universe_with_scope_bindings, enforce_required_universe_strengthening,
+    derive_obligations_and_universe_for_release_phase, derive_obligations_with_scope_bindings,
+    derive_required_universe, derive_required_universe_with_scope_bindings,
+    enforce_required_universe_strengthening,
 };
 pub use outcomes::{
     CampaignCaseRetryHistory, CampaignRetryCase, CampaignRetryError, CampaignRetryReason,

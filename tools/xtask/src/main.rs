@@ -524,7 +524,12 @@ fn schema_uri_for_path(relative: &Path) -> Result<SchemaUri> {
     let kind: SchemaKind = name
         .parse()
         .map_err(|_| Error::message(format!("unsupported schema kind: {name}")))?;
-    let uri = SchemaUri::versioned(kind, version);
+    let uri = SchemaUri::try_versioned(kind, version).map_err(|error| {
+        Error::message(format!(
+            "invalid schema path {}: {error}",
+            relative.display()
+        ))
+    })?;
     if uri.kind().group().as_str() != group {
         return Err(Error::message(format!(
             "schema group `{group}` does not match kind `{name}`"
@@ -1370,6 +1375,13 @@ mod tests {
         let v2 = schema_uri_for_path(Path::new("v2/protocol/evidence-result.schema.json")).ok();
         assert_eq!(v2.map(|uri| uri.version()), Some(SchemaVersion::V2));
         assert_eq!(v2.map(|uri| uri.kind()), Some(SchemaKind::EvidenceResult));
+        let release = schema_uri_for_path(Path::new(
+            "v2/protocol/release-evaluation-context.schema.json",
+        ));
+        assert_eq!(
+            release.ok(),
+            Some(SchemaUri::new(SchemaKind::ReleaseEvaluationContext))
+        );
     }
 
     #[test]
@@ -1377,6 +1389,7 @@ mod tests {
         for relative in [
             "v3/manifest/workspace.schema.json",
             "v1/protocol/workspace.schema.json",
+            "v1/protocol/release-evaluation-context.schema.json",
             "v1/manifest/unknown.schema.json",
             "v1/manifest/workspace.json",
             "v1/manifest/workspace.schema.json/extra",

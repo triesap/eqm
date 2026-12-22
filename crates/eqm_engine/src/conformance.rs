@@ -563,6 +563,7 @@ mod tests {
             subject: ScopeSubject::Provider(eqm_domain::ProviderId::new("identity.primary")?),
             facet: eqm_domain::Facet::Behavior,
             release_context: None,
+            release_record_digest: None,
         };
         let target = crate::ObligationKey {
             subject: ScopeSubject::Target(web.clone()),

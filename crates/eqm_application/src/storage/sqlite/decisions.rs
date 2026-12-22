@@ -6,6 +6,7 @@ use super::{
     BusyBudget, IndexPublicationError, ReadOnlyEvidenceIndex, StoreEvidenceIndex, verify_schema,
 };
 use crate::evaluation::DecisionSnapshot;
+use crate::release::ReleasePhaseDecision;
 use crate::storage::objects::{
     read_installed_original_named, read_installed_original_with_exact_budget, same_original_state,
     stage_retained_bytes,
@@ -321,6 +322,18 @@ impl StoreEvidenceIndex<'_> {
             return Err(DecisionArchiveError::Approval);
         }
         self.publish_decision(approved, snapshot.bytes(), snapshot.originals(), || Ok(()))
+    }
+
+    /// Explicitly archives a phase-bound decision and its exact originals.
+    pub fn archive_release_phase(
+        &mut self,
+        approved: Sha256Digest,
+        decision: &ReleasePhaseDecision,
+    ) -> Result<DecisionArchiveReference, DecisionArchiveError> {
+        if approved != decision.digest() {
+            return Err(DecisionArchiveError::Approval);
+        }
+        self.publish_decision(approved, decision.bytes(), decision.originals(), || Ok(()))
     }
 
     fn publish_decision(

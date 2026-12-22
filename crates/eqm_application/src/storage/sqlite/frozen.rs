@@ -192,7 +192,8 @@ impl SupportingPayloads {
     fn retain(&mut self, expected: &SupportingRecordExpectation<'_>, original: &RawEvidenceObject) {
         let payload = Some(Sha256Digest::hash_content(original.bytes()));
         let selected = match expected {
-            SupportingRecordExpectation::Release { digest, .. } => {
+            SupportingRecordExpectation::Release { digest, .. }
+            | SupportingRecordExpectation::ReleaseForPhase { digest, .. } => {
                 self.releases.entry(*digest).or_insert(payload)
             }
             SupportingRecordExpectation::RuntimeV1 { subject, digest }
@@ -434,6 +435,10 @@ fn validate_context(request: &FreezeEvaluationRequest<'_>) -> Result<(), FreezeE
             SupportingRecordExpectation::Release { digest, .. } => {
                 Some(*digest) != universe.release_context()
             }
+            SupportingRecordExpectation::ReleaseForPhase { phase, .. } => {
+                universe.mode() != EvaluationMode::Release
+                    || Some(phase.digest().as_digest()) != universe.release_context()
+            }
             _ => false,
         })
         || protected != evaluator.is_some()
@@ -441,6 +446,7 @@ fn validate_context(request: &FreezeEvaluationRequest<'_>) -> Result<(), FreezeE
         || evaluator.is_some_and(|receipt| {
             receipt.request().mode != universe.mode()
                 || receipt.request().release_context() != universe.release_context()
+                || receipt.request().release_record_reference() != universe.release_record_digest()
         })
     {
         return Err(ForeignContext);
@@ -550,7 +556,8 @@ fn validate_subjects(
                         if target_matches_subject(request.identities, target, subject))
                         || !subject_in_manifest(subject, subjects)
                 }
-                SupportingRecordExpectation::Release { subject, .. } => {
+                SupportingRecordExpectation::Release { subject, .. }
+                | SupportingRecordExpectation::ReleaseForPhase { subject, .. } => {
                     !subjects.assignments().iter().any(|assignment| {
                         request
                             .identities

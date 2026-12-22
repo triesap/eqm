@@ -502,7 +502,7 @@ pub(crate) fn supporting_subject(
     };
     match object {
         VerificationObject::Release(digest)
-            if coordinate.release_context == Some(*digest)
+            if coordinate.release_record_digest == Some(*digest)
                 && matches!(candidate.scope(), EvidenceScopeSubject::Target(target)
                     if coordinate.subject.participates(target)) =>
         {

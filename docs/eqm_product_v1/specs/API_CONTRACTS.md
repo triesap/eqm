@@ -86,6 +86,37 @@ remain unknown. Conflicting protected intent for the same fact remains unknown
 for every declaring unit. A current verified Boolean contradiction is a mismatch.
 Presentation filters leave the target-wide comparison and decision intact.
 
+S168 adds the explicit v2 protocol family `release-evaluation-context`.
+Its required common members are the schema URI, exact candidate manifest
+semantic digest, shipped target, canonical evaluation instant, and a closed
+phase. The `candidate_readiness` phase carries no deployment prerequisites.
+Its protected selection determines which candidate evidence is required.
+A required deployment-record evidence selection makes a policy ineligible
+for candidate readiness.
+The `deployed_conformance` phase references the earlier readiness context
+and decision by semantic digest, the selected deployment receipt by both
+semantic and raw-object digest, and the runtime observation by exact
+raw-object digest. The canonical context digest uses the evaluation-context
+domain and participates in the frozen decision scope. Protected configuration
+pins the whole context independently. Candidate readiness has no legacy
+release-record reference. In deployed conformance, evidence references the
+release record's semantic identity. The phase identity remains the scope
+anchor. A readiness application result supplies the checked predecessor in a later
+assessment. Deployment must follow that result. A later observation must be
+current and must match the deployed subject, selected profiles, and protected
+expectations. The canonical decision retains the checked phase context.
+Explicit local archival uses the existing exact-original retention boundary.
+Historical replay checks the phase against the protected frozen inputs before
+reproducing the decision.
+
+An independently selected existing v1 release original supplies the recorded
+promotion witness in this use case. Its target, source, build, artifact and
+approved channel must match the checked occurrence. The protected manifest pins
+repository and configuration, which the runtime subject must also match.
+The later deployment-consumer contract owns production of an authorization-bound
+receipt. The existing v1 release record, command, result and signed originals
+retain their established wire contracts.
+
 S061 strengthens `CoverageExpectation` to include the full primary subject and
 runtime-facts reference. `evaluate_complete_evidence_coverage` and application
 `match_admitted_evidence` consume explicit complete obligation/identity, frozen
