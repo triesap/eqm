@@ -6,6 +6,7 @@ mod acquisition_plan;
 mod adapter;
 mod admission;
 mod attestation;
+mod attestation_v2;
 mod bounded_json;
 mod canonical;
 mod decision_changes;
@@ -64,6 +65,11 @@ pub use attestation::{
     AttestationDtoError, AttestationPredicateDto, AttestationSubjectDto, DSSE_PAYLOAD_TYPE,
     DsseEnvelopeDto, DsseSignatureDto, IN_TOTO_STATEMENT_V1, InTotoStatementDto, SubjectDigestDto,
 };
+pub use attestation_v2::{
+    AttestationFacetOutcomeV2Dto, AttestationPredicateV2Dto, AttestationTargetConformanceV2,
+    AttestationTargetOutcomeV2Dto, AttestationUnresolvedV2Dto, AttestationV2DtoError,
+    InTotoStatementV2Dto,
+};
 pub use evidence::{
     AttachmentDto, AttemptDto, CountsDto, EvidenceDtoError, EvidencePayloadDto, EvidenceResultDto,
     EvidenceSelectorDto, EvidenceSubjectDto, ExecutionPayloadDto, ScopeSubjectDto, TestResultDto,
@@ -98,12 +104,12 @@ pub use sarif::{
 };
 pub use schema::{
     ADAPTER_REQUEST_SCHEMA, ADAPTER_REQUEST_SCHEMA_V2, ADAPTER_RESPONSE_SCHEMA,
-    ADAPTER_RESPONSE_SCHEMA_V2, ATTESTATION_SCHEMA, COMMAND_FAILURE_SCHEMA_V2,
-    COMMAND_RESULT_SCHEMA_V2, COMPARISON_CONTEXT_SCHEMA_V2, DIAGNOSTIC_SCHEMA,
-    EVIDENCE_RESULT_SCHEMA, EVIDENCE_RESULT_SCHEMA_V2, INVENTORY_SCHEMA, INVENTORY_SCHEMA_V2,
-    PROTOCOL_SCHEMAS, RELEASE_EVALUATION_CONTEXT_SCHEMA_V2, RELEASE_RECORD_SCHEMA, RESULT_SCHEMA,
-    RESULT_SCHEMA_V2, RUNTIME_FACTS_SCHEMA, RUNTIME_FACTS_SCHEMA_V2, SEMANTIC_GRAPH_SCHEMA_V2,
-    SUBJECT_MANIFEST_SCHEMA_V2, TEST_RESULT_SCHEMA, V2_PROTOCOL_SCHEMAS,
-    VERIFICATION_RESULT_SCHEMA_V2, protocol_schemas,
+    ADAPTER_RESPONSE_SCHEMA_V2, ATTESTATION_SCHEMA, ATTESTATION_SCHEMA_V2,
+    COMMAND_FAILURE_SCHEMA_V2, COMMAND_RESULT_SCHEMA_V2, COMPARISON_CONTEXT_SCHEMA_V2,
+    DIAGNOSTIC_SCHEMA, EVIDENCE_RESULT_SCHEMA, EVIDENCE_RESULT_SCHEMA_V2, INVENTORY_SCHEMA,
+    INVENTORY_SCHEMA_V2, PROTOCOL_SCHEMAS, RELEASE_EVALUATION_CONTEXT_SCHEMA_V2,
+    RELEASE_RECORD_SCHEMA, RESULT_SCHEMA, RESULT_SCHEMA_V2, RUNTIME_FACTS_SCHEMA,
+    RUNTIME_FACTS_SCHEMA_V2, SEMANTIC_GRAPH_SCHEMA_V2, SUBJECT_MANIFEST_SCHEMA_V2,
+    TEST_RESULT_SCHEMA, V2_PROTOCOL_SCHEMAS, VERIFICATION_RESULT_SCHEMA_V2, protocol_schemas,
 };
 pub use verification_v2::*;

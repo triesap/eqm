@@ -2,11 +2,17 @@
 
 use crate::cli::{CommandName, OutputFormat, UsageError};
 use crate::commands::CommandExecution;
+use crate::commands::attest::ArchiveSelectionError;
 use crate::renderer::{self, OutputPayload, PreparedOutput, RenderError, StderrReporter};
 use eqm_application::acquisition::{
     AcquisitionError, BackendExecutionError, VerificationBatchError, VerificationReceiptPending,
     VerificationWorkerError,
 };
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+use eqm_application::attestation::DecisionAttestationError;
 use eqm_application::host_execution::HostExecutionError;
 use eqm_application::storage::StoreRootError;
 use eqm_application::{AuthorityError, SessionError};
@@ -99,7 +105,9 @@ pub(crate) fn execution_failure(
 ) -> CommandFailureReportV2Dto {
     let code = causes(error).find_map(classify).unwrap_or(InternalFailure);
     let exit = match (code, command) {
-        _ if error.is::<UsageError>() => crate::cli::USAGE_EXIT,
+        _ if error.is::<UsageError>() || error.is::<ArchiveSelectionError>() => {
+            crate::cli::USAGE_EXIT
+        }
         (Cancelled, _) => 130,
         (_, CommandName::Verify) => 5,
         (_, CommandName::Attest | CommandName::ReleaseCheck) => 7,
@@ -110,6 +118,28 @@ pub(crate) fn execution_failure(
         crate::session::manifest_error_source(manifest).map(|path| path.to_string())
     });
     let mut report = failure(command, code, exit, source);
+    if let Some(selection) = error.downcast_ref::<ArchiveSelectionError>() {
+        report.error.message = selection.to_string();
+    }
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    if let Some(message) =
+        causes(error).find_map(
+            |cause| match cause.downcast_ref::<DecisionAttestationError>()? {
+                DecisionAttestationError::MissingDecision => {
+                    Some("The exact stored decision is unavailable.")
+                }
+                DecisionAttestationError::NoArtifact => {
+                    Some("The stored decision has no available subject artifacts.")
+                }
+                _ => None,
+            },
+        )
+    {
+        report.error.message = message.into();
+    }
     if let Some(admission) =
         causes(error).find_map(|cause| cause.downcast_ref::<AcquisitionError>())
     {
@@ -144,7 +174,7 @@ pub(crate) fn execution_failure(
 }
 
 fn classify(error: &(dyn Error + 'static)) -> Option<CommandFailureCode> {
-    if error.is::<UsageError>() {
+    if error.is::<UsageError>() || error.is::<ArchiveSelectionError>() {
         return Some(InvalidRequest);
     }
     if error.is::<eqm_application::query::DevelopmentQueryInputError>() {
@@ -307,6 +337,23 @@ fn classify(error: &(dyn Error + 'static)) -> Option<CommandFailureCode> {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     ))]
+    if let Some(error) = error.downcast_ref::<DecisionAttestationError>() {
+        use eqm_application::storage::sqlite::DecisionArchiveError;
+        return Some(match error {
+            DecisionAttestationError::MissingDecision | DecisionAttestationError::NoArtifact => {
+                UnavailableWorkspace
+            }
+            DecisionAttestationError::Archive(DecisionArchiveError::Limit) => ResourceLimit,
+            DecisionAttestationError::Store(_)
+            | DecisionAttestationError::Index(_)
+            | DecisionAttestationError::Archive(_) => StorageFailure,
+            _ => InternalFailure,
+        });
+    }
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     if let Some(error) =
         error.downcast_ref::<eqm_application::storage::sqlite::CampaignHistoryError>()
     {
@@ -434,5 +481,39 @@ pub(crate) fn report_failure(
             return;
         }
         let _ = reporter.machine_failure(&document);
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_attestation_inputs_report_specific_public_messages() -> Result<(), Box<dyn Error>>
+    {
+        for (error, message) in [
+            (
+                DecisionAttestationError::MissingDecision,
+                "The exact stored decision is unavailable.",
+            ),
+            (
+                DecisionAttestationError::NoArtifact,
+                "The stored decision has no available subject artifacts.",
+            ),
+        ] {
+            let report = execution_failure(CommandName::Attest, &error);
+            let json: serde_json::Value = serde_json::from_slice(&report.to_json()?)?;
+            assert_eq!(json["command"], "attest");
+            assert_eq!(json["error"]["code"], "unavailable_workspace");
+            assert_eq!(json["error"]["exit_code"], 7);
+            assert_eq!(json["error"]["message"], message);
+        }
+        Ok(())
     }
 }

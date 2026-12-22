@@ -283,7 +283,7 @@ impl ObligationQuerySubjectV2 {
         value.validate()?;
         Ok(value)
     }
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         match self {
             Self::Target {
                 target,

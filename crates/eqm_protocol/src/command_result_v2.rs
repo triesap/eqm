@@ -1,11 +1,12 @@
 //! Command-specific schemas and v2 projection of the existing CLI result DTOs.
 
+use crate::attestation_v2::EmbeddedAttestationStatement;
 use crate::v2::CanonicalInstant;
 use crate::{
-    AffectedResultDto, AttestResultDto, COMMAND_RESULT_SCHEMA_V2, CheckResultDto, CommandIdentity,
-    ContextResultDto, DiffResultDto, DiscoverResultV2Dto, DoctorResultDto, ExplainResultDto,
-    FmtResultDto, INVENTORY_SCHEMA, InitResultDto, InventoryDto, LocateResultDto,
-    LockUpdateResultDto, MatrixResultDto, NewResultDto, ReconcileResultV2Dto,
+    ATTESTATION_SCHEMA, AffectedResultDto, AttestResultDto, COMMAND_RESULT_SCHEMA_V2,
+    CheckResultDto, CommandIdentity, ContextResultDto, DiffResultDto, DiscoverResultV2Dto,
+    DoctorResultDto, ExplainResultDto, FmtResultDto, INVENTORY_SCHEMA, InitResultDto, InventoryDto,
+    LocateResultDto, LockUpdateResultDto, MatrixResultDto, NewResultDto, ReconcileResultV2Dto,
     ReleaseCheckResultDto, ReportEnvelope, ShowResultDto, VerifyResultDto, WireInt, WireUint,
     bounded_unsigned_schema, canonical_member_bytes,
 };
@@ -27,7 +28,10 @@ fn report_schema<R: JsonSchema>() -> Result<Value, serde_json::Error> {
 // exact representation of their own schemas. The enclosing result is typed.
 const COMMAND_SCHEMAS: &[(&str, SchemaFactory)] = &[
     ("affected", report_schema::<AffectedResultDto>),
-    ("attest", report_schema::<AttestResultDto<Value>>),
+    (
+        "attest",
+        report_schema::<AttestResultDto<EmbeddedAttestationStatement>>,
+    ),
     ("check", report_schema::<CheckResultDto>),
     (
         "context",
@@ -293,7 +297,7 @@ pub fn command_result_schema_v2() -> Result<Value, Box<dyn Error>> {
 }
 
 fn rewrite_schema(schema: &mut Value) -> Result<(), serde_json::Error> {
-    if is_original_inventory(schema) {
+    if is_original_document(schema) {
         return Ok(());
     }
     let Some(node) = schema.as_object_mut() else {
@@ -407,7 +411,7 @@ pub fn project_obligation_v2(obligation: &crate::ObligationDto) -> Result<Value,
 
 fn normalize(value: &mut Value, shape: &Value, root: &Value) -> Result<(), Box<dyn Error>> {
     let shape = resolved_shape(value, shape, root);
-    if is_original_inventory(shape) {
+    if is_original_document(shape) {
         return Ok(());
     }
     if let Some(map) = value.as_object_mut()
@@ -456,10 +460,10 @@ fn normalize(value: &mut Value, shape: &Value, root: &Value) -> Result<(), Box<d
     Ok(())
 }
 
-fn is_original_inventory(shape: &Value) -> bool {
-    shape["$id"]
-        .as_str()
-        .is_some_and(|id| id == INVENTORY_SCHEMA.to_string())
+fn is_original_document(shape: &Value) -> bool {
+    shape["$id"].as_str().is_some_and(|id| {
+        id == INVENTORY_SCHEMA.to_string() || id == ATTESTATION_SCHEMA.to_string()
+    })
 }
 
 fn resolved_shape<'a>(value: &Value, shape: &'a Value, root: &'a Value) -> &'a Value {
@@ -488,6 +492,9 @@ fn resolved_shape<'a>(value: &Value, shape: &'a Value, root: &'a Value) -> &'a V
                 && candidate["properties"]["status"]["const"]
                     .as_str()
                     .is_none_or(|status| value["status"] == status)
+                && candidate["properties"]["predicateType"]["const"]
+                    .as_str()
+                    .is_none_or(|predicate_type| value["predicateType"] == predicate_type)
         })
     {
         return resolved_shape(value, option, root);

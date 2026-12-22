@@ -2293,6 +2293,10 @@ mod tests {
     fn v2_family_identities_are_exact_and_reject_other_versions() -> Result<(), Box<dyn Error>> {
         let identities = [
             (
+                crate::ATTESTATION_SCHEMA_V2,
+                eqm_domain::SchemaKind::Attestation,
+            ),
+            (
                 crate::EVIDENCE_RESULT_SCHEMA_V2,
                 eqm_domain::SchemaKind::EvidenceResult,
             ),

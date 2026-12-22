@@ -32,6 +32,11 @@ use std::fmt::{self, Display, Formatter};
 
 pub mod acquisition;
 pub mod acquisition_preview;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub mod attestation;
 pub mod authority;
 pub mod clock;
 pub mod cohort;

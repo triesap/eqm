@@ -135,6 +135,21 @@ The later deployment-consumer contract owns production of an authorization-bound
 receipt. The existing v1 release record, command, result and signed originals
 retain their established wire contracts.
 
+S170 selects an exact recorded decision with `eqm attest --decision <digest>`
+and reads it through the existing bounded archive. Evidence paths and
+policy, profile, and scenario overrides cannot accompany that selection.
+The v2 predicate records the decision and input-manifest references,
+the originally evaluated target and facet outcomes, unresolved coordinates,
+and only the waivers that contributed. Each artifact is attributed to its
+frozen occurrence.
+An occurrence without an artifact stays visible as unavailable. A decision
+with no retained artifact produces an unavailable attestation.
+
+The statement is unsigned. Its time, outcomes, and release context describe
+the archived evaluation. The enclosing command result describes the current
+inspection invocation. Current release approval and signing are separate
+operations.
+
 S061 strengthens `CoverageExpectation` to include the full primary subject and
 runtime-facts reference. `evaluate_complete_evidence_coverage` and application
 `match_admitted_evidence` consume explicit complete obligation/identity, frozen

@@ -211,8 +211,11 @@ verify tool require separate authority. To run native discovery, inspect the
 plan digest reported by `discover` and rerun with `--approve-plan DIGEST` after
 reviewing the exact adapter and target. Approval permits ordinary local
 development execution with ambient OS permissions and network access. Native
-discovery declines `--offline`. Standalone `attest` emits an unsigned
-statement and refuses `--signer` while signer authority is unavailable.
+discovery declines `--offline`. Use `eqm attest --decision DIGEST` to emit
+an unsigned in-toto statement for an exact decision retained in the
+workspace's archive. The digest includes its `sha256:` prefix. Selection
+of a recorded decision excludes evidence paths and evaluation overrides.
+Standalone `attest` refuses `--signer` while signer authority is unavailable.
 
 ## Output and exit behavior
 

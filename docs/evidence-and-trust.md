@@ -84,9 +84,15 @@ claimed trust. Runtime facts and all evidence must bind the same exact subject.
 The release gate reports pass, fail, conditional, or unknown based on explicit
 preconditions; unknown is never pass.
 
-`eqm attest` needs at least one validated evidence result for a common exact
-subject. It emits an unsigned in-toto statement that records the workspace,
-policy, profiles, subject, and evidence digests. Optional runtime-fact and
-release-record digests come from the supplied results. The statement reports
-Unknown for verdicts without independent verification. The standalone command
-currently has no signer authority.
+`eqm attest --decision DIGEST` reads one archived decision and emits an
+unsigned in-toto statement with the v2 EQM predicate. The statement identifies
+the evaluated decision and input manifest. It reports recorded target and
+facet outcomes, retained input references, and only the waivers the evaluator applied.
+Artifact subjects follow the frozen occurrence assignments, so distinct
+artifacts from different targets stay distinct. At least one recorded artifact
+is required. The statement describes the recorded evaluation and confers no
+release authorization.
+
+The evidence-only form continues to emit the v1 predicate for a common exact
+subject. It evaluates no waivers. Verdicts without independent verification
+remain Unknown.

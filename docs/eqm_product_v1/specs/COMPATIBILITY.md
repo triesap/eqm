@@ -47,6 +47,12 @@ owning steps add actual v2 shapes and explicit consumers together. No placeholde
 manifest schemas or implicit version conversion is authorized. The staged v2
 contract is not a published release or a promise of indefinite v1/v2 support.
 
+S170 allocates the v2 `protocol/attestation.schema.json` predicate under ADR-0013 for
+exact decision and multi-occurrence provenance. It uses the existing in-toto
+Statement v1 envelope and the v2 command-result wrapper. The explicit
+`--decision` selection emits the v2 predicate. The existing evidence-only
+form retains the v1 predicate and its unsigned compatibility behavior.
+
 ## DEV-003 conformance clarification
 
 DEV-003 in the governing COMMIT_SEQUENCE.md closes reader version isolation,

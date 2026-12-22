@@ -1,0 +1,786 @@
+{
+  "$defs": {
+    "AttestationFacetOutcomeV2Dto": {
+      "additionalProperties": false,
+      "description": "One exact obligation outcome from the evaluated decision.",
+      "properties": {
+        "obligation": {
+          "description": "Semantic digest of the exact obligation coordinate.",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/DecisionFacetStateV2",
+          "description": "Recorded result, including failed, unknown, and unavailable states."
+        }
+      },
+      "required": [
+        "obligation",
+        "status"
+      ],
+      "type": "object"
+    },
+    "AttestationTargetConformanceV2": {
+      "description": "Conformance recorded for one target in the evaluated decision.",
+      "oneOf": [
+        {
+          "const": "conformant",
+          "description": "The target met its required obligations.",
+          "type": "string"
+        },
+        {
+          "const": "nonconformant",
+          "description": "The target did not meet its required obligations.",
+          "type": "string"
+        },
+        {
+          "const": "conditionally_conformant",
+          "description": "The decision recorded contributing waivers for the target.",
+          "type": "string"
+        }
+      ]
+    },
+    "AttestationTargetOutcomeV2Dto": {
+      "additionalProperties": false,
+      "description": "One exact target outcome in the statement.",
+      "properties": {
+        "conformance": {
+          "$ref": "#/$defs/AttestationTargetConformanceV2",
+          "description": "Conformance as recorded by the evaluator."
+        },
+        "target": {
+          "description": "Exact target identifier.",
+          "maxLength": 255,
+          "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})*$",
+          "type": "string"
+        },
+        "unresolved": {
+          "$ref": "#/$defs/CanonicalSet_AttestationUnresolvedV2Dto",
+          "description": "Exact unresolved coordinates that affected this target."
+        }
+      },
+      "required": [
+        "target",
+        "conformance",
+        "unresolved"
+      ],
+      "type": "object"
+    },
+    "AttestationUnresolvedV2Dto": {
+      "additionalProperties": false,
+      "description": "One unresolved coordinate from the archived target outcome.",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/ObligationQueryReason",
+          "description": "Reason the coordinate did not produce a required obligation result."
+        },
+        "requirement": {
+          "description": "Exact full requirement identifier.",
+          "maxLength": 320,
+          "pattern": "^(?=[^#]{2,255}#)[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})+#[a-z][a-z0-9_]{0,62}$",
+          "type": "string"
+        },
+        "subject": {
+          "$ref": "#/$defs/ObligationQuerySubjectV2",
+          "description": "Exact typed subject where the archived outcome recorded one."
+        },
+        "unit": {
+          "description": "Exact unit identifier.",
+          "maxLength": 255,
+          "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "unit",
+        "requirement",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "CanonicalInstant": {
+      "format": "date-time",
+      "pattern": "^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{2}[1-9]|\\.[0-9][1-9][0-9]|\\.[1-9][0-9]{2}|\\.[0-9]{3}([0-9]{2}[1-9]|[0-9][1-9][0-9]|[1-9][0-9]{2})|\\.[0-9]{6}([0-9]{2}[1-9]|[0-9][1-9][0-9]|[1-9][0-9]{2}))?Z$",
+      "type": "string"
+    },
+    "CanonicalSet_AttestationFacetOutcomeV2Dto": {
+      "items": {
+        "$ref": "#/$defs/AttestationFacetOutcomeV2Dto"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "CanonicalSet_AttestationTargetOutcomeV2Dto": {
+      "items": {
+        "$ref": "#/$defs/AttestationTargetOutcomeV2Dto"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "CanonicalSet_AttestationUnresolvedV2Dto": {
+      "items": {
+        "$ref": "#/$defs/AttestationUnresolvedV2Dto"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "CanonicalSet_QueryParticipationV2": {
+      "items": {
+        "$ref": "#/$defs/QueryParticipationV2"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "CanonicalSet_QueryProviderScopeV2": {
+      "items": {
+        "$ref": "#/$defs/QueryProviderScopeV2"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "CanonicalSet_QueryTargetConfigurationV2": {
+      "items": {
+        "$ref": "#/$defs/QueryTargetConfigurationV2"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "CanonicalSet_QueryTargetDependencyV2": {
+      "items": {
+        "$ref": "#/$defs/QueryTargetDependencyV2"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "CanonicalSet_ScenarioDependencyV2Dto": {
+      "items": {
+        "$ref": "#/$defs/ScenarioDependencyV2Dto"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "CanonicalSet_Sha256Text": {
+      "items": {
+        "pattern": "^sha256:[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "CanonicalSet_WaiverIdText": {
+      "items": {
+        "maxLength": 255,
+        "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})+$",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "DecisionFacetStateV2": {
+      "description": "Distinct published obligation outcomes and unavailable input state.",
+      "oneOf": [
+        {
+          "const": "not_applicable",
+          "description": "Context was complete and the obligation was not applicable.",
+          "type": "string"
+        },
+        {
+          "const": "satisfied",
+          "description": "All required checks passed.",
+          "type": "string"
+        },
+        {
+          "const": "waived",
+          "description": "An authorized waiver contributed to the decision.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Required evaluation failed.",
+          "type": "string"
+        },
+        {
+          "const": "stale",
+          "description": "Evidence exceeded the bound for freshness.",
+          "type": "string"
+        },
+        {
+          "const": "missing",
+          "description": "Required observations were missing.",
+          "type": "string"
+        },
+        {
+          "const": "unstable",
+          "description": "Passing and failing attempts coexist.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Required context or interpretation could not be established.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "No complete evaluation of this obligation was available.",
+          "type": "string"
+        }
+      ]
+    },
+    "ExtensionValueV2Dto": {
+      "description": "One recursive type-tagged v2 extension value.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "integer",
+              "type": "string"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "format": "int64",
+                  "maximum": 9007199254740991,
+                  "minimum": -9007199254740991,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^(?:(?:9007199254740992|900719925474099[3-8]|9007199254740999|900719925474[1-8][0-9]{3}|9007199254749[0-9]{3}|90071992547[5-8][0-9]{4}|900719925479[0-9]{4}|90071992548[0-9]{5}|90071992549[0-9]{5}|900719925[5-8][0-9]{6}|9007199259[0-9]{6}|90071992[6-8][0-9]{7}|900719929[0-9]{7}|9007199[3-8][0-9]{8}|90071999[0-9]{8}|9007[2-8][0-9]{11}|90079[0-9]{11}|9008[0-9]{12}|9009[0-9]{12}|90[1-8][0-9]{13}|909[0-9]{13}|9[1-8][0-9]{14}|99[0-9]{14}|1[0-9]{16}|[2-8][0-9]{16}|9[0-9]{16}|1[0-9]{17}|[2-8][0-9]{17}|9[0-9]{17}|1[0-9]{18}|[2-8][0-9]{18}|90[0-9]{17}|91[0-9]{17}|920[0-9]{16}|921[0-9]{16}|9220[0-9]{15}|922[1-2][0-9]{15}|92230[0-9]{14}|9223[1-2][0-9]{14}|922330[0-9]{13}|92233[1-6][0-9]{13}|9223370[0-9]{12}|9223371[0-9]{12}|922337200[0-9]{10}|92233720[1-2][0-9]{10}|9223372030[0-9]{9}|922337203[1-5][0-9]{9}|92233720360[0-9]{8}|9223372036[1-7][0-9]{8}|922337203680[0-9]{7}|92233720368[1-4][0-9]{7}|9223372036850[0-9]{6}|922337203685[1-3][0-9]{6}|92233720368540[0-9]{5}|9223372036854[1-6][0-9]{5}|922337203685470[0-9]{4}|92233720368547[1-6][0-9]{4}|9223372036854770[0-9]{3}|922337203685477[1-4][0-9]{3}|92233720368547750[0-9]{2}|9223372036854775[1-7][0-9]{2}|9223372036854775800|922337203685477580[1-6]|9223372036854775807)|-(?:9007199254740992|900719925474099[3-8]|9007199254740999|900719925474[1-8][0-9]{3}|9007199254749[0-9]{3}|90071992547[5-8][0-9]{4}|900719925479[0-9]{4}|90071992548[0-9]{5}|90071992549[0-9]{5}|900719925[5-8][0-9]{6}|9007199259[0-9]{6}|90071992[6-8][0-9]{7}|900719929[0-9]{7}|9007199[3-8][0-9]{8}|90071999[0-9]{8}|9007[2-8][0-9]{11}|90079[0-9]{11}|9008[0-9]{12}|9009[0-9]{12}|90[1-8][0-9]{13}|909[0-9]{13}|9[1-8][0-9]{14}|99[0-9]{14}|1[0-9]{16}|[2-8][0-9]{16}|9[0-9]{16}|1[0-9]{17}|[2-8][0-9]{17}|9[0-9]{17}|1[0-9]{18}|[2-8][0-9]{18}|90[0-9]{17}|91[0-9]{17}|920[0-9]{16}|921[0-9]{16}|9220[0-9]{15}|922[1-2][0-9]{15}|92230[0-9]{14}|9223[1-2][0-9]{14}|922330[0-9]{13}|92233[1-6][0-9]{13}|9223370[0-9]{12}|9223371[0-9]{12}|922337200[0-9]{10}|92233720[1-2][0-9]{10}|9223372030[0-9]{9}|922337203[1-5][0-9]{9}|92233720360[0-9]{8}|9223372036[1-7][0-9]{8}|922337203680[0-9]{7}|92233720368[1-4][0-9]{7}|9223372036850[0-9]{6}|922337203685[1-3][0-9]{6}|92233720368540[0-9]{5}|9223372036854[1-6][0-9]{5}|922337203685470[0-9]{4}|92233720368547[1-6][0-9]{4}|9223372036854770[0-9]{3}|922337203685477[1-4][0-9]{3}|92233720368547750[0-9]{2}|9223372036854775[1-7][0-9]{2}|9223372036854775800|922337203685477580[1-7]|9223372036854775808))$",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "string",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "array",
+              "type": "string"
+            },
+            "value": {
+              "items": {
+                "$ref": "#/$defs/ExtensionValueV2Dto"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "object",
+              "type": "string"
+            },
+            "value": {
+              "additionalProperties": {
+                "$ref": "#/$defs/ExtensionValueV2Dto"
+              },
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9_]{0,62}$"
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "NonEmptySet_ScenarioParticipantV2Dto": {
+      "items": {
+        "$ref": "#/$defs/ScenarioParticipantV2Dto"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "ObligationQueryReason": {
+      "enum": [
+        "not_applicable",
+        "unknown_applicability",
+        "unknown_participation",
+        "missing_scope_authority",
+        "unmatched_policy"
+      ],
+      "type": "string"
+    },
+    "ObligationQuerySubjectV2": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "configuration_digest": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "kind": {
+              "const": "target",
+              "type": "string"
+            },
+            "target": {
+              "maxLength": 255,
+              "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "target",
+            "configuration_digest"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "assignments": {
+              "$ref": "#/$defs/CanonicalSet_QueryTargetConfigurationV2"
+            },
+            "configuration_digest": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "dependencies": {
+              "$ref": "#/$defs/CanonicalSet_QueryTargetDependencyV2"
+            },
+            "dependency_configurations": {
+              "$ref": "#/$defs/CanonicalSet_QueryTargetConfigurationV2"
+            },
+            "dependers": {
+              "$ref": "#/$defs/CanonicalSet_QueryTargetConfigurationV2"
+            },
+            "kind": {
+              "const": "provider",
+              "type": "string"
+            },
+            "participation": {
+              "$ref": "#/$defs/CanonicalSet_QueryParticipationV2"
+            },
+            "provider": {
+              "maxLength": 255,
+              "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})+$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "configuration_digest",
+            "dependers",
+            "assignments",
+            "dependencies",
+            "dependency_configurations",
+            "participation"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "scenario",
+              "type": "string"
+            },
+            "participation": {
+              "$ref": "#/$defs/CanonicalSet_QueryParticipationV2"
+            },
+            "providers": {
+              "$ref": "#/$defs/CanonicalSet_QueryProviderScopeV2"
+            },
+            "scenario": {
+              "$ref": "#/$defs/ScenarioV2Dto"
+            },
+            "scenario_digest": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "selected_targets": {
+              "$ref": "#/$defs/CanonicalSet_QueryTargetConfigurationV2"
+            }
+          },
+          "required": [
+            "kind",
+            "scenario",
+            "scenario_digest",
+            "selected_targets",
+            "providers",
+            "participation"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "QueryParticipationStateV2": {
+      "enum": [
+        "true",
+        "false",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "QueryParticipationV2": {
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/QueryParticipationStateV2"
+        },
+        "target": {
+          "maxLength": 255,
+          "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "state"
+      ],
+      "type": "object"
+    },
+    "QueryProviderKindV2": {
+      "enum": [
+        "provider"
+      ],
+      "type": "string"
+    },
+    "QueryProviderScopeV2": {
+      "additionalProperties": false,
+      "properties": {
+        "assignments": {
+          "$ref": "#/$defs/CanonicalSet_QueryTargetConfigurationV2"
+        },
+        "configuration_digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/CanonicalSet_QueryTargetDependencyV2"
+        },
+        "dependency_configurations": {
+          "$ref": "#/$defs/CanonicalSet_QueryTargetConfigurationV2"
+        },
+        "dependers": {
+          "$ref": "#/$defs/CanonicalSet_QueryTargetConfigurationV2"
+        },
+        "kind": {
+          "$ref": "#/$defs/QueryProviderKindV2"
+        },
+        "participation": {
+          "$ref": "#/$defs/CanonicalSet_QueryParticipationV2"
+        },
+        "provider": {
+          "maxLength": 255,
+          "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "provider",
+        "configuration_digest",
+        "dependers",
+        "assignments",
+        "dependencies",
+        "dependency_configurations",
+        "participation"
+      ],
+      "type": "object"
+    },
+    "QueryTargetConfigurationV2": {
+      "additionalProperties": false,
+      "properties": {
+        "configuration_digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "target": {
+          "maxLength": 255,
+          "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "configuration_digest"
+      ],
+      "type": "object"
+    },
+    "QueryTargetDependencyV2": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "maxLength": 255,
+          "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})*$",
+          "type": "string"
+        },
+        "to": {
+          "maxLength": 255,
+          "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
+    "ScenarioDependencyV2Dto": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "type": "string"
+        },
+        "to": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
+    "ScenarioParticipantV2Dto": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "type": "string"
+        },
+        "role": {
+          "maxLength": 255,
+          "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})*$",
+          "type": "string"
+        },
+        "subject": {
+          "$ref": "#/$defs/ScenarioSubjectV2Dto"
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "subject"
+      ],
+      "type": "object"
+    },
+    "ScenarioSubjectV2Dto": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "target",
+              "type": "string"
+            },
+            "target": {
+              "maxLength": 255,
+              "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "provider",
+              "type": "string"
+            },
+            "provider": {
+              "maxLength": 255,
+              "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})+$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ScenarioV2Dto": {
+      "additionalProperties": false,
+      "properties": {
+        "dependencies": {
+          "$ref": "#/$defs/CanonicalSet_ScenarioDependencyV2Dto"
+        },
+        "extensions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ExtensionValueV2Dto"
+          },
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62}){2,}$"
+          },
+          "type": "object"
+        },
+        "id": {
+          "maxLength": 255,
+          "pattern": "^[a-z][a-z0-9_]{0,62}(?:\\.[a-z][a-z0-9_]{0,62})+$",
+          "type": "string"
+        },
+        "participants": {
+          "$ref": "#/$defs/NonEmptySet_ScenarioParticipantV2Dto"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "format": "uint64",
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^(?:9007199254740992|900719925474099[3-8]|9007199254740999|900719925474[1-8][0-9]{3}|9007199254749[0-9]{3}|90071992547[5-8][0-9]{4}|900719925479[0-9]{4}|90071992548[0-9]{5}|90071992549[0-9]{5}|900719925[5-8][0-9]{6}|9007199259[0-9]{6}|90071992[6-8][0-9]{7}|900719929[0-9]{7}|9007199[3-8][0-9]{8}|90071999[0-9]{8}|9007[2-8][0-9]{11}|90079[0-9]{11}|9008[0-9]{12}|9009[0-9]{12}|90[1-8][0-9]{13}|909[0-9]{13}|9[1-8][0-9]{14}|99[0-9]{14}|1[0-9]{16}|[2-8][0-9]{16}|9[0-9]{16}|1[0-9]{17}|[2-8][0-9]{17}|9[0-9]{17}|1[0-9]{18}|[2-8][0-9]{18}|9[0-9]{18}|10[0-9]{18}|1[1-7][0-9]{18}|180[0-9]{17}|18[1-3][0-9]{17}|1840[0-9]{16}|184[1-3][0-9]{16}|18440[0-9]{15}|1844[1-5][0-9]{15}|184460[0-9]{14}|18446[1-6][0-9]{14}|1844670[0-9]{13}|184467[1-3][0-9]{13}|18446740[0-9]{12}|1844674[1-3][0-9]{12}|1844674400[0-9]{10}|184467440[1-6][0-9]{10}|18446744070[0-9]{9}|1844674407[1-2][0-9]{9}|184467440730[0-9]{8}|18446744073[1-6][0-9]{8}|18446744073700[0-9]{6}|1844674407370[1-8][0-9]{6}|184467440737090[0-9]{5}|18446744073709[1-4][0-9]{5}|1844674407370950[0-9]{4}|184467440737095[1-4][0-9]{4}|18446744073709550[0-9]{3}|184467440737095510[0-9]{2}|18446744073709551[1-5][0-9]{2}|1844674407370955160[0-9]{1}|18446744073709551610|1844674407370955161[1-4]|18446744073709551615)$",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "participants",
+        "dependencies",
+        "extensions"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/protocol/attestation.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Immutable decision and input references in the EQM v2 attestation predicate.",
+  "properties": {
+    "decision": {
+      "description": "Semantic identity of the exact evaluated decision.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "evaluated_at": {
+      "$ref": "#/$defs/CanonicalInstant",
+      "description": "Canonical instant recorded by the decision."
+    },
+    "evidence": {
+      "$ref": "#/$defs/CanonicalSet_Sha256Text",
+      "description": "Raw identities of retained evidence originals."
+    },
+    "facet_outcomes": {
+      "$ref": "#/$defs/CanonicalSet_AttestationFacetOutcomeV2Dto",
+      "description": "All recorded facet outcomes in canonical order."
+    },
+    "input_manifest": {
+      "description": "Raw identity of the archived canonical input manifest.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "release_context": {
+      "description": "Recorded release context identity when the decision has one.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "subject_manifest": {
+      "description": "Raw identity of the frozen subject manifest original.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "supporting": {
+      "$ref": "#/$defs/CanonicalSet_Sha256Text",
+      "description": "Raw identities of retained supporting originals."
+    },
+    "target_outcomes": {
+      "$ref": "#/$defs/CanonicalSet_AttestationTargetOutcomeV2Dto",
+      "description": "All recorded target outcomes in canonical order."
+    },
+    "unavailable_subjects": {
+      "description": "Occurrence labels for which the decision has no artifact.",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "verification_receipts": {
+      "$ref": "#/$defs/CanonicalSet_Sha256Text",
+      "description": "Raw identities of selected checked receipt originals."
+    },
+    "waivers": {
+      "$ref": "#/$defs/CanonicalSet_WaiverIdText",
+      "description": "Exact contributing waiver IDs."
+    }
+  },
+  "required": [
+    "decision",
+    "input_manifest",
+    "subject_manifest",
+    "evaluated_at",
+    "evidence",
+    "supporting",
+    "verification_receipts",
+    "target_outcomes",
+    "facet_outcomes",
+    "waivers",
+    "unavailable_subjects"
+  ],
+  "title": "AttestationPredicateV2Dto",
+  "type": "object"
+}

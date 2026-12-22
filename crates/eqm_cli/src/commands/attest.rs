@@ -1,4 +1,4 @@
-//! Exact-subject in-toto attestation emission from validated evidence.
+//! In-toto statements from archived decisions and legacy evidence.
 
 use super::{CommandExecution, evaluation};
 use crate::cli::ParsedCli;
@@ -13,14 +13,95 @@ use eqm_protocol::{
 };
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Emits one unsigned exact-subject statement from selected immutable evidence.
+/// Emits one unsigned statement without acquiring or reevaluating evidence.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
     if option(&parsed, "--signer").is_some() {
         return Err("no signer authority is configured for this workspace".into());
     }
+    if let Some(decision) = option(&parsed, "--decision") {
+        if parsed.command.options.contains_key("--evidence") {
+            return Err(ArchiveSelectionError::Evidence.into());
+        }
+        if parsed.global.policy.is_some()
+            || !parsed.global.profiles.is_empty()
+            || !parsed.global.scenarios.is_empty()
+            || parsed.global.baseline.is_some()
+        {
+            return Err(ArchiveSelectionError::Scope.into());
+        }
+        let decision = decision
+            .parse()
+            .map_err(|_| ArchiveSelectionError::Digest)?;
+        return execute_archived(parsed, start, decision);
+    }
+    execute_legacy(parsed, start)
+}
+
+#[derive(Debug)]
+pub(crate) enum ArchiveSelectionError {
+    Evidence,
+    Scope,
+    Digest,
+}
+
+impl fmt::Display for ArchiveSelectionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Evidence => "--decision cannot be combined with --evidence. The archive defines the evidence set.",
+            Self::Scope => "--decision cannot be combined with --policy, --profile, --scenario, or --baseline. The archive defines the scope.",
+            Self::Digest => "--decision requires a canonical sha256: digest.",
+        })
+    }
+}
+
+impl Error for ArchiveSelectionError {}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn execute_archived(
+    parsed: ParsedCli,
+    start: &Path,
+    decision: Sha256Digest,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    let offline = parsed.global.offline;
+    let request = SessionRequest::new(parsed.global, parsed.command.name);
+    let session = prepare(&request, start)?;
+    let statement = eqm_application::attestation::attest_stored_decision(&session, decision)?;
+    // The envelope describes this local read. The statement records the archived instant.
+    let context = crate::session::inspection_context(offline, session.evaluation_time())?;
+    render(ReportEnvelope::new(
+        CommandIdentity::Attest,
+        Some(session.workspace_digest()),
+        context,
+        Some(AttestResultDto {
+            kind: CommandIdentity::Attest,
+            statement,
+            signed: false,
+            signer: None,
+        }),
+        Vec::new(),
+    )?)
+}
+
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+)))]
+fn execute_archived(
+    _: ParsedCli,
+    _: &Path,
+    _: Sha256Digest,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    Err(eqm_application::storage::StoreRootError::UnsupportedHost.into())
+}
+
+fn execute_legacy(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
     let offline = parsed.global.offline;
     let profiles = parsed.global.profiles.clone();
     let scenarios = parsed.global.scenarios.clone();
@@ -107,13 +188,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             conformance: "unknown".to_owned(),
             equivalence: "unknown".to_owned(),
             release_status: release_status.to_owned(),
-            waivers: session
-                .finalized()
-                .graph()
-                .waivers()
-                .values()
-                .map(|waiver| waiver.id().to_string())
-                .collect(),
+            waivers: BTreeSet::new(),
         },
     )?;
     let result = AttestResultDto {
@@ -122,7 +197,7 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         signed: false,
         signer: None,
     };
-    let envelope = ReportEnvelope::new(
+    render(ReportEnvelope::new(
         CommandIdentity::Attest,
         Some(session.workspace_digest()),
         context(offline)?,
@@ -131,7 +206,12 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
             .iter()
             .map(eqm_protocol::DiagnosticDto::from_domain)
             .collect(),
-    )?;
+    )?)
+}
+
+fn render<S: serde::Serialize>(
+    envelope: ReportEnvelope<AttestResultDto<S>, (), ()>,
+) -> Result<CommandExecution, Box<dyn Error>> {
     Ok(CommandExecution {
         payload: OutputPayload {
             human: "unsigned attestation emitted".to_owned(),
@@ -366,6 +446,73 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn archived_attestation_rejects_selection_overrides_before_workspace_access()
+    -> Result<(), Box<dyn Error>> {
+        let missing = tempfile::tempdir()?.path().join("missing");
+        let digest = Sha256Digest::hash_content(b"fixture decision").to_string();
+        for (options, expected) in [
+            (&["--evidence", "arbitrary.json"][..], "--evidence"),
+            (&["--policy", "consumer.critical_flow@1"][..], "--policy"),
+            (
+                &["--profile", "audience.default@1=region:us"][..],
+                "--profile",
+            ),
+            (
+                &["--scenario", "fixture.requirement#example=example@1"][..],
+                "--scenario",
+            ),
+        ] {
+            let args = ["attest", "--decision", digest.as_str()]
+                .into_iter()
+                .chain(options.iter().copied());
+            let ParseOutcome::Run(parsed) = parse(args)? else {
+                return Err("unexpected help".into());
+            };
+            let Err(error) = execute(parsed, &missing) else {
+                return Err("archive accepted a selection override".into());
+            };
+            assert!(error.is::<ArchiveSelectionError>(), "{error}");
+            let failure =
+                crate::failure::execution_failure(crate::cli::CommandName::Attest, error.as_ref());
+            assert_eq!(
+                failure.error.code,
+                eqm_protocol::CommandFailureCode::InvalidRequest
+            );
+            assert_eq!(failure.error.exit_code, crate::cli::USAGE_EXIT);
+            assert!(failure.error.message.contains(expected));
+        }
+        assert!(parse(["attest", "--decision", &digest, "--baseline", &digest]).is_err());
+        assert!(parse(["attest", "--decision", &digest, "--decision", &digest]).is_err());
+
+        let ParseOutcome::Run(parsed) = parse(["attest", "--decision", "not-a-digest"])? else {
+            return Err("unexpected help".into());
+        };
+        assert!(matches!(
+            execute(parsed, &missing)
+                .err()
+                .as_deref()
+                .and_then(|error| error.downcast_ref()),
+            Some(ArchiveSelectionError::Digest)
+        ));
+        let ParseOutcome::Run(parsed) = parse([
+            "attest",
+            "--decision",
+            "not-a-digest",
+            "--signer",
+            "fixture",
+        ])?
+        else {
+            return Err("unexpected help".into());
+        };
+        let error = execute(parsed, &missing).err().ok_or("signing accepted")?;
+        assert_eq!(
+            error.to_string(),
+            "no signer authority is configured for this workspace"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn result_digest_validation_rejects_tampering() -> Result<(), Box<dyn Error>> {
         let repository = crate::test_support::example_repository()?;
         let session_root = repository.path();
@@ -438,6 +585,14 @@ mod tests {
         )?;
         let request = SessionRequest::new(Default::default(), crate::cli::CommandName::Attest);
         let session = prepare(&request, root)?;
+        assert!(
+            session
+                .finalized()
+                .graph()
+                .waivers()
+                .keys()
+                .any(|(id, _)| id.as_str() == "waiver.android.signup_email")
+        );
         let (scope, _) = evaluation::prepare_scope(&session, None, &[], &[])?;
         let profiles = serde_json::to_value(local_acquisition_profiles(scope.selection())?)?;
         let repository = repository_identity(root)?;
@@ -495,6 +650,27 @@ mod tests {
         assert_eq!(
             execution.payload.json["result"]["statement"]["predicate"]["evidence_digests"][0],
             sealed
+        );
+        assert_eq!(
+            execution.payload.json["result"]["statement"]["predicate"]["waivers"],
+            json!([])
+        );
+        let ParseOutcome::Run(parsed) = parse(["attest", "--decision", &sealed])? else {
+            return Err("unexpected help".into());
+        };
+        let Err(error) = execute(parsed, root) else {
+            return Err("loose evidence satisfied an archive selector".into());
+        };
+        let failure =
+            crate::failure::execution_failure(crate::cli::CommandName::Attest, error.as_ref());
+        assert_eq!(failure.error.exit_code, 7);
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        assert_eq!(
+            failure.error.code,
+            eqm_protocol::CommandFailureCode::UnavailableWorkspace
         );
         Ok(())
     }

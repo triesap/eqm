@@ -1,3 +1,4 @@
+use eqm_application::attestation::{attest_archive, attest_snapshot};
 use eqm_application::evaluation::{
     CurrentAcceptanceReason, CurrentAcceptanceStatus, CurrentReleaseCriteria,
     CurrentReleaseVerification, FrozenVerificationReports, HistoricalReplayError,
@@ -689,9 +690,14 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         )?;
         assert_eq!(snapshot.result().conformance(), full_result.conformance());
         let value: serde_json::Value = serde_json::from_slice(snapshot.bytes())?;
+        let statement = attest_snapshot(&snapshot)?;
         if fixture.expected_status == FacetStatus::Waived {
             let applied_id = eqm_application::query::contributing_waiver(decision)
                 .ok_or("checked explanation contributing waiver")?;
+            assert_eq!(
+                statement.predicate.waivers.as_slice(),
+                &[applied_id.to_string()]
+            );
             assert!(
                 value["outcome"]["facets"]
                     .as_array()
@@ -1493,9 +1499,17 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     let view_verifier_calls = fixture.verifier_calls.get();
     let views = PreparedDecisionQuery::from_snapshot(&retry_snapshot)?;
     let original_views = PreparedDecisionQuery::from_snapshot(&original_snapshot)?;
-    for (snapshot, status) in [
-        (&original_snapshot, eqm_engine::MatrixStatus::Pass),
-        (&retry_snapshot, eqm_engine::MatrixStatus::Unknown),
+    for (snapshot, status, facet_status) in [
+        (
+            &original_snapshot,
+            eqm_engine::MatrixStatus::Pass,
+            eqm_protocol::DecisionFacetStateV2::Satisfied,
+        ),
+        (
+            &retry_snapshot,
+            eqm_engine::MatrixStatus::Unknown,
+            eqm_protocol::DecisionFacetStateV2::Unknown,
+        ),
     ] {
         let matrix = eqm_engine::generate_evaluated_matrix(
             eqm_engine::MatrixKind::Conformance,
@@ -1508,6 +1522,29 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         };
         assert_eq!(cell.value.status, status);
         assert!(cell.value.obligations.contains(coordinate));
+        let statement = attest_snapshot(snapshot)?;
+        let target = fixture.admitted.result().target();
+        let expected = match snapshot.result().conformance().targets()[target].status() {
+            eqm_engine::TargetConformance::Conformant => {
+                eqm_protocol::AttestationTargetConformanceV2::Conformant
+            }
+            eqm_engine::TargetConformance::Nonconformant => {
+                eqm_protocol::AttestationTargetConformanceV2::Nonconformant
+            }
+            eqm_engine::TargetConformance::ConditionallyConformant => {
+                eqm_protocol::AttestationTargetConformanceV2::Conditional
+            }
+        };
+        assert!(statement.predicate.target_outcomes.iter().any(|outcome| {
+            outcome.target == target.as_str() && outcome.conformance == expected
+        }));
+        assert!(statement.predicate.facet_outcomes.contains(
+            &eqm_protocol::AttestationFacetOutcomeV2Dto {
+                obligation: obligation.to_string(),
+                status: facet_status,
+            },
+        ));
+        assert!(statement.predicate.waivers.is_empty());
     }
     check_decision_changes(&original_views, &views)?;
     if fixture.stronger.is_none() {
@@ -1717,6 +1754,56 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert!(archived_inputs.get("outcome").is_none());
     assert_eq!(archived_inputs["scope"], record["scope"]);
     assert_eq!(archived_inputs["inputs"], record["inputs"]);
+    let live_statement = attest_snapshot(&original_snapshot)?;
+    assert_eq!(attest_archive(&opened)?, live_statement);
+    let saved_targets = record["outcome"]["targets"]
+        .as_array()
+        .ok_or("saved target outcomes")?;
+    assert_eq!(
+        live_statement.predicate.target_outcomes.len(),
+        saved_targets.len()
+    );
+    for target in &live_statement.predicate.target_outcomes {
+        let saved = saved_targets
+            .iter()
+            .find(|saved| saved["target"].as_str() == Some(target.target.as_str()))
+            .ok_or("saved outcome for attested target")?;
+        let unresolved: Vec<eqm_protocol::AttestationUnresolvedV2Dto> =
+            serde_json::from_value(saved["unresolved"].clone())?;
+        assert_eq!(target.unresolved, CanonicalSet::from_members(unresolved)?);
+    }
+    assert_eq!(
+        live_statement.predicate.decision,
+        archived.decision().to_string()
+    );
+    assert_eq!(
+        live_statement.predicate.input_manifest,
+        archived.input_original().to_string()
+    );
+    assert_eq!(
+        live_statement.predicate.subject_manifest,
+        installed_subjects.digest().to_string()
+    );
+    assert_eq!(live_statement.subject.len(), 1);
+    assert_eq!(
+        live_statement.subject[0].name,
+        format!("occurrence:{}", fixture.admitted.result().target())
+    );
+    let raw_evidence: BTreeSet<_> = record["inputs"]["evidence"]
+        .as_array()
+        .ok_or("captured evidence")?
+        .iter()
+        .map(|entry| entry["raw"].as_str().ok_or("captured raw reference"))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        live_statement
+            .predicate
+            .evidence
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        raw_evidence
+    );
     let archived_views = PreparedDecisionQuery::from_archive(&opened)?;
     let original_views = PreparedDecisionQuery::from_snapshot(&original_snapshot)?;
     let stale_views = PreparedDecisionQuery::from_snapshot(&stale_snapshot)?;

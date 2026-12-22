@@ -484,6 +484,11 @@ where
             Some(0),
             vec![
                 OptionSpec {
+                    name: "--decision",
+                    takes_value: true,
+                    repeatable: false,
+                },
+                OptionSpec {
                     name: "--evidence",
                     takes_value: true,
                     repeatable: true,

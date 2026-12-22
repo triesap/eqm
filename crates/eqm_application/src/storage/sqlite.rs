@@ -98,6 +98,11 @@ mod decisions;
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
+pub(crate) use decisions::input_manifest as decision_input_manifest;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 pub use decisions::{ArchivedDecision, DecisionArchiveError, DecisionArchiveReference};
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),

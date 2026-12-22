@@ -208,7 +208,7 @@ impl From<rusqlite::Error> for DecisionArchiveError {
     }
 }
 
-fn input_manifest(decision: &[u8]) -> Result<Vec<u8>, DecisionArchiveError> {
+pub(crate) fn input_manifest(decision: &[u8]) -> Result<Vec<u8>, DecisionArchiveError> {
     use DecisionArchiveError::Inconsistent;
     let Value::Object(mut record) = serde_json::from_slice(decision).map_err(|_| Inconsistent)?
     else {

@@ -26,7 +26,9 @@ pub struct DecisionQueryViewV2<'a, T> {
 }
 
 /// Distinct published obligation outcomes and unavailable input state.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, schemars::JsonSchema, Serialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionFacetStateV2 {
     /// Context was complete and the obligation was not applicable.

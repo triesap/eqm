@@ -217,6 +217,7 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         &[],
         readiness.decision(),
     )?;
+    assert_archived_attestation(&ready_session, &ready_archive)?;
 
     let [receipt, runtime] = template
         .supporting(SnapshotPhase::Legacy)
@@ -304,7 +305,7 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
             coordinate.surface.as_str() == "account.create.signup.identifier"
         }) && finding.reason == ReleaseExposureReason::RequiredDisabled
     }));
-    deployed_fixture.assert_phase_replay(
+    let deployed_archive = deployed_fixture.assert_phase_replay(
         &deployed_session,
         &prepared,
         &identities,
@@ -312,6 +313,7 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         &supporting,
         result.decision(),
     )?;
+    let original_report = assert_archived_attestation(&deployed_session, &deployed_archive)?;
 
     verify_rejections(
         &mut authority,
@@ -321,7 +323,65 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         evaluated_at,
         deployment_at,
         deployed_phase,
-    )
+    )?;
+    rewrite_contract(
+        root,
+        "eqm/policies/release.toml",
+        "Fixture critical flow",
+        "Later fixture policy title",
+    )?;
+    let later_session = session_at(root, "2026-08-09T12:00:00Z".parse()?)?;
+    let later_report = assert_archived_attestation(&later_session, &deployed_archive)?;
+    assert_ne!(
+        later_report["workspace_digest"],
+        original_report["workspace_digest"]
+    );
+    assert_eq!(
+        later_report["result"]["statement"],
+        original_report["result"]["statement"]
+    );
+    Ok(())
+}
+
+fn assert_archived_attestation(
+    session: &PreparedSession,
+    archive: &ArchivedDecision,
+) -> Result<Value, Box<dyn Error>> {
+    let decision = archive.reference().decision();
+    let expected = eqm_application::attestation::attest_stored_decision(session, decision)?;
+    let digest = decision.to_string();
+    let crate::cli::ParseOutcome::Run(parsed) = crate::cli::parse([
+        "attest",
+        "--decision",
+        digest.as_str(),
+        "--offline",
+        "--format",
+        "json",
+        "--no-progress",
+    ])?
+    else {
+        return Err("unexpected help".into());
+    };
+    let execution = crate::commands::execute(parsed, session.repository_root())?;
+    assert_eq!(execution.exit_code, 0);
+    let report = execution.payload.json;
+    assert_eq!(
+        report["schema"],
+        eqm_protocol::COMMAND_RESULT_SCHEMA_V2.to_string()
+    );
+    assert_eq!(report["command"], "attest");
+    assert_eq!(report["context"]["offline"], true);
+    assert_eq!(report["result"]["kind"], "attest");
+    assert_eq!(report["result"]["signed"], false);
+    assert!(report["result"]["signer"].is_null());
+    let statement = &report["result"]["statement"];
+    assert_eq!(statement["predicate"]["decision"], digest);
+    assert_eq!(
+        statement["predicate"]["evaluated_at"],
+        archive.evaluated_at()?.to_string()
+    );
+    assert_eq!(statement, &serde_json::to_value(expected)?);
+    Ok(report)
 }
 
 fn verify_current_readiness(
