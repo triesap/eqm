@@ -79,7 +79,7 @@ fn title_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
-fn selector_text_schema(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn selector_text_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "type": "string",
         "minLength": 1,
@@ -397,7 +397,7 @@ impl JsonSchema for RepoPathText {
 /// `?`/`#`/`@`, no trailing slash and at most 1,024 bytes. Explicit ports and
 /// other host punctuation remain accepted. The code-point `maxLength` is the
 /// expressible approximation of the owning UTF-8 byte bound.
-fn repository_schema(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn repository_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "type": "string",
         "maxLength": 1024,

@@ -194,6 +194,44 @@ impl ProtectedEvaluatorReceipt {
         self.trust_configuration
     }
 
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(crate) const fn policy_selection(&self) -> eqm_domain::PolicySelectionDigest {
+        self.operator_configuration.baseline().policy_selection
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(crate) fn admits_release_deviations(
+        &self,
+        deviations: &[eqm_domain::ReleaseDeviation],
+    ) -> bool {
+        if deviations.is_empty() {
+            return true;
+        }
+        let approvals: std::collections::BTreeSet<_> = self
+            .waiver_approvals()
+            .map(|approval| {
+                (
+                    approval.obligation().as_digest(),
+                    approval.waiver().id().as_str(),
+                    approval.digest(),
+                )
+            })
+            .collect();
+        deviations.iter().all(|deviation| {
+            approvals.contains(&(
+                deviation.obligation,
+                deviation.waiver.as_str(),
+                deviation.approval,
+            ))
+        })
+    }
+
     pub(crate) fn verifier(&self, identity: &ProducerRef) -> Option<AuthorityProgram> {
         self.operator_configuration
             .verifier(identity)

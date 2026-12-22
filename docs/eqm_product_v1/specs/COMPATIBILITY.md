@@ -58,6 +58,11 @@ signed attestation carries a DSSE envelope with the canonical v2 statement
 as payload. Existing unsigned statements retain their established shapes
 and their original stored bytes.
 
+S172 adds the explicit v2 release-authorization family under ADR-0013.
+The request and record keep distinct semantic identities and share the
+same exact promotion terms. The existing v1 release record and attestation
+representations retain their original schema assets and reader behavior.
+
 ## DEV-003 conformance clarification
 
 DEV-003 in the governing COMMIT_SEQUENCE.md closes reader version isolation,

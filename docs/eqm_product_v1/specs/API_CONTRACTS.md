@@ -158,6 +158,16 @@ statement bytes that the signed DSSE envelope carries. Its predicate
 retains the original decision outcomes. A release gate consumes its own
 protected approval.
 
+S172 prepares exact release authorization claims against the evaluated
+candidate readiness, its protected evaluator receipt, and a separately
+configured operator pin. A request binds the full frozen subject manifest
+and the occurrence artifacts selected for promotion. Destination, channel,
+promotion identity, validity, and allowed deviations are exact. Each
+deviation binds an obligation, its waiver and the protected approval.
+An incoming record carries the same terms and explicit references to
+the request, approval and current evaluation. S173 establishes eligibility
+before issuance. S174 owns consumption against actual promotion material.
+
 S061 strengthens `CoverageExpectation` to include the full primary subject and
 runtime-facts reference. `evaluate_complete_evidence_coverage` and application
 `match_admitted_evidence` consume explicit complete obligation/identity, frozen

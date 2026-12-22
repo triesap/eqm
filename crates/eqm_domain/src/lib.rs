@@ -56,6 +56,7 @@ mod policy;
 mod provider;
 mod record;
 mod reference;
+mod release_authorization;
 mod runner;
 mod scenario;
 mod schema;
@@ -77,7 +78,8 @@ pub use digest::{
     ComparisonContextDigest, ContractDigest, DigestDomain, DigestParseError,
     EvaluationContextDigest, EvidenceSpecificationDigest, ExpectedSelectionManifestDigest,
     ObligationDigest, ParticipationDigest, PlanDigest, PolicySelectionDigest,
-    ProviderConfigurationDigest, RawObjectDigest, RequirementScenarioBindingsDigest, RunnerDigest,
+    ProviderConfigurationDigest, RawObjectDigest, ReleaseAuthorizationRecordDigest,
+    ReleaseAuthorizationRequestDigest, RequirementScenarioBindingsDigest, RunnerDigest,
     ScenarioDigest, SemanticEvidenceDigest, SemanticGraphV2Digest, Sha256Digest,
     SubjectManifestDigest, TargetConfigurationDigest, TrustConfigurationDigest,
 };
@@ -134,6 +136,12 @@ pub use record::{
 };
 pub use reference::{
     CatalogRef, CiRunRef, DesignRef, ExternalRefError, IssueRef, OwnerRef, ReleaseRef,
+};
+pub use release_authorization::{
+    ReleaseAuthorizationError, ReleaseAuthorizationRecord, ReleaseAuthorizationRequest,
+    ReleaseAuthorizationRequestInput, ReleaseAuthorizationSubjectClaim,
+    ReleaseAuthorizationSubjectConfigurationClaim, ReleaseAuthorizationSubjectManifest,
+    ReleaseDeviation, ReleasePromotionArtifact,
 };
 pub use runner::{
     AdapterDefinition, AdapterLimits, ArgumentTemplate, DiscoveryMode, EnvironmentBinding,

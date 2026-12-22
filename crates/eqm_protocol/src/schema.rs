@@ -31,6 +31,9 @@ pub const RESULT_SCHEMA_V2: SchemaUri = SchemaUri::versioned(SchemaKind::Result,
 /// Strict v2 context for candidate readiness or deployed conformance.
 pub const RELEASE_EVALUATION_CONTEXT_SCHEMA_V2: SchemaUri =
     SchemaUri::versioned(SchemaKind::ReleaseEvaluationContext, SchemaVersion::V2);
+/// Exact v2 release authorization request or record.
+pub const RELEASE_AUTHORIZATION_SCHEMA_V2: SchemaUri =
+    SchemaUri::versioned(SchemaKind::ReleaseAuthorization, SchemaVersion::V2);
 /// Explicit v2 structured public command failure.
 pub const COMMAND_FAILURE_SCHEMA_V2: SchemaUri =
     SchemaUri::versioned(SchemaKind::CommandFailure, SchemaVersion::V2);
@@ -88,7 +91,7 @@ pub const PROTOCOL_SCHEMAS: [SchemaUri; 11] = [
 /// adds the explicit subject-manifest family; DEV-014 P03-R3 registers the
 /// typed semantic-graph and comparison-context families once their real member
 /// schemas replace the placeholders.
-pub const V2_PROTOCOL_SCHEMAS: [SchemaUri; 14] = [
+pub const V2_PROTOCOL_SCHEMAS: [SchemaUri; 15] = [
     ADAPTER_REQUEST_SCHEMA_V2,
     ADAPTER_RESPONSE_SCHEMA_V2,
     ATTESTATION_SCHEMA_V2,
@@ -97,6 +100,7 @@ pub const V2_PROTOCOL_SCHEMAS: [SchemaUri; 14] = [
     COMPARISON_CONTEXT_SCHEMA_V2,
     EVIDENCE_RESULT_SCHEMA_V2,
     INVENTORY_SCHEMA_V2,
+    RELEASE_AUTHORIZATION_SCHEMA_V2,
     RELEASE_EVALUATION_CONTEXT_SCHEMA_V2,
     RESULT_SCHEMA_V2,
     RUNTIME_FACTS_SCHEMA_V2,

@@ -4,6 +4,21 @@
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
+mod authorization;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use authorization::{
+    BoundReleaseAuthorizationRecord, PreparedReleaseAuthorization,
+    ProtectedReleaseAuthorizationPin, ReleaseAuthorizationAdmissionError,
+    prepare_release_authorization,
+};
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 mod exposure;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),

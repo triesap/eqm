@@ -130,6 +130,8 @@ pub enum SchemaKind {
     Inventory,
     /// Runtime exposure facts.
     RuntimeFacts,
+    /// Exact v2 release authorization request or record.
+    ReleaseAuthorization,
     /// Exact v2 context for a release evaluation phase.
     ReleaseEvaluationContext,
     /// Exact release record.
@@ -147,7 +149,7 @@ pub enum SchemaKind {
 impl SchemaKind {
     const fn default_version(self) -> SchemaVersion {
         match self {
-            Self::ReleaseEvaluationContext => SchemaVersion::V2,
+            Self::ReleaseAuthorization | Self::ReleaseEvaluationContext => SchemaVersion::V2,
             _ => SchemaVersion::CURRENT,
         }
     }
@@ -155,12 +157,15 @@ impl SchemaKind {
     const fn supports_version(self, version: SchemaVersion) -> bool {
         !matches!(
             (self, version),
-            (Self::ReleaseEvaluationContext, SchemaVersion::V1)
+            (
+                Self::ReleaseAuthorization | Self::ReleaseEvaluationContext,
+                SchemaVersion::V1
+            )
         )
     }
 
     /// Every accepted kind in stable lexical-identity order.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::AdapterRequest,
         Self::AdapterResponse,
         Self::Attestation,
@@ -181,6 +186,7 @@ impl SchemaKind {
         Self::Policy,
         Self::Profile,
         Self::Provider,
+        Self::ReleaseAuthorization,
         Self::ReleaseEvaluationContext,
         Self::ReleaseRecord,
         Self::Result,
@@ -227,6 +233,7 @@ impl SchemaKind {
             Self::EvidenceResult => "evidence-result",
             Self::Inventory => "inventory",
             Self::RuntimeFacts => "runtime-facts",
+            Self::ReleaseAuthorization => "release-authorization",
             Self::ReleaseEvaluationContext => "release-evaluation-context",
             Self::ReleaseRecord => "release-record",
             Self::Attestation => "attestation",
@@ -267,6 +274,7 @@ impl SchemaKind {
             | Self::EvidenceResult
             | Self::Inventory
             | Self::RuntimeFacts
+            | Self::ReleaseAuthorization
             | Self::ReleaseEvaluationContext
             | Self::ReleaseRecord
             | Self::Attestation
@@ -447,7 +455,9 @@ mod tests {
             let uri = SchemaUri::new(kind);
             assert_eq!(uri.to_string().parse(), Ok(uri));
             assert_eq!(uri.kind(), kind);
-            if kind != SchemaKind::ReleaseEvaluationContext {
+            if kind != SchemaKind::ReleaseEvaluationContext
+                && kind != SchemaKind::ReleaseAuthorization
+            {
                 assert_eq!(uri.version(), SchemaVersion::V1);
             }
         }

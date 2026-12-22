@@ -16,6 +16,7 @@ mod evidence;
 mod mcp_error;
 pub mod query_v2;
 mod records;
+mod release_authorization;
 mod release_evaluation_context;
 mod report;
 mod results;
@@ -79,6 +80,13 @@ pub use records::{
     MAX_RELEASE_RECORD_BYTES, ReleaseRecordDto, RuntimeFactDto, RuntimeFactsDto,
     RuntimeFactsDtoError,
 };
+pub use release_authorization::{
+    CheckedReleaseAuthorizationRecordV2, CheckedReleaseAuthorizationRequestV2,
+    ReleaseAuthorizationRecordKindV2, ReleaseAuthorizationRecordV2Dto,
+    ReleaseAuthorizationRequestKindV2, ReleaseAuthorizationRequestV2Dto,
+    ReleaseAuthorizationTermsV2Dto, ReleaseAuthorizationV2Dto, ReleaseAuthorizationV2Error,
+    ReleaseDeviationV2Dto, ReleasePromotionArtifactV2Dto,
+};
 pub use release_evaluation_context::{
     CheckedReleaseEvaluationContextV2, CheckedReleaseEvaluationPhaseV2,
     ReleaseEvaluationContextError, ReleaseEvaluationContextV2Dto, ReleaseEvaluationPhaseV2Dto,
@@ -107,9 +115,10 @@ pub use schema::{
     ADAPTER_RESPONSE_SCHEMA_V2, ATTESTATION_SCHEMA, ATTESTATION_SCHEMA_V2,
     COMMAND_FAILURE_SCHEMA_V2, COMMAND_RESULT_SCHEMA_V2, COMPARISON_CONTEXT_SCHEMA_V2,
     DIAGNOSTIC_SCHEMA, EVIDENCE_RESULT_SCHEMA, EVIDENCE_RESULT_SCHEMA_V2, INVENTORY_SCHEMA,
-    INVENTORY_SCHEMA_V2, PROTOCOL_SCHEMAS, RELEASE_EVALUATION_CONTEXT_SCHEMA_V2,
-    RELEASE_RECORD_SCHEMA, RESULT_SCHEMA, RESULT_SCHEMA_V2, RUNTIME_FACTS_SCHEMA,
-    RUNTIME_FACTS_SCHEMA_V2, SEMANTIC_GRAPH_SCHEMA_V2, SUBJECT_MANIFEST_SCHEMA_V2,
-    TEST_RESULT_SCHEMA, V2_PROTOCOL_SCHEMAS, VERIFICATION_RESULT_SCHEMA_V2, protocol_schemas,
+    INVENTORY_SCHEMA_V2, PROTOCOL_SCHEMAS, RELEASE_AUTHORIZATION_SCHEMA_V2,
+    RELEASE_EVALUATION_CONTEXT_SCHEMA_V2, RELEASE_RECORD_SCHEMA, RESULT_SCHEMA, RESULT_SCHEMA_V2,
+    RUNTIME_FACTS_SCHEMA, RUNTIME_FACTS_SCHEMA_V2, SEMANTIC_GRAPH_SCHEMA_V2,
+    SUBJECT_MANIFEST_SCHEMA_V2, TEST_RESULT_SCHEMA, V2_PROTOCOL_SCHEMAS,
+    VERIFICATION_RESULT_SCHEMA_V2, protocol_schemas,
 };
 pub use verification_v2::*;

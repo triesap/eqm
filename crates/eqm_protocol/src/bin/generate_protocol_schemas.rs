@@ -118,6 +118,11 @@ fn write_v1(root: &Path) -> Result<(), Box<dyn Error>> {
 
 fn write_v2(root: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(root)?;
+    write::<ReleaseAuthorizationV2Dto>(
+        root,
+        "release-authorization",
+        &RELEASE_AUTHORIZATION_SCHEMA_V2.to_string(),
+    )?;
     write::<AttestationPredicateV2Dto>(root, "attestation", &ATTESTATION_SCHEMA_V2.to_string())?;
     let mut command_result = serde_json::to_vec_pretty(&command_result_schema_v2()?)?;
     command_result.push(b'\n');

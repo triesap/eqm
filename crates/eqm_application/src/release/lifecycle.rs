@@ -117,6 +117,22 @@ impl CandidateReadiness {
     pub const fn decision(&self) -> &ReleasePhaseDecision {
         &self.decision
     }
+
+    pub(super) const fn context_digest(&self) -> EvaluationContextDigest {
+        self.context_digest
+    }
+
+    pub(super) const fn manifest_digest(&self) -> Sha256Digest {
+        self.manifest
+    }
+
+    pub(super) const fn subject(&self) -> &EvidenceSubject {
+        &self.subject
+    }
+
+    pub(super) const fn evaluated_at(&self) -> UtcInstant {
+        self.evaluated_at
+    }
 }
 
 /// A later decision and the exposure derived from its selected observation.

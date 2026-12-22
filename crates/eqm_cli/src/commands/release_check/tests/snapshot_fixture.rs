@@ -184,8 +184,11 @@ impl SnapshotFixture {
             repository: seed.root,
         })?;
         let mut index = StoreEvidenceIndex::open(&store)?;
-        let (subject_bytes, subject_context) =
-            subject_manifest(&seed.subject, target_configuration)?;
+        let (subject_bytes, subject_context) = subject_manifest(
+            &seed.subject,
+            target_configuration,
+            !matches!(phase, SnapshotPhase::Legacy),
+        )?;
         let manifest_digest = CheckedSubjectManifestV2::from_bytes(&subject_bytes)?.digest();
         let subject_raw = retain(&store, &subject_bytes, |installed| {
             index.commit_supporting_original(
@@ -260,6 +263,25 @@ impl SnapshotFixture {
 
     pub(super) fn manifest_digest(&self) -> eqm_domain::SubjectManifestDigest {
         self.subject_manifest.1
+    }
+
+    pub(super) fn phase_manifest_digest(
+        &self,
+        configuration: TargetConfigurationDigest,
+    ) -> Result<eqm_domain::SubjectManifestDigest, Box<dyn Error>> {
+        let (bytes, _) = subject_manifest(&self.subject, configuration, true)?;
+        Ok(CheckedSubjectManifestV2::from_bytes(&bytes)?.digest())
+    }
+
+    pub(super) fn matched_subjects(
+        &self,
+        checked: &CheckedSubjectManifestV2,
+    ) -> Result<eqm_domain::SubjectManifest, eqm_protocol::SubjectMatchError> {
+        eqm_protocol::match_subjects(
+            checked,
+            &self.subject_context,
+            SubjectMatchMode::Completeness,
+        )
     }
 
     pub(super) fn retained_release_expectation(
@@ -829,37 +851,53 @@ fn retain(
 fn subject_manifest(
     subject: &EvidenceSubject,
     configuration: TargetConfigurationDigest,
+    repeated: bool,
 ) -> Result<(Vec<u8>, ExpectedSubjectContext), Box<dyn Error>> {
     let EvidenceScopeSubject::Target(target) = subject.scope() else {
         return Err("fixture requires a direct target subject".into());
     };
-    let occurrence = OccurrenceId::new(target.as_str())?;
+    let mut occurrences = vec![OccurrenceId::new(target.as_str())?];
+    if repeated {
+        occurrences.push(OccurrenceId::new("fixture_peer")?);
+    }
     let source_content = Sha256Digest::hash_content(b"fixture retained source content");
+    let build = subject.build_id().ok_or("fixture build")?;
+    let artifact = subject.artifact_digest().ok_or("fixture artifact")?;
+    let entries = CanonicalSet::from_members(
+        occurrences
+            .iter()
+            .map(|occurrence| {
+                json!({
+                    "occurrence": occurrence.as_str(),
+                    "repository": subject.repository().as_str(),
+                    "source_commit": subject.source_commit().as_str(),
+                    "source_content_digest": source_content.to_string(),
+                    "target_configuration_digest": configuration.to_string(),
+                    "build_id": build.as_str(),
+                    "artifact_digest": artifact.to_string(),
+                })
+            })
+            .collect(),
+    )?;
     let bytes = serde_json::to_vec(&json!({
         "schema": SUBJECT_MANIFEST_SCHEMA_V2.to_string(),
         "id": "fixture.release.subjects",
         "revision": WireUint::new(1),
-        "entries": [{
-            "occurrence": occurrence.as_str(),
-            "repository": subject.repository().as_str(),
-            "source_commit": subject.source_commit().as_str(),
-            "source_content_digest": source_content.to_string(),
-            "target_configuration_digest": configuration.to_string(),
-            "build_id": subject.build_id().ok_or("fixture build")?.as_str(),
-            "artifact_digest": subject.artifact_digest().ok_or("fixture artifact")?.to_string(),
-        }],
+        "entries": entries,
     }))?;
-    let context = ExpectedSubjectContext::new([(
-        occurrence,
-        ExpectedSubjectAxis {
-            repository: subject.repository().clone(),
-            source_commit: subject.source_commit().clone(),
-            source_content_digest: Some(source_content),
-            configuration: ExpectedSubjectConfiguration::Target(configuration),
-            build_id: subject.build_id().cloned(),
-            artifact_digest: subject.artifact_digest(),
-        },
-    )])?;
+    let context = ExpectedSubjectContext::new(occurrences.into_iter().map(|occurrence| {
+        (
+            occurrence,
+            ExpectedSubjectAxis {
+                repository: subject.repository().clone(),
+                source_commit: subject.source_commit().clone(),
+                source_content_digest: Some(source_content),
+                configuration: ExpectedSubjectConfiguration::Target(configuration),
+                build_id: subject.build_id().cloned(),
+                artifact_digest: subject.artifact_digest(),
+            },
+        )
+    }))?;
     Ok((bytes, context))
 }
 
@@ -867,7 +905,7 @@ pub(super) fn subject_manifest_digest(
     subject: &EvidenceSubject,
     configuration: TargetConfigurationDigest,
 ) -> Result<eqm_domain::SubjectManifestDigest, Box<dyn Error>> {
-    let (bytes, _) = subject_manifest(subject, configuration)?;
+    let (bytes, _) = subject_manifest(subject, configuration, false)?;
     Ok(CheckedSubjectManifestV2::from_bytes(&bytes)?.digest())
 }
 

@@ -239,3 +239,32 @@ to evaluation inputs. Frozen component roots and v1 digest domains/bytes remain
 unchanged. V1 DTO shapes and generated schema bytes are preserved; the reference
 strings explicitly identify v2. No new wire DTO or implicit reader is introduced
 at S054.
+
+## S172 release authorization allocation
+
+The explicit v2 `protocol/release-authorization.schema.json` family has
+closed request and record forms. Both carry the same exact terms. A
+record also binds the request digest, current evaluation reference,
+protected approval reference and issuance time. The terms bind the
+readiness decision and context, selected policy and protected evaluator,
+complete subject manifest, promoted occurrence artifacts, destination,
+channel, planned promotion, allowed deviations and validity.
+
+The record's approval reference names the independent operator approval
+for the request. Each deviation's approval reference identifies the
+protected waiver approval bound to readiness. These references point
+to material available before the authorization record is formed.
+
+The request and record use distinct SHA-256 domains
+`eqm:v2:release-authorization-request` and
+`eqm:v2:release-authorization-record` with the approved zero delimiter.
+The canonical bytes include the schema URI and the variant discriminator.
+Canonical instant and set rules apply. Validity starts at the inclusive
+`valid_from` and ends at the exclusive `valid_until`. The application
+checks the exact request against its independent operator pin and
+protected readiness receipt. Issuance evaluates current eligibility in S173.
+
+References carried by the wire record are raw digests. The application
+compares them against the corresponding typed identities obtained from
+protected inputs. The request and record identities are calculated
+directly from their canonical encodings.

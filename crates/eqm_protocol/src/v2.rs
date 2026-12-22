@@ -2332,6 +2332,10 @@ mod tests {
                 crate::RELEASE_EVALUATION_CONTEXT_SCHEMA_V2,
                 eqm_domain::SchemaKind::ReleaseEvaluationContext,
             ),
+            (
+                crate::RELEASE_AUTHORIZATION_SCHEMA_V2,
+                eqm_domain::SchemaKind::ReleaseAuthorization,
+            ),
             (crate::RESULT_SCHEMA_V2, eqm_domain::SchemaKind::Result),
             (
                 crate::COMMAND_FAILURE_SCHEMA_V2,

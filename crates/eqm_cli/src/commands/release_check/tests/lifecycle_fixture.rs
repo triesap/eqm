@@ -36,6 +36,8 @@ use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
+mod authorization_fixture;
+
 fn session_at(root: &Path, now: UtcInstant) -> Result<PreparedSession, Box<dyn Error>> {
     let invocation = release_invocation("pass")?;
     Ok(prepare(
@@ -148,16 +150,21 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         fs::rename(root.join(".eqm").join(name), parked.path().join(name))?;
     }
     let template = authority.snapshot.as_ref().ok_or("release template")?;
+    let ready_session = session_at(root, readiness_at)?;
+    let configuration = eqm_application::prepare_target_configuration(
+        &ready_session,
+        &eqm_domain::TargetId::new("web")?,
+    )?
+    .digest();
     let ready_record = ReleaseEvaluationContextV2Dto {
         schema: RELEASE_EVALUATION_CONTEXT_SCHEMA_V2.to_string(),
-        candidate_manifest_digest: template.manifest_digest().to_string(),
+        candidate_manifest_digest: template.phase_manifest_digest(configuration)?.to_string(),
         target: "web".to_owned(),
         evaluated_at: CanonicalInstant::new(readiness_at.to_string().parse()?),
         phase: ReleaseEvaluationPhaseV2Dto::CandidateReadiness {},
     };
     let ready_context =
         CheckedReleaseEvaluationContextV2::from_bytes(&serde_json::to_vec(&ready_record)?)?;
-    let ready_session = session_at(root, readiness_at)?;
     let wrong_instant_session = session_at(root, deployment_at)?;
     assert!(matches!(
         prepare_release_evaluation(&wrong_instant_session, &ready_context),
@@ -209,6 +216,13 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
             .is_some_and(|facets| { facets.iter().any(|facet| facet["status"] == "satisfied") }),
         "readiness must evaluate a checked normal facet: {ready}"
     );
+    authorization_fixture::assert_protected_authorization(
+        &readiness,
+        &ready_context,
+        &ready_fixture,
+        prepared.evaluator_receipt().ok_or("readiness evaluator")?,
+        authority.configuration.baseline().policy_selection,
+    )?;
     let ready_archive = ready_fixture.assert_phase_replay(
         &ready_session,
         &prepared,
@@ -318,10 +332,10 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
 
     verify_rejections(
         &mut authority,
-        root,
+        &deployed_session,
+        &deployed_fixture,
         &ready_record,
         &readiness,
-        evaluated_at,
         deployment_at,
         deployed_phase,
     )?;
@@ -730,13 +744,15 @@ fn verify_current_readiness(
 
 fn verify_rejections(
     authority: &mut SyntheticReleaseAuthority,
-    root: &Path,
+    session: &PreparedSession,
+    deployed_fixture: &SnapshotFixture,
     ready_record: &ReleaseEvaluationContextV2Dto,
     readiness: &CandidateReadiness,
-    evaluated_at: UtcInstant,
     deployment_at: UtcInstant,
     exact: ReleaseEvaluationPhaseV2Dto,
 ) -> Result<(), Box<dyn Error>> {
+    let root = session.repository_root();
+    let evaluated_at = session.evaluation_time();
     #[derive(Clone, Copy, Debug)]
     enum Control {
         UnapprovedPhase,
@@ -837,7 +853,7 @@ fn verify_rejections(
                     identities: &identities,
                     evaluator: prepared.evaluator_receipt(),
                     campaigns: &[],
-                    subjects: template.subjects(),
+                    subjects: deployed_fixture.subjects(),
                     supporting: &supporting,
                     verification: &[],
                     required_verification: &BTreeMap::new(),

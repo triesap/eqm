@@ -65,6 +65,10 @@ pub enum DigestDomain {
     SubjectManifest,
     /// Validated provider definition projection (v2).
     ProviderConfiguration,
+    /// Exact release authorization request projection (v2).
+    ReleaseAuthorizationRequest,
+    /// Exact release authorization record projection (v2).
+    ReleaseAuthorizationRecord,
 }
 
 impl DigestDomain {
@@ -99,6 +103,8 @@ impl DigestDomain {
             Self::Participation => b"eqm:v2:participation",
             Self::ProviderConfiguration => b"eqm:v2:provider-configuration",
             Self::SubjectManifest => b"eqm:v2:subject-manifest",
+            Self::ReleaseAuthorizationRequest => b"eqm:v2:release-authorization-request",
+            Self::ReleaseAuthorizationRecord => b"eqm:v2:release-authorization-record",
         }
     }
 }
@@ -302,6 +308,18 @@ define_identity_digest!(
 );
 
 define_identity_digest!(
+    /// Exact release authorization request projection.
+    ReleaseAuthorizationRequestDigest,
+    DigestDomain::ReleaseAuthorizationRequest
+);
+
+define_identity_digest!(
+    /// Exact release authorization record projection.
+    ReleaseAuthorizationRecordDigest,
+    DigestDomain::ReleaseAuthorizationRecord
+);
+
+define_identity_digest!(
     /// Complete finalized v2 semantic graph projection.
     SemanticGraphV2Digest,
     DigestDomain::SemanticGraphV2
@@ -494,6 +512,8 @@ mod tests {
             DigestDomain::ExpectedSelectionManifest,
             DigestDomain::Obligation,
             DigestDomain::ComparisonContext,
+            DigestDomain::ReleaseAuthorizationRequest,
+            DigestDomain::ReleaseAuthorizationRecord,
         ];
         let mut labels = BTreeSet::new();
         for domain in domains {
@@ -506,6 +526,23 @@ mod tests {
             );
         }
         assert_eq!(labels.len(), domains.len());
+    }
+
+    #[test]
+    fn release_authorization_request_and_record_digests_are_distinct() {
+        assert_eq!(
+            DigestDomain::ReleaseAuthorizationRequest.as_bytes(),
+            b"eqm:v2:release-authorization-request"
+        );
+        assert_eq!(
+            DigestDomain::ReleaseAuthorizationRecord.as_bytes(),
+            b"eqm:v2:release-authorization-record"
+        );
+        let bytes = b"identical canonical data";
+        assert_ne!(
+            ReleaseAuthorizationRequestDigest::hash_content(bytes).as_digest(),
+            ReleaseAuthorizationRecordDigest::hash_content(bytes).as_digest(),
+        );
     }
 
     #[test]

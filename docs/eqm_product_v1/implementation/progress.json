@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S172",
+ "next_step": "S173",
  "implementation": "in_progress",
- "local_verification": "S171 proposed checkpoint. The completion entry applies when this exact tree is committed after native macOS arm64 schema, owning and standard gates, package validation and independent source and evidence acceptance.",
+ "local_verification": "S172 completion is conditional on exact-tree macOS arm64 schema, owning and standard gates, RA06 construction and lifecycle controls, package validation and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3151,7 +3151,7 @@
   {
    "id": "S171",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "c5ad6880f050c6d2f87378cb82ad6163f30dd6dd",
    "report": "implementation/reports/S171.md",
    "verification": ["the operator capability independently pins the exact decision, signer and public verification key", "the application bounds the archive and wire output, checks cancellation and offline capability, and verifies the returned signature over the exact canonical payload", "real test-key signatures preserve passing, failed and unknown archived outcomes", "the shared CLI dispatcher delivers exact DSSE in default, JSON and file output and the standalone invocation retains its unsigned behavior", "acceptance requires exact-tree schema, native owning and standard receipts, package validation and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3159,11 +3159,12 @@
   },
   {
    "id": "S172",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S172.md",
+   "verification": ["the v2 request binds one readiness decision and its complete frozen participants, explicit promoted occurrence and artifact pairs, destination, channel, validity and exact deviations", "application preparation compares raw claims with protected readiness and an independent exact operator pin", "record binding checks the independent record and approval pins, exact request and readiness chronology", "RA06 requires compile-fail construction controls and runtime identity substitution controls", "acceptance requires exact-tree native owning and standard receipts, schema freshness, package validation and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S173",
@@ -3801,7 +3802,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S170 accepted. S171 completion applies after exact-tree verification, independent acceptance and the local commit.",
+ "planning_status": "DEV-037 product scope approved. S172 acceptance recorded only upon an exact-tree green commit. S173 is next.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3935,10 +3936,10 @@
    "first_step": "S165",
    "last_step": "S178",
    "status": "in_progress",
-   "completed_steps": 7,
+   "completed_steps": 8,
    "total_steps": 14,
-   "accepted_steps": 7,
-   "next_step": "S172"
+   "accepted_steps": 8,
+   "next_step": "S173"
   },
   {
    "id": "EQM-P13",
