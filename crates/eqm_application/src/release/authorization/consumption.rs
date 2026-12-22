@@ -1,11 +1,22 @@
 //! Validation of an exact promotion and receipt of the completed operation.
 
+mod transformation;
+pub use transformation::{
+    ConsumedTransformedReleaseAuthorization, ReleaseTransformationError,
+    ReleaseTransformationPolicy, ReleaseTransformationProofReference,
+    ValidatedTransformedReleasePromotion, consume_transformed_release_authorization,
+    validate_transformed_release_promotion,
+};
+
 use super::IssuedReleaseAuthorization;
 use eqm_domain::{
     RawObjectDigest, ReleaseAuthorizationRecord, ReleaseAuthorizationRequestInput, ReleaseChannel,
     ReleasePromotionArtifact, SelectorText, Sha256Digest, UtcInstantV2,
 };
-use eqm_protocol::{CheckedReleasePromotionReceiptV2, ReleasePromotionReceiptInput};
+use eqm_protocol::{
+    CheckedReleaseAuthorizationRecordV2, CheckedReleasePromotionReceiptV2,
+    ReleasePromotionReceiptInput,
+};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -159,16 +170,22 @@ pub fn consume_release_authorization(
     validated: &ValidatedReleasePromotion<'_>,
     observed: &ObservedReleasePromotion,
 ) -> Result<ConsumedReleaseAuthorization, ReleaseAuthorizationConsumptionError> {
-    use ReleaseAuthorizationConsumptionError::{Receipt, Time};
-
     let authorization = validated.issued.record();
-    let record = authorization.record();
-    validate_promotion_time(record, observed.promoted_at)?;
-    if observed.promoted_at < validated.validated_at {
-        return Err(Time);
-    }
+    validate_observation_time(
+        authorization.record(),
+        validated.validated_at,
+        observed.promoted_at,
+    )?;
+    let artifacts = checked_promotion_artifacts(authorization.record().terms(), &observed.facts)?;
+    completed_promotion(authorization, observed, artifacts)
+}
+
+fn completed_promotion(
+    authorization: &CheckedReleaseAuthorizationRecordV2,
+    observed: &ObservedReleasePromotion,
+    artifacts: Vec<ReleasePromotionArtifact>,
+) -> Result<ConsumedReleaseAuthorization, ReleaseAuthorizationConsumptionError> {
     let facts = &observed.facts;
-    let artifacts = checked_promotion_artifacts(record.terms(), facts)?;
     let receipt = CheckedReleasePromotionReceiptV2::from_promotion(ReleasePromotionReceiptInput {
         authorization: authorization.digest().as_digest(),
         promotion: facts.promotion.clone(),
@@ -178,11 +195,23 @@ pub fn consume_release_authorization(
         promoted_at: observed.promoted_at,
         release_record_original: observed.release_record_original.as_digest(),
     })
-    .map_err(|_| Receipt)?;
+    .map_err(|_| ReleaseAuthorizationConsumptionError::Receipt)?;
     Ok(ConsumedReleaseAuthorization {
         receipt,
-        readiness: record.terms().decision,
+        readiness: authorization.record().terms().decision,
     })
+}
+
+fn validate_observation_time(
+    record: &ReleaseAuthorizationRecord,
+    validated_at: UtcInstantV2,
+    promoted_at: UtcInstantV2,
+) -> Result<(), ReleaseAuthorizationConsumptionError> {
+    validate_promotion_time(record, promoted_at)?;
+    if promoted_at < validated_at {
+        return Err(ReleaseAuthorizationConsumptionError::Time);
+    }
+    Ok(())
 }
 
 fn validate_promotion_time(
@@ -197,6 +226,17 @@ fn validate_promotion_time(
 }
 
 fn checked_promotion_artifacts(
+    terms: &ReleaseAuthorizationRequestInput,
+    facts: &ReleasePromotionFacts,
+) -> Result<Vec<ReleasePromotionArtifact>, ReleaseAuthorizationConsumptionError> {
+    let artifacts = ordered_promotion_artifacts(terms, facts)?;
+    if artifacts != terms.artifacts {
+        return Err(ReleaseAuthorizationConsumptionError::Artifacts);
+    }
+    Ok(artifacts)
+}
+
+fn ordered_promotion_artifacts(
     terms: &ReleaseAuthorizationRequestInput,
     facts: &ReleasePromotionFacts,
 ) -> Result<Vec<ReleasePromotionArtifact>, ReleaseAuthorizationConsumptionError> {
@@ -216,7 +256,11 @@ fn checked_promotion_artifacts(
     }
     let mut artifacts = facts.artifacts.clone();
     artifacts.sort_unstable_by(|left, right| left.occurrence.cmp(&right.occurrence));
-    if artifacts != terms.artifacts {
+    if artifacts
+        .iter()
+        .zip(&terms.artifacts)
+        .any(|(actual, approved)| actual.occurrence != approved.occurrence)
+    {
         return Err(Artifacts);
     }
     Ok(artifacts)
@@ -283,6 +327,7 @@ mod tests {
         )?;
         Ok(IssuedReleaseAuthorization {
             record: CheckedReleaseAuthorizationRecordV2::from_record(&record)?,
+            readiness_at: "2026-12-22T00:00:00Z".parse()?,
         })
     }
 
@@ -442,6 +487,115 @@ mod tests {
                 Some(Time)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn transformation_proofs_cover_each_changed_occurrence_once() -> Result<(), Box<dyn Error>> {
+        use eqm_protocol::{
+            ARTIFACT_TRANSFORMATION_DSSE_PAYLOAD_TYPE, ArtifactTransformationInput,
+            CheckedArtifactTransformationV2,
+        };
+        use sigstore_verify::crypto::{KeyPair, VerificationKey};
+        use sigstore_verify::types::{DsseEnvelope, DsseSignature, KeyId, PayloadBytes, pae};
+
+        let issued = issued("2026-12-22T00:00:03Z")?;
+        let mut actual = observed()?;
+        let key = KeyPair::generate_ecdsa_p256()?;
+        let transformer = SelectorText::new("fixture.packager")?;
+        let recipe_digest = Sha256Digest::hash_content(b"fixture recipe");
+        let policy = ReleaseTransformationPolicy::from_operator(
+            transformer.clone(),
+            recipe_digest,
+            VerificationKey::from_spki(&key.public_key_der()?)?,
+        )?;
+        let input = artifact("first")?.artifact;
+        let output = Sha256Digest::hash_content(b"packaged artifact");
+        let claim = |occurrence, output_artifact| -> Result<Vec<u8>, Box<dyn Error>> {
+            let checked = CheckedArtifactTransformationV2::from_transformation(
+                ArtifactTransformationInput {
+                    authorization: issued.record().digest().as_digest(),
+                    occurrence: OccurrenceId::new(occurrence)?,
+                    input_artifact: input,
+                    output_artifact,
+                    transformer: transformer.clone(),
+                    recipe_digest,
+                    transformed_at: "2026-12-22T00:00:01Z".parse()?,
+                },
+            )?;
+            let payload = checked.payload_bytes();
+            let content_type = ARTIFACT_TRANSFORMATION_DSSE_PAYLOAD_TYPE;
+            let signature = key.sign(&pae(content_type, payload))?;
+            let envelope = DsseEnvelope::new(
+                content_type,
+                PayloadBytes::from_bytes(payload),
+                DsseSignature::new(signature, KeyId::new("fixture-key")),
+            );
+            Ok(serde_json::to_vec(&envelope)?)
+        };
+        let first = claim("first", output)?;
+        let unchanged = claim("second", input)?;
+        let now = actual.promoted_at;
+        actual.facts.artifacts[1].artifact = output;
+        let admit = |facts: &ReleasePromotionFacts, envelopes: &[&[u8]]| {
+            validate_transformed_release_promotion(&issued, facts, now, &policy, envelopes)
+        };
+        let permit = admit(&actual.facts, &[&first])?;
+        let consumed = consume_transformed_release_authorization(&permit, &actual)?;
+        let [reference] = consumed.proof_references() else {
+            return Err("expected exactly one verified transformation reference".into());
+        };
+        assert_eq!(reference.occurrence.as_str(), "first");
+        assert_eq!(reference.envelope, RawObjectDigest::hash_content(&first));
+        assert_eq!(reference.recipe_digest, recipe_digest);
+        assert_eq!(consumed.receipt().receipt().artifacts[1].artifact, input);
+        assert_eq!(
+            admit(&actual.facts, &[&unchanged]).err(),
+            Some(ReleaseTransformationError::ProofSet)
+        );
+        let second_output = Sha256Digest::hash_content(b"second packaged artifact");
+        let second = claim("second", second_output)?;
+        actual.facts.artifacts[0].artifact = second_output;
+        let permit = admit(&actual.facts, &[&second, &first])?;
+        let consumed = consume_transformed_release_authorization(&permit, &actual)?;
+        let first_occurrence = OccurrenceId::new("first")?;
+        let second_occurrence = OccurrenceId::new("second")?;
+        assert_eq!(
+            consumed.receipt().receipt().artifacts,
+            [
+                ReleasePromotionArtifact {
+                    occurrence: first_occurrence.clone(),
+                    artifact: output,
+                },
+                ReleasePromotionArtifact {
+                    occurrence: second_occurrence.clone(),
+                    artifact: second_output,
+                },
+            ]
+        );
+        assert_eq!(
+            consumed.proof_references(),
+            [
+                ReleaseTransformationProofReference {
+                    occurrence: first_occurrence,
+                    input,
+                    output,
+                    envelope: RawObjectDigest::hash_content(&first),
+                    recipe_digest,
+                },
+                ReleaseTransformationProofReference {
+                    occurrence: second_occurrence,
+                    input,
+                    output: second_output,
+                    envelope: RawObjectDigest::hash_content(&second),
+                    recipe_digest,
+                },
+            ]
+        );
+        assert_eq!(
+            admit(&actual.facts, &[&first, &first]).err(),
+            Some(ReleaseTransformationError::ProofSet)
+        );
         Ok(())
     }
 }

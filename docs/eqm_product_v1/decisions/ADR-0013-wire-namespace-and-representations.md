@@ -281,3 +281,14 @@ with the approved zero delimiter. The authorization and v1 original digests
 remain claims in the parsed receipt. The protected application compares
 independently reported operation facts with its issued authorization before
 producing a checked receipt for the deployment lifecycle.
+
+## S175 artifact transformation proof allocation
+
+The closed v2 `protocol/artifact-transformation.schema.json` describes one
+transformed occurrence. It carries the exact issued authorization reference,
+evaluated input and proposed output artifact digests, transformer identity,
+recipe digest and transformation instant. Signed proofs use
+`application/vnd.eqm.artifact-transformation.v2+json` as the DSSE payload
+type and sign the exact canonical JSON bytes. Digest references remain claims
+until protected verification compares them with the issued authorization and
+the independently configured transformer, recipe and verification key.

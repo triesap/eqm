@@ -2,9 +2,12 @@
 
 mod consumption;
 pub use consumption::{
-    ConsumedReleaseAuthorization, ObservedReleasePromotion, ReleaseAuthorizationConsumptionError,
-    ReleasePromotionFacts, ValidatedReleasePromotion, consume_release_authorization,
-    validate_release_promotion,
+    ConsumedReleaseAuthorization, ConsumedTransformedReleaseAuthorization,
+    ObservedReleasePromotion, ReleaseAuthorizationConsumptionError, ReleasePromotionFacts,
+    ReleaseTransformationError, ReleaseTransformationPolicy, ReleaseTransformationProofReference,
+    ValidatedReleasePromotion, ValidatedTransformedReleasePromotion, consume_release_authorization,
+    consume_transformed_release_authorization, validate_release_promotion,
+    validate_transformed_release_promotion,
 };
 
 use super::{CandidateReadiness, ReleaseEvaluation};
@@ -98,8 +101,8 @@ pub struct PreparedReleaseAuthorization<'a> {
 ///
 /// ```compile_fail
 /// use eqm_application::release::IssuedReleaseAuthorization;
-/// fn bypass(record: eqm_protocol::CheckedReleaseAuthorizationRecordV2) -> IssuedReleaseAuthorization {
-///     IssuedReleaseAuthorization { record }
+/// fn bypass(record: eqm_protocol::CheckedReleaseAuthorizationRecordV2, readiness_at: eqm_domain::UtcInstantV2) -> IssuedReleaseAuthorization {
+///     IssuedReleaseAuthorization { record, readiness_at }
 /// }
 /// ```
 ///
@@ -112,6 +115,7 @@ pub struct PreparedReleaseAuthorization<'a> {
 #[derive(Debug)]
 pub struct IssuedReleaseAuthorization {
     record: CheckedReleaseAuthorizationRecordV2,
+    readiness_at: UtcInstantV2,
 }
 
 impl IssuedReleaseAuthorization {
@@ -241,7 +245,10 @@ pub fn issue_release_authorization(
     {
         return Err(RecordPin);
     }
-    Ok(IssuedReleaseAuthorization { record })
+    Ok(IssuedReleaseAuthorization {
+        record,
+        readiness_at: prepared.evaluated_at,
+    })
 }
 
 /// An already-selected record whose exact claims matched a prepared request and

@@ -1,0 +1,68 @@
+{
+  "$defs": {
+    "CanonicalInstant": {
+      "format": "date-time",
+      "pattern": "^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{2}[1-9]|\\.[0-9][1-9][0-9]|\\.[1-9][0-9]{2}|\\.[0-9]{3}([0-9]{2}[1-9]|[0-9][1-9][0-9]|[1-9][0-9]{2})|\\.[0-9]{6}([0-9]{2}[1-9]|[0-9][1-9][0-9]|[1-9][0-9]{2}))?Z$",
+      "type": "string"
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/protocol/artifact-transformation.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Closed wire payload for a single occurrence's artifact transformation.",
+  "properties": {
+    "authorization": {
+      "description": "Claimed semantic identity of the authorization record.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "input_artifact": {
+      "description": "Claimed exact input artifact digest.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "occurrence": {
+      "description": "Exact promoted occurrence whose artifact was transformed.",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$",
+      "type": "string"
+    },
+    "output_artifact": {
+      "description": "Claimed exact output artifact digest.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "recipe_digest": {
+      "description": "Claimed digest of the exact transformation recipe or configuration.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "schema": {
+      "const": "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/protocol/artifact-transformation.schema.json",
+      "description": "Exact v2 schema URI.",
+      "type": "string"
+    },
+    "transformed_at": {
+      "$ref": "#/$defs/CanonicalInstant",
+      "description": "Claimed instant at which the transformation occurred."
+    },
+    "transformer": {
+      "description": "Claimed transformer identity.",
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]*$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "authorization",
+    "occurrence",
+    "input_artifact",
+    "output_artifact",
+    "transformer",
+    "recipe_digest",
+    "transformed_at"
+  ],
+  "title": "ArtifactTransformationV2Dto",
+  "type": "object"
+}

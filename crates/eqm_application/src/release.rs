@@ -10,12 +10,16 @@ mod authorization;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use authorization::{
-    BoundReleaseAuthorizationRecord, ConsumedReleaseAuthorization, IssuedReleaseAuthorization,
-    ObservedReleasePromotion, PreparedReleaseAuthorization, ProtectedReleaseAuthorizationPin,
+    BoundReleaseAuthorizationRecord, ConsumedReleaseAuthorization,
+    ConsumedTransformedReleaseAuthorization, IssuedReleaseAuthorization, ObservedReleasePromotion,
+    PreparedReleaseAuthorization, ProtectedReleaseAuthorizationPin,
     ReleaseAuthorizationAdmissionError, ReleaseAuthorizationConsumptionError,
-    ReleaseAuthorizationIssueError, ReleasePromotionFacts, ValidatedReleasePromotion,
-    consume_release_authorization, issue_release_authorization, prepare_release_authorization,
-    validate_release_promotion,
+    ReleaseAuthorizationIssueError, ReleasePromotionFacts, ReleaseTransformationError,
+    ReleaseTransformationPolicy, ReleaseTransformationProofReference, ValidatedReleasePromotion,
+    ValidatedTransformedReleasePromotion, consume_release_authorization,
+    consume_transformed_release_authorization, issue_release_authorization,
+    prepare_release_authorization, validate_release_promotion,
+    validate_transformed_release_promotion,
 };
 
 #[cfg(any(

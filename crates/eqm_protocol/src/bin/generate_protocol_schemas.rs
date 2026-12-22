@@ -118,6 +118,11 @@ fn write_v1(root: &Path) -> Result<(), Box<dyn Error>> {
 
 fn write_v2(root: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(root)?;
+    write::<ArtifactTransformationV2Dto>(
+        root,
+        "artifact-transformation",
+        &ARTIFACT_TRANSFORMATION_SCHEMA_V2.to_string(),
+    )?;
     write::<ReleaseAuthorizationV2Dto>(
         root,
         "release-authorization",

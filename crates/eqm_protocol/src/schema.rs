@@ -21,6 +21,9 @@ pub const ATTESTATION_SCHEMA: SchemaUri = SchemaUri::new(SchemaKind::Attestation
 /// Exact evaluated-snapshot attestation predicate.
 pub const ATTESTATION_SCHEMA_V2: SchemaUri =
     SchemaUri::versioned(SchemaKind::Attestation, SchemaVersion::V2);
+/// Exact v2 artifact transformation provenance payload.
+pub const ARTIFACT_TRANSFORMATION_SCHEMA_V2: SchemaUri =
+    SchemaUri::versioned(SchemaKind::ArtifactTransformation, SchemaVersion::V2);
 /// Adapter-request schema.
 pub const ADAPTER_REQUEST_SCHEMA: SchemaUri = SchemaUri::new(SchemaKind::AdapterRequest);
 /// Adapter-response schema.
@@ -94,9 +97,10 @@ pub const PROTOCOL_SCHEMAS: [SchemaUri; 11] = [
 /// adds the explicit subject-manifest family; DEV-014 P03-R3 registers the
 /// typed semantic-graph and comparison-context families once their real member
 /// schemas replace the placeholders.
-pub const V2_PROTOCOL_SCHEMAS: [SchemaUri; 16] = [
+pub const V2_PROTOCOL_SCHEMAS: [SchemaUri; 17] = [
     ADAPTER_REQUEST_SCHEMA_V2,
     ADAPTER_RESPONSE_SCHEMA_V2,
+    ARTIFACT_TRANSFORMATION_SCHEMA_V2,
     ATTESTATION_SCHEMA_V2,
     COMMAND_FAILURE_SCHEMA_V2,
     COMMAND_RESULT_SCHEMA_V2,

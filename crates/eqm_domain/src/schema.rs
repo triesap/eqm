@@ -136,6 +136,8 @@ pub enum SchemaKind {
     ReleaseEvaluationContext,
     /// Exact v2 release promotion receipt.
     ReleasePromotionReceipt,
+    /// Exact v2 transformation provenance payload.
+    ArtifactTransformation,
     /// Exact release record.
     ReleaseRecord,
     /// EQM attestation predicate.
@@ -153,7 +155,8 @@ impl SchemaKind {
         match self {
             Self::ReleaseAuthorization
             | Self::ReleaseEvaluationContext
-            | Self::ReleasePromotionReceipt => SchemaVersion::V2,
+            | Self::ReleasePromotionReceipt
+            | Self::ArtifactTransformation => SchemaVersion::V2,
             _ => SchemaVersion::CURRENT,
         }
     }
@@ -164,16 +167,18 @@ impl SchemaKind {
             (
                 Self::ReleaseAuthorization
                     | Self::ReleaseEvaluationContext
-                    | Self::ReleasePromotionReceipt,
+                    | Self::ReleasePromotionReceipt
+                    | Self::ArtifactTransformation,
                 SchemaVersion::V1
             )
         )
     }
 
     /// Every accepted kind in stable lexical-identity order.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::AdapterRequest,
         Self::AdapterResponse,
+        Self::ArtifactTransformation,
         Self::Attestation,
         Self::Binding,
         Self::Capability,
@@ -243,6 +248,7 @@ impl SchemaKind {
             Self::ReleaseAuthorization => "release-authorization",
             Self::ReleaseEvaluationContext => "release-evaluation-context",
             Self::ReleasePromotionReceipt => "release-promotion-receipt",
+            Self::ArtifactTransformation => "artifact-transformation",
             Self::ReleaseRecord => "release-record",
             Self::Attestation => "attestation",
             Self::AdapterRequest => "adapter-request",
@@ -285,6 +291,7 @@ impl SchemaKind {
             | Self::ReleaseAuthorization
             | Self::ReleaseEvaluationContext
             | Self::ReleasePromotionReceipt
+            | Self::ArtifactTransformation
             | Self::ReleaseRecord
             | Self::Attestation
             | Self::AdapterRequest
@@ -467,6 +474,7 @@ mod tests {
             if kind != SchemaKind::ReleaseEvaluationContext
                 && kind != SchemaKind::ReleaseAuthorization
                 && kind != SchemaKind::ReleasePromotionReceipt
+                && kind != SchemaKind::ArtifactTransformation
             {
                 assert_eq!(uri.version(), SchemaVersion::V1);
             }

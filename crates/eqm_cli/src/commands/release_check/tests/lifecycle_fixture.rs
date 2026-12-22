@@ -44,6 +44,7 @@ mod authorization_cohort;
 mod authorization_fixture;
 mod conditional_authorization_fixture;
 mod deployment_consumption_fixture;
+mod transformation_fixture;
 
 fn session_at(root: &Path, now: UtcInstant) -> Result<PreparedSession, Box<dyn Error>> {
     let invocation = release_invocation("pass")?;
@@ -291,6 +292,7 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
             &observed_release,
             observed_release_raw,
         )?;
+    transformation_fixture::assert_transformed_promotion(&issued_authorization, &observed_release)?;
     // Preserve the readiness originals and evaluate the deployed evidence in a
     // fresh capture. The phase-specific evidence has a different material binding.
     fs::rename(

@@ -2340,6 +2340,10 @@ mod tests {
                 crate::RELEASE_PROMOTION_RECEIPT_SCHEMA_V2,
                 eqm_domain::SchemaKind::ReleasePromotionReceipt,
             ),
+            (
+                crate::ARTIFACT_TRANSFORMATION_SCHEMA_V2,
+                eqm_domain::SchemaKind::ArtifactTransformation,
+            ),
             (crate::RESULT_SCHEMA_V2, eqm_domain::SchemaKind::Result),
             (
                 crate::COMMAND_FAILURE_SCHEMA_V2,

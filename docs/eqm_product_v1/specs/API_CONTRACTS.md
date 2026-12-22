@@ -144,6 +144,13 @@ owns durable operation identity and effect deduplication. The existing v1
 release record, command, result and signed originals retain their established
 wire contracts.
 
+A transformed promotion supplies one signed DSSE original for each changed
+occurrence. Protected validation freezes the exact output pairs after checking
+the signed authorization, artifact relationship, transformer, recipe digest
+and packaging time. Consumption verifies the actual completed output set and
+returns the wire promotion receipt and separate raw proof references for
+retention by the caller.
+
 S170 selects an exact recorded decision with `eqm attest --decision <digest>`
 and reads it through the existing bounded archive. Evidence paths and
 policy, profile, and scenario overrides cannot accompany that selection.

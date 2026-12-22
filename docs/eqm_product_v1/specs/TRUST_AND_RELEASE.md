@@ -36,6 +36,12 @@ protected scope remains required when promotion selects a subset of artifacts.
 Each permitted deviation must have contributed to the decision and remain
 supported by an exact current approval with the same immutable provenance.
 
+Release packaging may change authorized artifact bytes only under a separately
+configured transformer policy. A verified proof binds the exact issued
+authorization, occurrence, evaluated input and proposed output. Consumption
+compares the independently observed output with the checked proposal. Missing,
+invalid or mismatched proof requires reevaluation for the new bytes.
+
 Independent target release cadence requires a declared supported compatibility matrix. Do not assume all devices/apps/providers upgrade together. Scope a release to the combinations and participant roles the owner actually supports.
 
 ## Operational defaults
