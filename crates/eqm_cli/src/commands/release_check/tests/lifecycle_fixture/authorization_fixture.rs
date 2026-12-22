@@ -18,13 +18,19 @@ use eqm_protocol::{
 use serde_json::Value;
 use std::error::Error;
 
+pub(super) struct AuthorizationFixture {
+    pub request: CheckedReleaseAuthorizationRequestV2,
+    pub issue_pin: ProtectedReleaseAuthorizationPin,
+    pub retained_record_pin: ProtectedReleaseAuthorizationPin,
+}
+
 pub(super) fn assert_protected_authorization(
     readiness: &CandidateReadiness,
     context: &CheckedReleaseEvaluationContextV2,
     fixture: &SnapshotFixture,
     evaluator: &ProtectedEvaluatorReceipt,
     policy_selection: PolicySelectionDigest,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<AuthorizationFixture, Box<dyn Error>> {
     use ReleaseAuthorizationAdmissionError::{
         Deviations, Evaluator, Readiness, RecordClaims, RecordPin, RequestPin, Subjects,
     };
@@ -94,8 +100,8 @@ pub(super) fn assert_protected_authorization(
         promotion: SelectorText::new("fixture.promotion-1")?,
         destination: SelectorText::new("fixture.destination-1")?,
         channel: ReleaseChannel::Beta,
-        valid_from: "2026-08-08T00:00:03Z".parse()?,
-        valid_until: "2026-08-08T00:01:00Z".parse()?,
+        valid_from: "2026-08-08T00:00:04Z".parse()?,
+        valid_until: "2026-08-10T00:01:00Z".parse()?,
         allowed_deviations: Vec::new(),
     };
     let project = |terms| -> Result<_, Box<dyn Error>> {
@@ -301,5 +307,9 @@ pub(super) fn assert_protected_authorization(
             Err(RecordClaims)
         ));
     }
-    Ok(())
+    Ok(AuthorizationFixture {
+        request,
+        issue_pin: request_only,
+        retained_record_pin: pinned,
+    })
 }

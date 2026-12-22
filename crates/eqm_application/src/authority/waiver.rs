@@ -15,6 +15,7 @@ pub struct ProtectedWaiverApproval {
     approvers: BTreeSet<OwnerRef>,
     approved_at: UtcInstant,
     subject: Sha256Digest,
+    approval_original: Sha256Digest,
     digest: Sha256Digest,
 }
 
@@ -89,6 +90,7 @@ impl ProtectedWaiverApproval {
             approvers,
             approved_at,
             subject,
+            approval_original,
             digest: Sha256Digest::hash_content(&bytes),
         })
     }
@@ -113,6 +115,29 @@ impl ProtectedWaiverApproval {
 
     pub(crate) const fn obligation(&self) -> ObligationDigest {
         self.context.identity
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(crate) fn same_approval_provenance(&self, other: &Self) -> bool {
+        self.approval_original == other.approval_original
+            && self.waiver == other.waiver
+            && self.approvers == other.approvers
+            && self.approved_at == other.approved_at
+            && self.subject == other.subject
+            && self.context.subject == other.context.subject
+            && self.context.subjects == other.context.subjects
+            && self.context.target == other.context.target
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(crate) const fn coordinate(&self) -> &eqm_engine::ObligationKey {
+        &self.context.coordinate
     }
 
     pub(crate) fn admit(

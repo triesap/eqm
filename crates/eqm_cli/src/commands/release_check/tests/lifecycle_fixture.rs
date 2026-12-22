@@ -5,13 +5,16 @@ use super::{
     seal_field,
 };
 use crate::session::{PreparedSession, SessionRequest, prepare};
+use eqm_application::authority::ProtectedEvaluatorReceipt;
 use eqm_application::evaluation::{
     CurrentAcceptanceReason, CurrentAcceptanceStatus, FrozenVerificationReports,
     evaluate_current_release_phase_acceptance,
 };
 use eqm_application::release::{
-    CandidateReadiness, PreparedReleaseEvaluation, ReleaseEvaluation, ReleaseEvaluationError,
-    ReleaseExposureReason, ReleasePredecessor, ReleaseSnapshotInputs, prepare_release_evaluation,
+    CandidateReadiness, PreparedReleaseAuthorization, PreparedReleaseEvaluation,
+    ReleaseAuthorizationIssueError, ReleaseEvaluation, ReleaseEvaluationError,
+    ReleaseExposureReason, ReleasePredecessor, ReleaseSnapshotInputs, issue_release_authorization,
+    prepare_release_authorization, prepare_release_evaluation,
 };
 use eqm_application::storage::sqlite::{
     ArchivedDecision, FreezeEvaluationError, FreezeEvaluationRequest, ReadOnlyEvidenceIndex,
@@ -36,7 +39,9 @@ use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
+mod authorization_cohort;
 mod authorization_fixture;
+mod conditional_authorization_fixture;
 
 fn session_at(root: &Path, now: UtcInstant) -> Result<PreparedSession, Box<dyn Error>> {
     let invocation = release_invocation("pass")?;
@@ -216,12 +221,28 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
             .is_some_and(|facets| { facets.iter().any(|facet| facet["status"] == "satisfied") }),
         "readiness must evaluate a checked normal facet: {ready}"
     );
-    authorization_fixture::assert_protected_authorization(
+    let historical_evaluator = prepared
+        .evaluator_receipt()
+        .ok_or("readiness evaluator")?
+        .clone();
+    let authorization_inputs = authorization_fixture::assert_protected_authorization(
         &readiness,
         &ready_context,
         &ready_fixture,
-        prepared.evaluator_receipt().ok_or("readiness evaluator")?,
+        &historical_evaluator,
         authority.configuration.baseline().policy_selection,
+    )?;
+    let authorization = prepare_release_authorization(
+        &authorization_inputs.request,
+        &readiness,
+        &historical_evaluator,
+        authorization_inputs.issue_pin,
+    )?;
+    let pinned_record = prepare_release_authorization(
+        &authorization_inputs.request,
+        &readiness,
+        &historical_evaluator,
+        authorization_inputs.retained_record_pin,
     )?;
     let ready_archive = ready_fixture.assert_phase_replay(
         &ready_session,
@@ -254,6 +275,8 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         &ready_record,
         readiness_at,
         &ready_archive,
+        (&authorization, &pinned_record),
+        &historical_evaluator,
     )?;
     // Preserve the readiness originals and evaluate the deployed evidence in a
     // fresh capture. The phase-specific evidence has a different material binding.
@@ -647,6 +670,11 @@ fn verify_current_readiness(
     record: &ReleaseEvaluationContextV2Dto,
     readiness_at: UtcInstant,
     archive: &ArchivedDecision,
+    (authorization, pinned_record): (
+        &PreparedReleaseAuthorization<'_>,
+        &PreparedReleaseAuthorization<'_>,
+    ),
+    historical_evaluator: &ProtectedEvaluatorReceipt,
 ) -> Result<(), Box<dyn Error>> {
     for (time, status) in [
         ("2026-08-08T00:00:03Z", CurrentAcceptanceStatus::Acceptable),
@@ -706,11 +734,72 @@ fn verify_current_readiness(
                 .contains(&CurrentAcceptanceReason::ScopeChanged)
         );
         if status == CurrentAcceptanceStatus::Acceptable {
+            let issued =
+                issue_release_authorization(authorization, archive, &current, now, evaluator)?;
+            let record = issued.record();
+            assert_eq!(record.request_digest(), authorization.request().digest());
+            assert_eq!(
+                record.record().current_evaluation(),
+                result.current_evaluation()
+            );
+            assert_eq!(record.record().issued_at().to_string(), now.to_string());
+            assert_eq!(
+                record.record().terms(),
+                authorization.request().request().terms()
+            );
+            assert!(record.record().issued_at() < record.record().terms().valid_from);
+            assert!(matches!(
+                issue_release_authorization(pinned_record, archive, &current, now, evaluator),
+                Err(ReleaseAuthorizationIssueError::RecordPin)
+            ));
+            let ReleaseEvaluation::CandidateReadiness(current_readiness) = &current else {
+                return Err("expected current checked readiness".into());
+            };
+            let another_archive = fixture.assert_phase_replay(
+                &session,
+                &prepared,
+                &identities,
+                verifier,
+                &[],
+                current_readiness.decision(),
+            )?;
+            assert_ne!(
+                archive.reference().decision(),
+                another_archive.reference().decision()
+            );
+            assert!(matches!(
+                issue_release_authorization(
+                    authorization,
+                    &another_archive,
+                    &current,
+                    now,
+                    evaluator
+                ),
+                Err(ReleaseAuthorizationIssueError::Readiness)
+            ));
+            assert!(matches!(
+                issue_release_authorization(
+                    authorization,
+                    archive,
+                    &current,
+                    now,
+                    historical_evaluator,
+                ),
+                Err(ReleaseAuthorizationIssueError::CurrentAuthority)
+            ));
+            let wrong_time = "2026-08-08T00:00:04Z".parse()?;
+            assert!(matches!(
+                issue_release_authorization(
+                    authorization,
+                    archive,
+                    &current,
+                    wrong_time,
+                    evaluator,
+                ),
+                Err(ReleaseAuthorizationIssueError::Time)
+            ));
             let reused = evaluate_current_release_phase_acceptance(
-                archive,
-                &current,
-                "2026-08-08T00:00:04Z".parse()?,
-                evaluator,
+                archive, &current, wrong_time, evaluator,
             )?;
             assert_ne!(reused.status(), CurrentAcceptanceStatus::Acceptable);
             assert!(
@@ -723,6 +812,11 @@ fn verify_current_readiness(
                     .reasons()
                     .contains(&CurrentAcceptanceReason::ExpiredDecision)
             );
+        } else {
+            assert!(matches!(
+                issue_release_authorization(authorization, archive, &current, now, evaluator,),
+                Err(ReleaseAuthorizationIssueError::CurrentAcceptance)
+            ));
         }
     }
     let session = session_at(root, readiness_at)?;

@@ -10,9 +10,9 @@ mod authorization;
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 pub use authorization::{
-    BoundReleaseAuthorizationRecord, PreparedReleaseAuthorization,
+    BoundReleaseAuthorizationRecord, IssuedReleaseAuthorization, PreparedReleaseAuthorization,
     ProtectedReleaseAuthorizationPin, ReleaseAuthorizationAdmissionError,
-    prepare_release_authorization,
+    ReleaseAuthorizationIssueError, issue_release_authorization, prepare_release_authorization,
 };
 
 #[cfg(any(

@@ -4,19 +4,19 @@ use super::{
     DecisionSnapshot,
     snapshot::{evaluator_projection, release_candidate_digest},
 };
-use crate::authority::ProtectedEvaluatorReceipt;
-use crate::release::ReleaseEvaluation;
+use crate::authority::{ProtectedEvaluatorReceipt, ProtectedWaiverApproval};
+use crate::release::{ReleaseEvaluation, ReleasePhaseDecision};
 use crate::storage::sqlite::{ArchivedDecision, DecisionArchiveError};
 use crate::{VerificationReport, VerificationRequest};
 use eqm_domain::{
-    DurationMillis, EvidenceScopeSubject, ObligationDigest, RawObjectDigest, ReleaseRecord,
-    Sha256Digest, TrustLevel, UtcInstant,
+    DurationMillis, EvidenceScopeSubject, ObligationDigest, RawObjectDigest, ReleaseDeviation,
+    ReleaseRecord, Sha256Digest, TrustLevel, UtcInstant,
 };
 use eqm_engine::{
     AuthorityOrigin, CompletePolicyResolution, EvaluationMode, FacetStatus, FreshnessLimits,
     ObligationKey, ObservationAge, ParticipantAssessment, ReleaseCheck, ReleaseSubject,
-    UnresolvedReason, VerificationBinding, VerificationObject, VerificationReason,
-    VerificationStatus, classify_observation_age,
+    TargetConformance, UnresolvedReason, VerificationBinding, VerificationObject,
+    VerificationReason, VerificationStatus, classify_observation_age,
 };
 use eqm_protocol::{
     CanonicalSet, CheckedReleaseEvaluationContextV2, CheckedReleaseEvaluationPhaseV2,
@@ -383,6 +383,22 @@ pub fn evaluate_current_release_phase_acceptance(
     evaluated_at: UtcInstant,
     authority: &ProtectedEvaluatorReceipt,
 ) -> Result<CurrentDecisionAcceptance, DecisionArchiveError> {
+    evaluate_release_phase_acceptance(archive, current, evaluated_at, authority, None)
+        .map(|(acceptance, _)| acceptance)
+}
+
+pub(crate) struct ReleaseAuthorizationDeviations<'a> {
+    pub historical: &'a BTreeMap<ObligationDigest, ProtectedWaiverApproval>,
+    pub allowed: &'a [ReleaseDeviation],
+}
+
+pub(crate) fn evaluate_release_phase_acceptance(
+    archive: &ArchivedDecision,
+    current: &ReleaseEvaluation,
+    evaluated_at: UtcInstant,
+    authority: &ProtectedEvaluatorReceipt,
+    authorization: Option<ReleaseAuthorizationDeviations<'_>>,
+) -> Result<(CurrentDecisionAcceptance, bool), DecisionArchiveError> {
     use CurrentAcceptanceReason::*;
     use DecisionArchiveError::Inconsistent;
 
@@ -454,31 +470,51 @@ pub fn evaluate_current_release_phase_acceptance(
     if archive.trust_configuration()? != authority.trust_configuration().as_digest() {
         reasons.insert(TrustChanged);
     }
-    if !original["outcome"]["targets"]
-        .as_array()
-        .ok_or(Inconsistent)?
-        .iter()
-        .any(|assessment| {
-            assessment["target"].as_str() == Some(prior_phase.target().as_str())
-                && assessment["status"].as_str() == Some("conformant")
-        })
-    {
-        reasons.insert(HistoricalParticipantBlocked);
-    }
-    if let Some(participant) = reevaluated.target(phase.target()) {
-        if let Some(maximum_age) = participant_maximum_age(resolution, participant.required()) {
-            reasons.extend(archive_age_reason(
-                archive.evaluated_at()?,
-                evaluated_at,
-                maximum_age,
-            ));
+    let deviations_match = if let Some(deviations) = authorization {
+        let exact = matches_release_deviations(
+            &deviations,
+            decision.applied_waivers(),
+            &historical_scope,
+            &current_scope,
+        );
+        check_authorization_cohort(
+            &original,
+            &record,
+            decision,
+            &historical_scope,
+            (archive.evaluated_at()?, evaluated_at),
+            exact.then_some(deviations.historical),
+            &mut reasons,
+        )?;
+        exact
+    } else {
+        if !original["outcome"]["targets"]
+            .as_array()
+            .ok_or(Inconsistent)?
+            .iter()
+            .any(|assessment| {
+                assessment["target"].as_str() == Some(prior_phase.target().as_str())
+                    && assessment["status"].as_str() == Some("conformant")
+            })
+        {
+            reasons.insert(HistoricalParticipantBlocked);
+        }
+        if let Some(participant) = reevaluated.target(phase.target()) {
+            if let Some(maximum_age) = participant_maximum_age(resolution, participant.required()) {
+                reasons.extend(archive_age_reason(
+                    archive.evaluated_at()?,
+                    evaluated_at,
+                    maximum_age,
+                ));
+            } else {
+                reasons.insert(CurrentCohortUnavailable);
+            }
+            check_phase_facets(participant, resolution, &record, &mut reasons)?;
         } else {
             reasons.insert(CurrentCohortUnavailable);
         }
-        check_phase_facets(participant, resolution, &record, &mut reasons)?;
-    } else {
-        reasons.insert(CurrentCohortUnavailable);
-    }
+        true
+    };
     if let Some(exposure) = exposure {
         match (exposure.status(), exposure.runtime_matches_context()) {
             (ReleaseCheck::Match, true) => {}
@@ -490,7 +526,158 @@ pub fn evaluate_current_release_phase_acceptance(
             }
         }
     }
-    Ok(acceptance_result(archive, decision.digest(), reasons))
+    Ok((
+        acceptance_result(archive, decision.digest(), reasons),
+        deviations_match,
+    ))
+}
+
+fn matches_release_deviations(
+    deviations: &ReleaseAuthorizationDeviations<'_>,
+    current: &BTreeMap<ObligationDigest, ProtectedWaiverApproval>,
+    historical_scope: &StablePhaseScope,
+    current_scope: &StablePhaseScope,
+) -> bool {
+    deviations.allowed.len() == deviations.historical.len()
+        && deviations.allowed.len() == current.len()
+        && deviations.allowed.iter().all(|allowed| {
+            let Some(stable) = historical_scope.obligations.get(&allowed.obligation) else {
+                return false;
+            };
+            let approvals = historical_scope
+                .original_by_stable
+                .get(stable)
+                .and_then(|obligation| deviations.historical.get(obligation))
+                .zip(
+                    current_scope
+                        .original_by_stable
+                        .get(stable)
+                        .and_then(|obligation| current.get(obligation)),
+                );
+            approvals.is_some_and(|(historical, current)| {
+                historical.waiver().id() == &allowed.waiver
+                    && historical.digest() == allowed.approval
+                    && historical.same_approval_provenance(current)
+            })
+        })
+}
+
+fn check_authorization_cohort(
+    original: &Value,
+    record: &Value,
+    decision: &ReleasePhaseDecision,
+    historical_scope: &StablePhaseScope,
+    (archived_at, evaluated_at): (UtcInstant, UtcInstant),
+    historical_waivers: Option<&BTreeMap<ObligationDigest, ProtectedWaiverApproval>>,
+    reasons: &mut BTreeSet<CurrentAcceptanceReason>,
+) -> Result<(), DecisionArchiveError> {
+    use CurrentAcceptanceReason::*;
+    use DecisionArchiveError::Inconsistent;
+
+    let conformance = decision.conformance();
+    let resolution = conformance.resolution();
+    let universe = resolution.universe();
+    let targets = universe.policy().required_targets();
+    let mut archived_targets = BTreeSet::new();
+    for target in original["outcome"]["targets"]
+        .as_array()
+        .ok_or(Inconsistent)?
+    {
+        let id = target["target"].as_str().ok_or(Inconsistent)?;
+        if !archived_targets.insert(id)
+            || !matches!(
+                target["status"].as_str(),
+                Some("conformant" | "conditionally_conformant")
+            )
+        {
+            reasons.insert(HistoricalParticipantBlocked);
+        }
+    }
+    if !archived_targets
+        .into_iter()
+        .eq(targets.iter().map(|target| target.as_str()))
+    {
+        reasons.insert(HistoricalParticipantBlocked);
+    }
+    if targets.is_empty()
+        || !conformance.targets().keys().eq(targets.iter())
+        || conformance.targets().values().any(|participant| {
+            !matches!(
+                participant.status(),
+                TargetConformance::Conformant | TargetConformance::ConditionallyConformant
+            )
+        })
+    {
+        reasons.insert(CurrentCohortUnavailable);
+    }
+    if let Some(maximum_age) = participant_maximum_age(resolution, universe.coordinates()) {
+        reasons.extend(archive_age_reason(archived_at, evaluated_at, maximum_age));
+    } else {
+        reasons.insert(CurrentCohortUnavailable);
+    }
+    reasons.extend(universe.unresolved().iter().filter_map(|coordinate| {
+        matches!(
+            coordinate.reason,
+            UnresolvedReason::MissingScopeAuthority
+                | UnresolvedReason::UnknownApplicability
+                | UnresolvedReason::UnknownParticipation
+        )
+        .then_some(UnresolvedScope(coordinate.reason))
+    }));
+    let historical_selected = selected_phase_receipts(original)?;
+    let mut seen_facets = BTreeSet::new();
+    for facet in original["outcome"]["facets"]
+        .as_array()
+        .ok_or(Inconsistent)?
+    {
+        let raw = facet["obligation"]
+            .as_str()
+            .and_then(|digest| digest.parse::<Sha256Digest>().ok())
+            .ok_or(Inconsistent)?;
+        let exact = historical_scope
+            .obligations
+            .get(&raw)
+            .and_then(|stable| historical_scope.original_by_stable.get(stable))
+            .ok_or(Inconsistent)?;
+        let status = match facet["status"].as_str() {
+            Some("satisfied" | "not_applicable") => true,
+            Some("waived") => historical_waivers
+                .and_then(|waivers| waivers.get(exact))
+                .is_some_and(|approval| {
+                    facet["waiver"]["applied"].as_str() == Some(approval.waiver().id().as_str())
+                }),
+            _ => false,
+        };
+        if !seen_facets.insert(raw)
+            || !status
+            || !facet["verification"].as_array().is_some_and(|assessments| {
+                assessments.iter().all(|assessment| {
+                    assessment["status"] == "meets_minimum"
+                        && assessment["reasons"].as_array().is_some_and(Vec::is_empty)
+                        && assessment["input"]["binding"]
+                            .as_str()
+                            .is_some_and(|binding| historical_selected.contains(binding))
+                })
+            })
+        {
+            reasons.insert(HistoricalParticipantBlocked);
+        }
+    }
+    if !seen_facets.iter().eq(historical_scope.obligations.keys()) {
+        reasons.insert(HistoricalParticipantBlocked);
+    }
+    let current_waived = historical_waivers
+        .into_iter()
+        .flat_map(|_| decision.applied_waivers().values())
+        .map(ProtectedWaiverApproval::coordinate)
+        .collect();
+    check_phase_coordinates(
+        universe.coordinates(),
+        resolution,
+        record,
+        &current_waived,
+        reasons,
+    )
 }
 
 fn checked_recorded_phase(
@@ -840,13 +1027,6 @@ fn check_phase_facets(
     reasons: &mut BTreeSet<CurrentAcceptanceReason>,
 ) -> Result<(), DecisionArchiveError> {
     use CurrentAcceptanceReason::*;
-    use DecisionArchiveError::Inconsistent;
-    let selected = record["inputs"]["selected_receipts"]
-        .as_array()
-        .ok_or(Inconsistent)?
-        .iter()
-        .map(|receipt| receipt["binding"].as_str().ok_or(Inconsistent))
-        .collect::<Result<BTreeSet<_>, _>>()?;
     reasons.extend(participant.unresolved().iter().filter_map(|coordinate| {
         matches!(
             coordinate.reason,
@@ -856,15 +1036,46 @@ fn check_phase_facets(
         )
         .then_some(UnresolvedScope(coordinate.reason))
     }));
-    for coordinate in participant.required() {
+    check_phase_coordinates(
+        participant.required(),
+        resolution,
+        record,
+        &BTreeSet::new(),
+        reasons,
+    )
+}
+
+fn selected_phase_receipts(record: &Value) -> Result<BTreeSet<&str>, DecisionArchiveError> {
+    use DecisionArchiveError::Inconsistent;
+    record["inputs"]["selected_receipts"]
+        .as_array()
+        .ok_or(Inconsistent)?
+        .iter()
+        .map(|receipt| receipt["binding"].as_str().ok_or(Inconsistent))
+        .collect()
+}
+
+fn check_phase_coordinates(
+    required: &BTreeSet<ObligationKey>,
+    resolution: &CompletePolicyResolution,
+    record: &Value,
+    allowed_waived: &BTreeSet<&ObligationKey>,
+    reasons: &mut BTreeSet<CurrentAcceptanceReason>,
+) -> Result<(), DecisionArchiveError> {
+    use CurrentAcceptanceReason::*;
+    use DecisionArchiveError::Inconsistent;
+    let selected = selected_phase_receipts(record)?;
+    for coordinate in required {
         let Some(decision) = resolution.decisions().get(coordinate) else {
             reasons.insert(MissingFacet(coordinate.clone()));
             continue;
         };
-        if !matches!(
-            decision.status(),
-            FacetStatus::Satisfied | FacetStatus::NotApplicable
-        ) {
+        let allowed = match decision.status() {
+            FacetStatus::Satisfied | FacetStatus::NotApplicable => true,
+            FacetStatus::Waived => allowed_waived.contains(coordinate),
+            _ => false,
+        };
+        if !allowed {
             reasons.insert(Facet(coordinate.clone(), decision.status()));
         }
         for assessment in decision.verification() {

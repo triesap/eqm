@@ -17,7 +17,7 @@ use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
     stage_evidence_object,
 };
-use eqm_application::trust::SignerAuthorization;
+use eqm_application::trust::{SignerAuthorization, verification_subject_digest};
 use eqm_application::{
     AdapterVerification, AdmittedEvidenceDelivery, CompleteEvidenceDelivery,
     PreparedObligationIdentities, PreparedObligations, VerificationCoordinates,
@@ -29,12 +29,12 @@ use eqm_domain::{
     EvidenceLineageParts, EvidenceScopeSubject, EvidenceSubject, ExpectedLineageAuthority,
     ExpectedSelectionManifest, ExpectedSelectionSource, OccurrenceId, PolicySelectionDigest,
     ProfileSelection, RawObjectDigest, ReleaseRecord, RunId, RunnerDigest, SelectorText,
-    Sha256Digest, TargetConfigurationDigest, TrustLevel, UtcInstant,
+    Sha256Digest, TargetConfigurationDigest, TargetId, TrustLevel, UtcInstant,
 };
 use eqm_engine::{
     CampaignPolicy, CompleteCoverageExpectation, CoverageExpectation, ExpectedSelectionMap,
-    FinalizedWorkspaceGraph, ObligationKey, ReleaseSubject, VerificationBinding, VerificationCheck,
-    VerificationDimension, VerificationObject,
+    FinalizedWorkspaceGraph, ObligationKey, ReleaseSubject, ScopeSubject, VerificationBinding,
+    VerificationCheck, VerificationDimension, VerificationObject,
 };
 use eqm_protocol::{
     AdmittedEvidenceV2, AttemptV2Dto, CanonicalInstant, CanonicalSet, CheckedEvidenceResultV2,
@@ -87,11 +87,20 @@ pub(super) struct SnapshotFixture {
     subject_manifest: (RawObjectDigest, eqm_domain::SubjectManifestDigest),
     subject_context: ExpectedSubjectContext,
     signer: SignerFixture,
+    readiness_peer: Option<ReadinessPeer>,
     originals: BTreeMap<ExpectedSelectionSource, AdmittedEvidenceV2>,
     expectations: BTreeMap<ObligationKey, Vec<CompleteCoverageExpectation>>,
     campaigns: Vec<CampaignPolicy>,
     pub receipts: BTreeMap<VerificationBinding, RawObjectDigest>,
     required: BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
+}
+
+#[derive(Clone)]
+struct ReadinessPeer {
+    target: TargetId,
+    configuration: TargetConfigurationDigest,
+    subject: EvidenceSubject,
+    signer: SignerAuthorization,
 }
 
 #[derive(Clone, Copy)]
@@ -116,7 +125,48 @@ impl SnapshotFixture {
             verifier,
             SnapshotPhase::Legacy,
             evidence_at,
+            None,
         )
+    }
+
+    pub(super) fn add_readiness_peer(
+        &mut self,
+        session: &PreparedSession,
+        target: &TargetId,
+    ) -> Result<(), Box<dyn Error>> {
+        if target == &self.release.target || self.readiness_peer.is_some() {
+            return Err("fixture readiness peer must be distinct and selected once".into());
+        }
+        let configuration =
+            eqm_application::prepare_target_configuration(session, target)?.digest();
+        let subject = EvidenceSubject::new(
+            self.subject.repository().clone(),
+            self.subject.repository_id_digest(),
+            EvidenceScopeSubject::Target(target.clone()),
+            self.subject.source_commit().clone(),
+            Some(SelectorText::new(format!("fixture-{target}-build"))?),
+            Some(Sha256Digest::hash_content(target.as_str().as_bytes())),
+            configuration.as_digest(),
+        );
+        let signer = SignerAuthorization {
+            scope: subject.scope().clone(),
+            ..self.signer.evidence.clone()
+        };
+        self.signer
+            .policy
+            .subjects
+            .insert(verification_subject_digest(&subject, None)?);
+        self.signer
+            .policy
+            .additional_signer_authorizations
+            .insert(signer.digest()?);
+        self.readiness_peer = Some(ReadinessPeer {
+            target: target.clone(),
+            configuration,
+            subject,
+            signer,
+        });
+        Ok(())
     }
 
     pub(super) fn seed_phase_from(
@@ -150,6 +200,7 @@ impl SnapshotFixture {
             verifier,
             phase,
             evidence_at,
+            self.readiness_peer.as_ref(),
         )
     }
 
@@ -160,7 +211,11 @@ impl SnapshotFixture {
         verifier: &FixtureVerifier,
         phase: SnapshotPhase<'_>,
         evidence_at: UtcInstant,
+        readiness_peer: Option<&ReadinessPeer>,
     ) -> Result<Self, Box<dyn Error>> {
+        if readiness_peer.is_some() && !matches!(phase, SnapshotPhase::Readiness) {
+            return Err("fixture peer is scoped to candidate readiness".into());
+        }
         let target = seed
             .graph
             .graph()
@@ -188,6 +243,7 @@ impl SnapshotFixture {
             &seed.subject,
             target_configuration,
             !matches!(phase, SnapshotPhase::Legacy),
+            readiness_peer,
         )?;
         let manifest_digest = CheckedSubjectManifestV2::from_bytes(&subject_bytes)?.digest();
         let subject_raw = retain(&store, &subject_bytes, |installed| {
@@ -213,6 +269,7 @@ impl SnapshotFixture {
             subject_manifest: (subject_raw, manifest_digest),
             subject_context,
             signer: seed.signer,
+            readiness_peer: readiness_peer.cloned(),
             originals: BTreeMap::new(),
             expectations: BTreeMap::new(),
             campaigns: Vec::new(),
@@ -269,7 +326,12 @@ impl SnapshotFixture {
         &self,
         configuration: TargetConfigurationDigest,
     ) -> Result<eqm_domain::SubjectManifestDigest, Box<dyn Error>> {
-        let (bytes, _) = subject_manifest(&self.subject, configuration, true)?;
+        let (bytes, _) = subject_manifest(
+            &self.subject,
+            configuration,
+            true,
+            self.readiness_peer.as_ref(),
+        )?;
         Ok(CheckedSubjectManifestV2::from_bytes(&bytes)?.digest())
     }
 
@@ -400,6 +462,11 @@ impl SnapshotFixture {
             let [selection] = expected.as_slice() else {
                 return Err("fixture expects one selection per available coordinate".into());
             };
+            let (subject, target, configuration) = self.readiness_peer.as_ref()
+                .filter(|peer| matches!(&key.subject, ScopeSubject::Target(target) if target == &peer.target))
+                .map_or((&self.subject, &self.release.target, target_configuration), |peer| {
+                    (&peer.subject, &peer.target, peer.configuration)
+                });
             let source = selection.source();
             let projected: Value = serde_json::from_slice(identity.bytes())?;
             assert_eq!(
@@ -418,8 +485,8 @@ impl SnapshotFixture {
                 evidence_spec_digest: source.specification_digest.as_digest(),
                 requirement: key.requirement.clone(),
                 facet: key.facet,
-                subject: self.subject.clone(),
-                target: self.release.target.clone(),
+                subject: subject.clone(),
+                target: target.clone(),
                 unit: key.unit.clone(),
                 kind: selection.kind(),
                 contract_digest: contract.as_digest(),
@@ -463,7 +530,7 @@ impl SnapshotFixture {
                         producer: &self.signer.policy.producer,
                         contract,
                         policy,
-                        target_configuration,
+                        target_configuration: configuration,
                         runner,
                         run,
                         now: evidence_at,
@@ -480,7 +547,7 @@ impl SnapshotFixture {
                     .map(|object| VerificationBinding {
                         object,
                         obligation: identity.digest(),
-                        subject: self.subject.clone(),
+                        subject: subject.clone(),
                         grouped_subjects: None,
                         trust_configuration,
                         evaluated_at: self.now,
@@ -507,11 +574,15 @@ impl SnapshotFixture {
         key: &'a ObligationKey,
         binding: &'a VerificationBinding,
     ) -> Result<(VerificationRequest<'a>, VerificationReport), Box<dyn Error>> {
+        let expected = self.expectations[key]
+            .first()
+            .ok_or("fixture expectation")?;
+        let target = &expected.structural.target;
         let coordinates = VerificationCoordinates {
             preparation: prepared,
             identities,
             coordinate: key,
-            target: &self.release.target,
+            target,
             binding,
         };
         let policy = &self.signer.policy;
@@ -557,14 +628,16 @@ impl SnapshotFixture {
                 &self.signer.runtime,
             ),
             VerificationObject::Evidence(id) => {
-                let expected = self.expectations[key]
-                    .first()
-                    .ok_or("fixture expectation")?;
                 let original = &self.originals[expected.selection.source()];
                 assert_eq!(original.semantic_identity(), id);
+                let grant = self
+                    .readiness_peer
+                    .as_ref()
+                    .filter(|peer| &peer.target == target)
+                    .map_or(&self.signer.evidence, |peer| &peer.signer);
                 (
                     VerificationRequest::for_evidence(original, material(), coordinates, policy)?,
-                    &self.signer.evidence,
+                    grant,
                 )
             }
             _ => return Err("fixture cannot verify this object family".into()),
@@ -608,7 +681,7 @@ impl SnapshotFixture {
             builder: Some(policy.builder.clone()),
             builder_parameters: policy.builder_parameters.clone(),
             producer: Some(policy.producer.clone()),
-            subject: Some(self.subject.clone()),
+            subject: Some(request.binding().subject.clone()),
             grouped_subject: None,
             selection: Some(selection),
             material: Some(
@@ -852,22 +925,30 @@ fn subject_manifest(
     subject: &EvidenceSubject,
     configuration: TargetConfigurationDigest,
     repeated: bool,
+    peer: Option<&ReadinessPeer>,
 ) -> Result<(Vec<u8>, ExpectedSubjectContext), Box<dyn Error>> {
     let EvidenceScopeSubject::Target(target) = subject.scope() else {
         return Err("fixture requires a direct target subject".into());
     };
-    let mut occurrences = vec![OccurrenceId::new(target.as_str())?];
+    let mut assignments = vec![(OccurrenceId::new(target.as_str())?, subject, configuration)];
     if repeated {
-        occurrences.push(OccurrenceId::new("fixture_peer")?);
+        assignments.push((OccurrenceId::new("fixture_peer")?, subject, configuration));
+    }
+    if let Some(peer) = peer {
+        assignments.push((
+            OccurrenceId::new(peer.target.as_str())?,
+            &peer.subject,
+            peer.configuration,
+        ));
     }
     let source_content = Sha256Digest::hash_content(b"fixture retained source content");
-    let build = subject.build_id().ok_or("fixture build")?;
-    let artifact = subject.artifact_digest().ok_or("fixture artifact")?;
     let entries = CanonicalSet::from_members(
-        occurrences
+        assignments
             .iter()
-            .map(|occurrence| {
-                json!({
+            .map(|(occurrence, subject, configuration)| {
+                let build = subject.build_id().ok_or("fixture build")?;
+                let artifact = subject.artifact_digest().ok_or("fixture artifact")?;
+                Ok(json!({
                     "occurrence": occurrence.as_str(),
                     "repository": subject.repository().as_str(),
                     "source_commit": subject.source_commit().as_str(),
@@ -875,9 +956,9 @@ fn subject_manifest(
                     "target_configuration_digest": configuration.to_string(),
                     "build_id": build.as_str(),
                     "artifact_digest": artifact.to_string(),
-                })
+                }))
             })
-            .collect(),
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?,
     )?;
     let bytes = serde_json::to_vec(&json!({
         "schema": SUBJECT_MANIFEST_SCHEMA_V2.to_string(),
@@ -885,19 +966,21 @@ fn subject_manifest(
         "revision": WireUint::new(1),
         "entries": entries,
     }))?;
-    let context = ExpectedSubjectContext::new(occurrences.into_iter().map(|occurrence| {
-        (
-            occurrence,
-            ExpectedSubjectAxis {
-                repository: subject.repository().clone(),
-                source_commit: subject.source_commit().clone(),
-                source_content_digest: Some(source_content),
-                configuration: ExpectedSubjectConfiguration::Target(configuration),
-                build_id: subject.build_id().cloned(),
-                artifact_digest: subject.artifact_digest(),
-            },
-        )
-    }))?;
+    let context = ExpectedSubjectContext::new(assignments.into_iter().map(
+        |(occurrence, subject, configuration)| {
+            (
+                occurrence,
+                ExpectedSubjectAxis {
+                    repository: subject.repository().clone(),
+                    source_commit: subject.source_commit().clone(),
+                    source_content_digest: Some(source_content),
+                    configuration: ExpectedSubjectConfiguration::Target(configuration),
+                    build_id: subject.build_id().cloned(),
+                    artifact_digest: subject.artifact_digest(),
+                },
+            )
+        },
+    ))?;
     Ok((bytes, context))
 }
 
@@ -905,7 +988,7 @@ pub(super) fn subject_manifest_digest(
     subject: &EvidenceSubject,
     configuration: TargetConfigurationDigest,
 ) -> Result<eqm_domain::SubjectManifestDigest, Box<dyn Error>> {
-    let (bytes, _) = subject_manifest(subject, configuration, false)?;
+    let (bytes, _) = subject_manifest(subject, configuration, false, None)?;
     Ok(CheckedSubjectManifestV2::from_bytes(&bytes)?.digest())
 }
 

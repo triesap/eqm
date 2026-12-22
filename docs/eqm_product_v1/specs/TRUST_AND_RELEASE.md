@@ -30,6 +30,12 @@ Evaluation, optional signing, release authorization and deployment are distinct 
 
 Authorization binds the decision, exact artifacts/participant subjects, channel/destination, policy/authority, allowed deviations and validity interval. The deployment system verifies this against what it actually promotes. EQM supplies validation/records, not a new deployment orchestrator. Artifact transformations after evaluation need an explicit trusted provenance relationship or new evaluation; the same commit is not enough.
 
+Issuance takes a prepared, independently pinned request, its exact retained
+readiness decision, and a fresh protected readiness evaluation. The complete
+protected scope remains required when promotion selects a subset of artifacts.
+Each permitted deviation must have contributed to the decision and remain
+supported by an exact current approval with the same immutable provenance.
+
 Independent target release cadence requires a declared supported compatibility matrix. Do not assume all devices/apps/providers upgrade together. Scope a release to the combinations and participant roles the owner actually supports.
 
 ## Operational defaults

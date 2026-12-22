@@ -109,9 +109,25 @@ pub struct AdmittedParticipantConformance<'a> {
     optional_verification: Vec<VerificationAssessment>,
     frozen_generation: Option<eqm_domain::Sha256Digest>,
     unavailable_verification: BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    applied_waivers:
+        BTreeMap<eqm_domain::ObligationDigest, crate::authority::ProtectedWaiverApproval>,
 }
 
 impl<'a> AdmittedParticipantConformance<'a> {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(crate) const fn applied_waivers(
+        &self,
+    ) -> &BTreeMap<eqm_domain::ObligationDigest, crate::authority::ProtectedWaiverApproval> {
+        &self.applied_waivers
+    }
+
     /// Selected participant results and their exact underlying decisions.
     #[must_use]
     pub const fn conformance(&self) -> &CompleteParticipantConformance {
@@ -939,7 +955,12 @@ fn evaluate_checked_participant_inputs<'a>(
     } = inputs;
     let approvals: BTreeMap<_, Vec<_>> = interpreted
         .iter()
-        .map(|(key, facet)| (key, prepared.approved_waivers(&facet.context, evaluated_at)))
+        .map(|(key, facet)| {
+            (
+                key,
+                prepared.approved_waiver_grants(&facet.context, evaluated_at),
+            )
+        })
         .collect();
     let waiver_candidates: BTreeMap<_, Vec<_>> = approvals
         .iter()
@@ -948,7 +969,7 @@ fn evaluate_checked_participant_inputs<'a>(
                 key,
                 grants
                     .iter()
-                    .map(|approval| WaiverCandidate {
+                    .map(|(_, approval)| WaiverCandidate {
                         waiver: approval.waiver,
                         approval: Some(approval),
                     })
@@ -997,6 +1018,27 @@ fn evaluate_checked_participant_inputs<'a>(
         ),
     }
     .map_err(AdmittedParticipantError::Conformance)?;
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    let applied_waivers = conformance
+        .resolution()
+        .decisions()
+        .iter()
+        .filter_map(|(key, decision)| {
+            let applied = crate::query::contributing_waiver(decision)?;
+            let mut matching = approvals
+                .get(key)?
+                .iter()
+                .filter(|(_, approval)| approval.waiver.id() == applied);
+            let (grant, approval) = matching.next()?;
+            matching
+                .next()
+                .is_none()
+                .then(|| (approval.context.identity, (**grant).clone()))
+        })
+        .collect();
     let campaigns = interpreted
         .into_iter()
         .map(|(key, prepared)| (key, prepared.campaign))
@@ -1007,5 +1049,10 @@ fn evaluate_checked_participant_inputs<'a>(
         optional_verification,
         frozen_generation: None,
         unavailable_verification: BTreeMap::new(),
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        applied_waivers,
     })
 }

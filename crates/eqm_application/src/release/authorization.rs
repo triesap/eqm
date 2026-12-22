@@ -1,9 +1,15 @@
 //! Identity admission for release authorization requests and retained records.
 
-use super::CandidateReadiness;
-use crate::authority::ProtectedEvaluatorReceipt;
+use super::{CandidateReadiness, ReleaseEvaluation};
+use crate::authority::{ProtectedEvaluatorReceipt, ProtectedWaiverApproval};
+use crate::evaluation::{
+    CurrentAcceptanceReason, CurrentAcceptanceStatus, ReleaseAuthorizationDeviations,
+    evaluate_release_phase_acceptance,
+};
+use crate::storage::sqlite::ArchivedDecision;
 use eqm_domain::{
-    EvidenceScopeSubject, ReleaseAuthorizationRecordDigest, ReleaseAuthorizationRequestDigest,
+    EvidenceScopeSubject, ObligationDigest, RawObjectDigest, ReleaseAuthorizationRecord,
+    ReleaseAuthorizationRecordDigest, ReleaseAuthorizationRequestDigest,
     ReleaseAuthorizationSubjectConfigurationClaim, Sha256Digest, UtcInstant, UtcInstantV2,
 };
 use eqm_engine::{AuthorityOrigin, EvaluationMode};
@@ -47,9 +53,14 @@ impl ProtectedReleaseAuthorizationPin {
 ///
 /// ```compile_fail
 /// use eqm_application::release::{PreparedReleaseAuthorization, ProtectedReleaseAuthorizationPin};
+/// use eqm_domain::{Sha256Digest, UtcInstantV2};
 /// use eqm_protocol::CheckedReleaseAuthorizationRequestV2;
-/// fn bypass(request: &CheckedReleaseAuthorizationRequestV2, pin: ProtectedReleaseAuthorizationPin, evaluated_at: eqm_domain::UtcInstantV2) {
-///     let _ = PreparedReleaseAuthorization { request, pin, evaluated_at };
+/// use std::collections::BTreeMap;
+/// fn bypass(request: &CheckedReleaseAuthorizationRequestV2, pin: ProtectedReleaseAuthorizationPin,
+///           evaluated_at: UtcInstantV2, readiness_original: Sha256Digest) {
+///     let _ = PreparedReleaseAuthorization {
+///         request, pin, evaluated_at, readiness_original, applied_waivers: BTreeMap::new(),
+///     };
 /// }
 /// ```
 ///
@@ -71,6 +82,159 @@ pub struct PreparedReleaseAuthorization<'a> {
     request: &'a CheckedReleaseAuthorizationRequestV2,
     pin: ProtectedReleaseAuthorizationPin,
     evaluated_at: UtcInstantV2,
+    readiness_original: Sha256Digest,
+    applied_waivers: BTreeMap<ObligationDigest, ProtectedWaiverApproval>,
+}
+
+/// Proof that the protected application issued this exact record after current acceptance.
+/// The record still requires a separate deployment consumption check.
+///
+/// ```compile_fail
+/// use eqm_application::release::IssuedReleaseAuthorization;
+/// fn bypass(record: eqm_protocol::CheckedReleaseAuthorizationRecordV2) -> IssuedReleaseAuthorization {
+///     IssuedReleaseAuthorization { record }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use eqm_application::release::IssuedReleaseAuthorization;
+/// fn bypass(bytes: &str) -> serde_json::Result<IssuedReleaseAuthorization> {
+///     serde_json::from_str(bytes)
+/// }
+/// ```
+#[derive(Debug)]
+pub struct IssuedReleaseAuthorization {
+    record: CheckedReleaseAuthorizationRecordV2,
+}
+
+impl IssuedReleaseAuthorization {
+    /// Returns the exact checked record derived from the current decision.
+    #[must_use]
+    pub const fn record(&self) -> &CheckedReleaseAuthorizationRecordV2 {
+        &self.record
+    }
+}
+
+/// The protected evaluator could not issue a release authorization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseAuthorizationIssueError {
+    /// The archive differs from prepared readiness or the current phase is not readiness.
+    Readiness,
+    /// The supplied evaluator does not authorize the exact current context.
+    CurrentAuthority,
+    /// Issuance requires a later current evaluation before the validity end.
+    Time,
+    /// The approved deviations differ from the exact contributing approvals.
+    Deviations,
+    /// The complete current cohort, historical decision, or exact evidence is unacceptable.
+    CurrentAcceptance,
+    /// The derived record differs from the optional independently selected record.
+    RecordPin,
+    /// The issued claims could not be encoded as a checked record.
+    RecordEncoding,
+}
+
+impl Display for ReleaseAuthorizationIssueError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Readiness => {
+                "release authorization requires the exact archived and current readiness phase"
+            }
+            Self::CurrentAuthority => {
+                "release authorization lacks the exact current protected evaluator"
+            }
+            Self::Time => "release authorization requires a later evaluation before validity ends",
+            Self::Deviations => {
+                "release authorization differs from the exact contributing deviations"
+            }
+            Self::CurrentAcceptance => {
+                "release authorization requires acceptable current evidence for the complete cohort"
+            }
+            Self::RecordPin => "issued release authorization differs from the operator record pin",
+            Self::RecordEncoding => "issued release authorization could not be encoded",
+        })
+    }
+}
+
+impl Error for ReleaseAuthorizationIssueError {}
+
+/// Issues the exact protected request after checking current readiness for the full cohort.
+pub fn issue_release_authorization(
+    prepared: &PreparedReleaseAuthorization<'_>,
+    archive: &ArchivedDecision,
+    current: &ReleaseEvaluation,
+    evaluated_at: UtcInstant,
+    authority: &ProtectedEvaluatorReceipt,
+) -> Result<IssuedReleaseAuthorization, ReleaseAuthorizationIssueError> {
+    use ReleaseAuthorizationIssueError::{
+        CurrentAcceptance, CurrentAuthority, Deviations, Readiness, RecordEncoding, RecordPin, Time,
+    };
+
+    let terms = prepared.request.request().terms();
+    let ReleaseEvaluation::CandidateReadiness(readiness) = current else {
+        return Err(Readiness);
+    };
+    if archive.reference().decision() != terms.decision
+        || archive.reference().decision_original() != prepared.readiness_original
+    {
+        return Err(Readiness);
+    }
+    let issued_at = evaluated_at
+        .to_string()
+        .parse::<UtcInstantV2>()
+        .map_err(|_| Time)?;
+    if readiness.evaluated_at() != evaluated_at
+        || issued_at <= prepared.evaluated_at
+        || issued_at >= terms.valid_until
+    {
+        return Err(Time);
+    }
+    if authority.authority().as_digest() != terms.authority
+        || authority.policy_selection().as_digest() != terms.policy_selection
+        || authority.trust_configuration().as_digest() != terms.trust_configuration
+    {
+        return Err(CurrentAuthority);
+    }
+    let (acceptance, deviations_match) = evaluate_release_phase_acceptance(
+        archive,
+        current,
+        evaluated_at,
+        authority,
+        Some(ReleaseAuthorizationDeviations {
+            historical: &prepared.applied_waivers,
+            allowed: &terms.allowed_deviations,
+        }),
+    )
+    .map_err(|_| CurrentAcceptance)?;
+    if acceptance
+        .reasons()
+        .contains(&CurrentAcceptanceReason::CurrentAuthorityMismatch)
+    {
+        return Err(CurrentAuthority);
+    }
+    if !deviations_match {
+        return Err(Deviations);
+    }
+    if acceptance.status() != CurrentAcceptanceStatus::Acceptable {
+        return Err(CurrentAcceptance);
+    }
+    let record = ReleaseAuthorizationRecord::new(
+        prepared.request.request().clone(),
+        acceptance.current_evaluation(),
+        prepared.pin.approval,
+        issued_at,
+    )
+    .map_err(|_| RecordEncoding)?;
+    let record =
+        CheckedReleaseAuthorizationRecordV2::from_record(&record).map_err(|_| RecordEncoding)?;
+    if prepared
+        .pin
+        .record
+        .is_some_and(|pin| pin != record.digest())
+    {
+        return Err(RecordPin);
+    }
+    Ok(IssuedReleaseAuthorization { record })
 }
 
 /// An already-selected record whose exact claims matched a prepared request and
@@ -263,6 +427,8 @@ pub fn prepare_release_authorization<'a>(
         request,
         pin,
         evaluated_at: evaluated_at.get(),
+        readiness_original: RawObjectDigest::hash_content(decision.bytes()).as_digest(),
+        applied_waivers: decision.applied_waivers().clone(),
     })
 }
 

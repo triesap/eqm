@@ -3,7 +3,7 @@
 use super::exposure::evaluate_authored_exposure;
 use super::snapshot::VerifiedReleaseInputs;
 use super::{ReleaseExposure, ReleaseExposureReason, ReleaseSnapshotInputs};
-use crate::authority::AuthorityRequest;
+use crate::authority::{AuthorityRequest, ProtectedWaiverApproval};
 use crate::evaluation::{
     DecisionSnapshot, evaluate_decision_snapshot_for_release_phase, local_acquisition_profiles,
     prepare_frozen_inputs,
@@ -20,8 +20,9 @@ use crate::{
     VerificationReport, VerificationRequest,
 };
 use eqm_domain::{
-    EvaluationContextDigest, EvidenceScopeSubject, EvidenceSubject, RawObjectDigest, ReleaseRecord,
-    Sha256Digest, TargetId, TrustLevel, UtcInstant, validate_deployed_release_time,
+    EvaluationContextDigest, EvidenceScopeSubject, EvidenceSubject, ObligationDigest,
+    RawObjectDigest, ReleaseRecord, Sha256Digest, TargetId, TrustLevel, UtcInstant,
+    validate_deployed_release_time,
 };
 use eqm_engine::{
     AuthorityOrigin, CompleteParticipantConformance, EvaluationMode, VerificationObject,
@@ -64,18 +65,21 @@ pub struct ReleasePhaseDecision {
     bytes: Vec<u8>,
     originals: BTreeMap<RawObjectDigest, NonZeroUsize>,
     conformance: CompleteParticipantConformance,
+    applied_waivers: BTreeMap<ObligationDigest, ProtectedWaiverApproval>,
 }
 
 impl ReleasePhaseDecision {
     fn from_snapshot(snapshot: DecisionSnapshot<'_>) -> Self {
         let digest = snapshot.digest();
         let conformance = snapshot.result().conformance().clone();
+        let applied_waivers = snapshot.result().applied_waivers().clone();
         let (bytes, originals) = snapshot.into_archive_parts();
         Self {
             digest,
             conformance,
             bytes,
             originals,
+            applied_waivers,
         }
     }
 
@@ -99,6 +103,12 @@ impl ReleasePhaseDecision {
 
     pub(crate) const fn originals(&self) -> &BTreeMap<RawObjectDigest, NonZeroUsize> {
         &self.originals
+    }
+
+    pub(crate) const fn applied_waivers(
+        &self,
+    ) -> &BTreeMap<ObligationDigest, ProtectedWaiverApproval> {
+        &self.applied_waivers
     }
 }
 

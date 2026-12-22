@@ -247,6 +247,20 @@ impl PreparedObligationIdentities {
         context: &WaiverContext,
         evaluated_at: UtcInstant,
     ) -> Vec<WaiverApproval<'_>> {
+        self.approved_waiver_grants(context, evaluated_at)
+            .into_iter()
+            .map(|(_, approval)| approval)
+            .collect()
+    }
+
+    pub(crate) fn approved_waiver_grants(
+        &self,
+        context: &WaiverContext,
+        evaluated_at: UtcInstant,
+    ) -> Vec<(
+        &crate::authority::ProtectedWaiverApproval,
+        WaiverApproval<'_>,
+    )> {
         if self
             .identities
             .get(&context.coordinate)
@@ -259,7 +273,11 @@ impl PreparedObligationIdentities {
             .get(&context.identity)
             .into_iter()
             .flatten()
-            .filter_map(|approval| approval.admit(context, evaluated_at))
+            .filter_map(|grant| {
+                grant
+                    .admit(context, evaluated_at)
+                    .map(|approval| (grant, approval))
+            })
             .collect()
     }
 }
