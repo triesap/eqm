@@ -1145,12 +1145,14 @@ fn complete_coordinates(
 #[path = "support/configured_baseline.rs"]
 mod configured_baseline;
 
+#[derive(Clone)]
 struct ObservationSelectionAuthority<'a> {
     graph: &'a eqm_engine::FinalizedWorkspaceGraph,
     scopes: eqm_domain::RequirementScenarioBindings,
     selection: eqm_application::PolicySelectionRequest,
     selections: eqm_engine::ExpectedSelectionMap,
     trust_configuration: Option<eqm_domain::TrustConfigurationDigest>,
+    release_expectation: Option<eqm_application::authority::ProtectedReleaseExpectation>,
     waiver_approvals: Vec<eqm_application::authority::ProtectedWaiverApproval>,
     verifier: Option<&'a dyn eqm_application::EvidenceVerifier>,
 }
@@ -1165,7 +1167,7 @@ impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
             selection: self.selection.clone(),
             expected_selections: self.selections.clone(),
         };
-        let configuration = match self.trust_configuration {
+        let mut configuration = match self.trust_configuration {
             Some(trust) => configured_baseline::configuration_with_pins(
                 *request,
                 &material,
@@ -1176,6 +1178,11 @@ impl eqm_application::AuthorityProvider for ObservationSelectionAuthority<'_> {
         }
         .with_waiver_approvals(self.waiver_approvals.clone())
         .map_err(|_| eqm_application::AuthorityError::Invalid)?;
+        if let Some(expectation) = &self.release_expectation {
+            configuration = configuration
+                .with_release_expectation(expectation.clone())
+                .map_err(|_| eqm_application::AuthorityError::Invalid)?;
+        }
         let authority = eqm_application::ProtectedAuthority::new(configuration, material)
             .with_evaluator_observation(configured_baseline::observation(*request)?);
         Ok(match self.verifier {
@@ -1360,15 +1367,17 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         execution.counts.failed = WireUint::new(1);
     }
     let scoped = &context.subject;
+    let repository_id = Sha256Digest::hash_content(scoped.repository().as_str().as_bytes());
     context.subject = eqm_domain::EvidenceSubject::new(
         scoped.repository().clone(),
-        scoped.repository_id_digest(),
+        repository_id,
         scoped.scope().clone(),
         scoped.source_commit().clone(),
         Some(SelectorText::new("42")?),
         scoped.artifact_digest(),
         scoped.target_configuration_digest(),
     );
+    record.subject.repository_id_digest = repository_id.to_string();
     record.subject.build_id = Some("42".to_owned());
     let (release_digest, release_bytes) = sealed_original(
         serde_json::json!({
@@ -1385,6 +1394,15 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         }),
         "record_digest",
     )?;
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    let reencoded_release_bytes = {
+        let mut bytes = release_bytes.clone();
+        bytes.push(b'\n');
+        bytes
+    };
     record.release_record_digest = Some(release_digest.to_string());
     context.release_record_digest = Some(release_digest);
     let sealed = seal(record)?;
@@ -1497,12 +1515,37 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
         std::cell::Cell::new(0),
         std::cell::Cell::new(None),
     );
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    let release_expectation = if passing_case {
+        let (_, record) = eqm_protocol::ReleaseRecordDto::decode(&release_bytes)?;
+        let manifest = frozen_inputs::capture_subject_bytes(
+            subject,
+            record.target(),
+            context.target_configuration_digest,
+        )?;
+        Some(eqm_application::authority::ProtectedReleaseExpectation {
+            record,
+            subject_manifest: eqm_protocol::CheckedSubjectManifestV2::from_bytes(&manifest)?
+                .digest(),
+        })
+    } else {
+        None
+    };
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    let release_expectation = None;
     let mut authority = ObservationSelectionAuthority {
         graph,
         scopes: eqm_domain::RequirementScenarioBindings::new(vec![])?,
         selection: selection.clone(),
         selections: BTreeMap::from([(baseline_key, vec![frozen_selection.clone()])]),
         trust_configuration: Some(policy.digest()?),
+        release_expectation,
         waiver_approvals: vec![],
         verifier: Some(&verifier),
     };
@@ -1668,13 +1711,15 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
     )?
     .with_signer_authorization(&release_grant)?;
 
+    let runtime_profiles =
+        eqm_application::evaluation::local_acquisition_profiles(prepared.selection())?;
     let runtime_payload = |provider, producer| {
         serde_json::json!({
             "schema": eqm_protocol::RUNTIME_FACTS_SCHEMA.to_string(),
             "provider": provider,
             "subject": eqm_protocol::EvidenceSubjectDto::from(subject),
             "target": target.as_str(),
-            "profile_values": [],
+            "profile_values": runtime_profiles,
             "observed_at": "2026-01-02T03:00:00Z",
             "expires_at": "2026-01-02T04:00:00Z",
             "facts": [],
@@ -2138,6 +2183,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             trust_configuration: Some(eqm_domain::TrustConfigurationDigest::hash_content(
                 b"replacement fixture trust settings",
             )),
+            release_expectation: authority.release_expectation.clone(),
             waiver_approvals: authority.waiver_approvals.clone(),
             verifier: authority.verifier,
         };
@@ -2148,6 +2194,21 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             Some(&replacement_authority),
             Some(release_digest),
         )?;
+        let unpinned_authority = ObservationSelectionAuthority {
+            release_expectation: None,
+            ..authority.clone()
+        };
+        let unpinned = current_acceptance
+            .then(|| {
+                prepare_protected_obligations(
+                    graph,
+                    EvaluationMode::Release,
+                    &selection,
+                    Some(&unpinned_authority),
+                    Some(release_digest),
+                )
+            })
+            .transpose()?;
         let configure_historical = |request: &VerificationRequest<'_>, disagreement| {
             let grant = request
                 .signer_authorization()
@@ -2173,7 +2234,22 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             );
         let revoked_release =
             verify_protected_input(&release_request, &verifier, binding.evaluated_at)?;
-        let other_release = identities
+        let reencoded_release_request = VerificationRequest::for_release_record(
+            originals(&reencoded_release_bytes),
+            VerificationCoordinates {
+                binding: &release_binding,
+                ..coordinates
+            },
+            &policy,
+            &ReleaseSubject::from(&record),
+        )?
+        .with_signer_authorization(&release_grant)?;
+        let reencoded_release = current(
+            &reencoded_release_request,
+            &release_grant,
+            policy.producer.clone(),
+        )?;
+        let other_coordinates = identities
             .identities()
             .iter()
             .find(|(coordinate, _)| {
@@ -2181,24 +2257,34 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
                     && coordinate.subject == key.subject
                     && **coordinate != key
             })
-            .map(|(coordinate, identity)| -> Result<_, VerificationError> {
-                let foreign_binding = VerificationBinding {
-                    obligation: identity.digest(),
-                    ..release_binding.clone()
-                };
-                let other = VerificationRequest::for_release_record(
+            .map(|(coordinate, identity)| {
+                (
+                    coordinate,
+                    VerificationBinding {
+                        obligation: identity.digest(),
+                        ..release_binding.clone()
+                    },
+                )
+            });
+        let other_request = other_coordinates
+            .as_ref()
+            .map(|(coordinate, binding)| {
+                VerificationRequest::for_release_record(
                     originals(&release_bytes),
                     VerificationCoordinates {
                         coordinate,
-                        binding: &foreign_binding,
+                        binding,
                         ..coordinates
                     },
                     &policy,
                     &ReleaseSubject::from(&record),
                 )?
-                .with_signer_authorization(&release_grant)?;
-                current(&other, &release_grant, policy.producer.clone())
+                .with_signer_authorization(&release_grant)
             })
+            .transpose()?;
+        let other_release = other_request
+            .as_ref()
+            .map(|request| current(request, &release_grant, policy.producer.clone()))
             .transpose()?;
         let stronger_authority = if current_acceptance {
             let mut stronger_key = key.clone();
@@ -2217,6 +2303,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
                 ),
                 selections: BTreeMap::from([(stronger_key, vec![frozen_selection.clone()])]),
                 trust_configuration: authority.trust_configuration,
+                release_expectation: authority.release_expectation.clone(),
                 waiver_approvals: Vec::new(),
                 verifier: authority.verifier,
             })
@@ -2246,6 +2333,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             graph,
             preparation: &prepared,
             replacement: &replacement_preparation,
+            unpinned: unpinned.as_ref(),
             identities: &identities,
             campaign: campaign.clone(),
             admitted: &original,
@@ -2255,7 +2343,16 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
             release: &record,
             release_bytes: &release_bytes,
             revoked_release: &revoked_release,
-            other_release: other_release.as_ref(),
+            reencoded_release: eqm_application::evaluation::CurrentReleaseVerification {
+                request: &reencoded_release_request,
+                verification: &reencoded_release,
+            },
+            other_release: other_request.as_ref().zip(other_release.as_ref()).map(
+                |(request, verification)| eqm_application::evaluation::CurrentReleaseVerification {
+                    request,
+                    verification,
+                },
+            ),
             stronger: stronger_preparation
                 .as_ref()
                 .zip(stronger_identities.as_ref()),
@@ -2268,6 +2365,7 @@ fn exercise_protected_admission(case: ProtectedAdmissionCase) -> Result<(), Box<
                 (&release_request, &release_report),
                 (&runtime_request, &runtime_report),
             ],
+            extra_mandatory_inventory: (&inventory_request, &inventory_report),
             expected_status: match case {
                 ProtectedAdmissionCase::RequiredInputs
                 | ProtectedAdmissionCase::CurrentAcceptance => eqm_engine::FacetStatus::Satisfied,
@@ -2506,6 +2604,7 @@ fn prepared_coordinates_with_selection(
         selection: request.clone(),
         selections: BTreeMap::from([(baseline_key, vec![selected.clone()])]),
         trust_configuration: None,
+        release_expectation: None,
         waiver_approvals: vec![],
         verifier: None,
     };
@@ -5317,6 +5416,7 @@ fn actual_protected_policy_strengthening_rejects_prior_revision_evidence()
             selection: request.clone(),
             selections: BTreeMap::from([(coordinate.clone(), vec![selection_manifest.clone()])]),
             trust_configuration: None,
+            release_expectation: None,
             waiver_approvals: vec![],
             verifier: None,
         };

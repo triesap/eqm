@@ -7,20 +7,19 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use eqm_application::AuthorityError;
+#[cfg(test)]
 use eqm_application::evaluation::local_acquisition_profiles;
 use eqm_application::release::prepare_release_candidate;
 use eqm_domain::{
-    Diagnostic, DiagnosticCode, ReleaseRecord, RepoPath, Severity, Sha256Digest, TargetId, UnitId,
-    UtcInstant,
+    Diagnostic, DiagnosticCode, ReleaseRecord, RepoPath, Severity, TargetId, UnitId, UtcInstant,
 };
 #[cfg(test)]
-use eqm_domain::{DurationMillis, EvidenceScopeSubject, EvidenceSubject, SelectorText, TrustLevel};
-use eqm_engine::{
-    FacetStatus, ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus, ReleaseSubject,
-    TargetConformance, evaluate_release_gate,
+use eqm_domain::{
+    DurationMillis, EvidenceScopeSubject, EvidenceSubject, SelectorText, Sha256Digest, TrustLevel,
 };
 #[cfg(test)]
-use eqm_engine::{ScopeSubject, VerificationBinding, VerificationObject};
+use eqm_engine::{FacetStatus, ScopeSubject, VerificationBinding, VerificationObject};
+use eqm_engine::{ReleaseCheck, ReleaseGateStatus, TargetConformance};
 use eqm_protocol::{
     CommandIdentity, EvaluationModeDto, InvocationContextDto, ReleaseCheckResultDto,
     ReleaseRecordDto, ReportEnvelope,
@@ -295,10 +294,9 @@ pub(super) fn assess_release(
     ))]
     {
         if let Some(snapshot) = authority.evaluate_snapshot(&candidate, &prepared, &identities)? {
-            let exposure = candidate.evaluate_exposure(&prepared, &identities, &snapshot)?;
-            let profiles = local_acquisition_profiles(prepared.selection())?;
+            let assessed = candidate.evaluate_gate(&prepared, &identities, &snapshot)?;
             let (record_dto, record, _) = candidate.into_record();
-            let outcome = project_snapshot(session, &record, &snapshot, &profiles, exposure)?;
+            let outcome = project_gate(assessed)?;
             return Ok(ReleaseAssessment {
                 record: record_dto,
                 subject: record,
@@ -323,96 +321,26 @@ pub(super) fn assess_release(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
-fn project_snapshot(
-    session: &PreparedSession,
-    record: &ReleaseRecord,
-    snapshot: &eqm_application::release::ReleaseSnapshot,
-    profiles: &[eqm_protocol::ProfileValueDto],
-    assessment: eqm_application::release::ReleaseExposure,
+fn project_gate(
+    assessment: eqm_application::release::ReleaseGateAssessment,
 ) -> Result<ReleaseOutcome, Box<dyn Error>> {
-    let participants = snapshot.conformance();
-    let participant = participants
-        .target(record.target())
-        .ok_or(eqm_engine::ConformanceError::UnexpectedTarget)?;
-    let conformance = participant.status();
-    let resolution = participants.resolution();
-    let mut facets: Vec<_> = participant
-        .required()
-        .iter()
-        .map(|key| {
-            resolution
-                .facets()
-                .get(key)
-                .copied()
-                .unwrap_or(FacetStatus::Unknown)
-        })
-        .collect();
-    if participant.unresolved().iter().any(|coordinate| {
-        use eqm_engine::UnresolvedReason;
-        matches!(
-            coordinate.reason,
-            UnresolvedReason::UnknownApplicability
-                | UnresolvedReason::UnknownParticipation
-                | UnresolvedReason::MissingScopeAuthority
-        )
-    }) {
-        facets.push(FacetStatus::Unknown);
-    }
-    let (now, trust) = participants
-        .evaluation_context()
-        .ok_or("frozen release context required")?;
-    let runtime = snapshot
-        .runtime()
-        .filter(|_| assessment.runtime_matches_context());
-    let exposure = assessment.status();
-    let current = record.released_at() <= now && runtime.is_some();
-    let waivers = participant.waivers().clone();
-    let release_subject = ReleaseSubject::from(record);
-    let expected_context = ReleaseContext {
-        contract_digest: session.workspace_digest(),
-        policy_digest: session.workspace_digest(),
-        profile_values_digest: Sha256Digest::hash_content(&serde_json_canonicalizer::to_vec(
-            &profiles,
-        )?),
-        evidence_set_digest: snapshot.evidence_set(),
-        decision_digest: snapshot.decision_digest(),
-        runtime_facts_digest: runtime
-            .map(|value| value.facts_digest.parse::<Sha256Digest>())
-            .transpose()?
-            .unwrap_or_else(|| Sha256Digest::hash_content(b"missing")),
-        trust_config_digest: trust.as_digest(),
-        release_record_digest: record.record_digest(),
-        evaluated_at: now,
-    };
-    let status = evaluate_release_gate(&ReleaseGateInput {
-        observed_subject: snapshot.record_trust().map(|_| release_subject.clone()),
-        expected_subject: release_subject,
-        release_record_verified: snapshot.record_trust().is_some(),
-        expected_context,
-        observed_context: current.then_some(expected_context),
-        exposure: vec![exposure],
-        conformance: Some(conformance),
-        release_facets: facets,
-        effective_trust: snapshot.effective_trust(),
-        waivers: waivers.clone(),
-        empty_scope_authorized: false,
-    });
     let unavailability = assessment
+        .exposure
         .findings()
         .iter()
         .find(|finding| !finding.reason.is_mismatch())
         .map(|finding| finding.reason.message());
-    let runtime = assessment.unit_statuses().clone();
-    let exposure_diagnostics = exposure_diagnostics(assessment.findings())?;
+    let runtime = assessment.exposure.unit_statuses().clone();
+    let exposure_diagnostics = exposure_diagnostics(assessment.exposure.findings())?;
     Ok(ReleaseOutcome {
-        conformance: Some(conformance),
-        status,
-        exposure: match exposure {
+        conformance: Some(assessment.conformance),
+        status: assessment.status,
+        exposure: match assessment.exposure.status() {
             ReleaseCheck::Match => "runtime_facts:match",
             ReleaseCheck::Mismatch => "runtime_facts:mismatch",
             ReleaseCheck::Unknown | ReleaseCheck::Waived => "runtime_facts:unknown",
         },
-        waivers,
+        waivers: assessment.waivers,
         runtime,
         exposure_diagnostics,
         unavailability,
@@ -701,6 +629,12 @@ pub(crate) mod tests {
         all(target_os = "linux", target_arch = "x86_64")
     ))]
     mod lifecycle_fixture;
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    mod verified_subject_controls;
 
     #[test]
     fn release_context_preserves_injected_subsecond_instant() -> Result<(), Box<dyn Error>> {
@@ -1707,26 +1641,37 @@ id = "otp_behavior""#,
                 .as_mut()
                 .ok_or("fixture snapshot")?
                 .receipts;
+            let held = receipts.clone();
             let binding = receipts
                 .keys()
                 .find(|binding| family(&binding.object))
                 .ok_or("fixture has no receipt for the mandatory family")?
                 .clone();
-            let held = receipts
-                .remove(&binding)
-                .ok_or("fixture report disappeared")?;
+            receipts.remove(&binding);
             let incomplete = evaluate(&authority)?;
             assert_eq!(
                 incomplete.exit_code, 7,
                 "missing {:?}: {}",
                 binding.object, incomplete.payload.json
             );
+            let receipts = &mut authority
+                .snapshot
+                .as_mut()
+                .ok_or("fixture snapshot")?
+                .receipts;
+            receipts.retain(|binding, _| !family(&binding.object));
+            let incomplete = evaluate(&authority)?;
+            assert_eq!(
+                incomplete.exit_code, 7,
+                "missing family for {:?}: {}",
+                binding.object, incomplete.payload.json
+            );
+            assert_eq!(incomplete.payload.json["result"]["status"], "unknown");
             authority
                 .snapshot
                 .as_mut()
                 .ok_or("fixture snapshot")?
-                .receipts
-                .insert(binding, held);
+                .receipts = held;
         }
         let baseline = authority
             .snapshot
@@ -1759,6 +1704,11 @@ id = "otp_behavior""#,
         let mut alternate = configured_baseline::evaluator_identity()?;
         alternate.configuration =
             Sha256Digest::hash_content(b"different authorized evaluator settings");
+        let expectation = authority
+            .snapshot
+            .as_ref()
+            .ok_or("fixture snapshot")?
+            .retained_release_expectation()?;
         authority.configuration = configured_baseline::configuration_with_pins(
             eqm_application::AuthorityRequest::new(eqm_engine::EvaluationMode::Release)
                 .with_release_context(Some(release_digest)),
@@ -1770,7 +1720,8 @@ id = "otp_behavior""#,
             },
             alternate.clone(),
             trust_configuration,
-        )?;
+        )?
+        .with_release_expectation(expectation)?;
         authority.evaluator_override = Some(alternate);
         let foreign = evaluate(&authority)?;
         assert_eq!(foreign.exit_code, 7);
@@ -2036,6 +1987,26 @@ key = "/signup"
         waiver_fixture: Option<WaiverFixture>,
         configure_runtime: impl FnOnce(&mut RuntimeFactsDto),
     ) -> Result<SyntheticReleaseAuthority, Box<dyn Error>> {
+        checked_release_authority_with_observations(
+            root,
+            now,
+            now,
+            waiver_fixture,
+            None,
+            |_| {},
+            configure_runtime,
+        )
+    }
+
+    fn checked_release_authority_with_observations(
+        root: &Path,
+        now: UtcInstant,
+        evidence_at: UtcInstant,
+        waiver_fixture: Option<WaiverFixture>,
+        approved_manifest: Option<eqm_domain::SubjectManifestDigest>,
+        configure_record: impl FnOnce(&mut Value),
+        configure_runtime: impl FnOnce(&mut RuntimeFactsDto),
+    ) -> Result<SyntheticReleaseAuthority, Box<dyn Error>> {
         use eqm_application::authority::{AuthorityProgram, BaselineMaterial};
         use eqm_application::trust::{
             MaterialValidity, SignerAuthorization, SignerIdentityKind, SignerPurpose,
@@ -2053,12 +2024,11 @@ key = "/signup"
         )?;
         let producer: eqm_domain::ProducerRef = "producer://ci/fixture/run-1".parse()?;
         let target_configuration =
-            eqm_application::prepare_target_configuration(&session, &target)?
-                .digest()
-                .as_digest();
+            eqm_application::prepare_target_configuration(&session, &target)?.digest();
         let record_path = root.join(".eqm/releases/pass.generated.json");
         let mut record_value: Value = serde_json::from_slice(&fs::read(&record_path)?)?;
         record_value["producer"] = Value::String(producer.as_str().to_owned());
+        configure_record(&mut record_value);
         record_value
             .as_object_mut()
             .ok_or("fixture release object")?
@@ -2075,6 +2045,8 @@ key = "/signup"
         let mut runtime = RuntimeFactsDto::from_exact_json(&fs::read(runtime_path)?)?;
         runtime.producer = producer.as_str().to_owned();
         runtime.subject.target_configuration_digest = target_configuration.to_string();
+        runtime.subject.build_id = Some(record.build_number().as_str().to_owned());
+        runtime.subject.artifact_digest = Some(record.artifact_digest().to_string());
         runtime.facts = vec![
             route_fact("account.create.signup.identifier", "/signup", true),
             route_fact("account.create.signup.otp", "/signup", true),
@@ -2103,7 +2075,7 @@ key = "/signup"
             record.source_commit().clone(),
             Some(SelectorText::new(record.build_number().as_str())?),
             Some(record.artifact_digest()),
-            target_configuration,
+            target_configuration.as_digest(),
         );
         let mut authority = synthetic_release_authority(root)?;
         let draft = eqm_application::prepare_obligations_from_request(
@@ -2229,6 +2201,23 @@ key = "/signup"
             configured_baseline::evaluator_identity()?,
             trust_configuration,
         )?;
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        {
+            use eqm_application::authority::ProtectedReleaseExpectation;
+
+            let subject_manifest =
+                snapshot_fixture::subject_manifest_digest(&subject, target_configuration)?;
+            authority.configuration =
+                authority
+                    .configuration
+                    .with_release_expectation(ProtectedReleaseExpectation {
+                        record: record.clone(),
+                        subject_manifest: approved_manifest.unwrap_or(subject_manifest),
+                    })?;
+        }
         let verifier = std::rc::Rc::new(FixtureVerifier(
             AuthorityProgram {
                 identity: policy.verifier.clone(),
@@ -2335,9 +2324,15 @@ key = "/signup"
                 &prepared,
                 &identities,
                 verifier.as_ref(),
+                evidence_at,
             )?;
             authority.snapshot = Some(snapshot);
         }
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        )))]
+        let _ = (evidence_at, approved_manifest);
         Ok(authority)
     }
 
@@ -2503,6 +2498,7 @@ key = "/signup"
         })?;
         let root = repository.path();
         let now = "2026-08-08T12:00:00Z".parse()?;
+        let authority = checked_release_authority(root, now)?;
         let invocation = release_invocation("pass")?;
         let path =
             RepoPath::new(option(&invocation, "--release-record").ok_or("release fixture")?)?;
@@ -2511,7 +2507,6 @@ key = "/signup"
             root,
         )?;
         let candidate = prepare_release_candidate(&session, &path)?;
-        let authority = checked_release_authority(root, now)?;
         let crate::cli::ParseOutcome::Run(matrix) =
             crate::cli::parse(["matrix", "release", "--release-record", path.as_str()])?
         else {

@@ -118,7 +118,7 @@ pub use outcomes::{
 };
 pub use release::{
     ReleaseCheck, ReleaseContext, ReleaseGateInput, ReleaseGateStatus, ReleaseSubject,
-    evaluate_release_gate,
+    VerifiedReleaseGateInput, evaluate_release_gate, evaluate_verified_release_gate,
 };
 pub use resolve::{ResolutionError, resolution_diagnostics, resolve_graph};
 pub use selection::{

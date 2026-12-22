@@ -18,8 +18,9 @@ pub use waiver::ProtectedWaiverApproval;
 use crate::{EvidenceVerifier, PreparedExpectedSelections, PreparedObligations};
 use eqm_domain::{
     AuthorityDigest, ContractDigest, ExpectedSelectionManifestDigest, ObligationDigest,
-    ParticipationDigest, PolicySelectionDigest, ProducerRef, RequirementScenarioBindingsDigest,
-    Sha256Digest, TrustConfigurationDigest, WaiverId,
+    ParticipationDigest, PolicySelectionDigest, ProducerRef, ReleaseRecord,
+    RequirementScenarioBindingsDigest, Sha256Digest, SubjectManifestDigest,
+    TrustConfigurationDigest, WaiverId,
 };
 use eqm_engine::{AuthorityOrigin, EvaluationMode, VerificationDimension, compare_protected_scope};
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,6 +165,8 @@ pub enum AuthorityConfigurationError {
     InvalidWaiverApproval,
     /// A release-phase context was configured for another mode.
     InvalidReleasePhase,
+    /// A legacy release expectation requires protected release mode without a phase pin.
+    InvalidReleaseExpectation,
 }
 
 impl Display for AuthorityConfigurationError {
@@ -174,12 +177,24 @@ impl Display for AuthorityConfigurationError {
             Self::DuplicateIdentity => "protected authority repeats a program identity",
             Self::InvalidWaiverApproval => "invalid or duplicate protected waiver approval",
             Self::InvalidReleasePhase => "a release phase requires protected release mode",
+            Self::InvalidReleaseExpectation => {
+                "the release expectation requires legacy release mode"
+            }
             Self::InvalidDimensions => "verifier must declare each required check exactly once",
         })
     }
 }
 
 impl Error for AuthorityConfigurationError {}
+
+/// Operator-selected legacy release material before reading candidate inputs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtectedReleaseExpectation {
+    /// Exact approved release record, including target, build, artifact and channel.
+    pub record: ReleaseRecord,
+    /// Exact semantic identity of the independently selected candidate manifest.
+    pub subject_manifest: SubjectManifestDigest,
+}
 
 /// Validated operator configuration for one protected evaluation mode.
 ///
@@ -194,6 +209,7 @@ pub struct ProtectedAuthorityConfiguration {
     verifiers: BTreeMap<ProducerRef, (Sha256Digest, BTreeSet<VerificationDimension>)>,
     trust_configuration: TrustConfigurationDigest,
     release_phase: Option<Sha256Digest>,
+    release_expectation: Option<ProtectedReleaseExpectation>,
     waiver_approvals: BTreeMap<(WaiverId, ObligationDigest, Sha256Digest), ProtectedWaiverApproval>,
 }
 
@@ -244,6 +260,7 @@ impl ProtectedAuthorityConfiguration {
             verifiers: configured,
             trust_configuration,
             release_phase: None,
+            release_expectation: None,
             waiver_approvals: BTreeMap::new(),
         })
     }
@@ -253,11 +270,29 @@ impl ProtectedAuthorityConfiguration {
         mut self,
         context: Sha256Digest,
     ) -> Result<Self, AuthorityConfigurationError> {
-        if self.mode != EvaluationMode::Release {
+        if self.mode != EvaluationMode::Release || self.release_expectation.is_some() {
             return Err(AuthorityConfigurationError::InvalidReleasePhase);
         }
         self.release_phase = Some(context);
         Ok(self)
+    }
+
+    /// Pins the exact legacy release record and manifest under operator authority.
+    pub fn with_release_expectation(
+        mut self,
+        expectation: ProtectedReleaseExpectation,
+    ) -> Result<Self, AuthorityConfigurationError> {
+        if self.mode != EvaluationMode::Release || self.release_phase.is_some() {
+            return Err(AuthorityConfigurationError::InvalidReleaseExpectation);
+        }
+        self.release_expectation = Some(expectation);
+        Ok(self)
+    }
+
+    /// Returns an explicit operator expectation, if configured for a legacy release.
+    #[must_use]
+    pub const fn release_expectation(&self) -> Option<&ProtectedReleaseExpectation> {
+        self.release_expectation.as_ref()
     }
 
     /// Installs the complete independently approved exception set for this
@@ -293,6 +328,9 @@ impl ProtectedAuthorityConfiguration {
                 self.release_phase.is_some() && self.release_phase == request.release_context()
             } else {
                 self.release_phase.is_none()
+                    && self.release_expectation.as_ref().is_none_or(|expectation| {
+                        request.release_context() == Some(expectation.record.record_digest())
+                    })
             })
     }
 

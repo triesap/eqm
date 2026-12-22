@@ -1,17 +1,21 @@
 use super::snapshot_fixture::{SnapshotFixture, SnapshotPhase};
 use super::{
     SyntheticReleaseAuthority, checked_release_authority_with_runtime, configured_baseline,
-    each_target_only, evaluation, release_fixture_with, release_invocation, seal_field,
+    each_target_only, evaluation, release_fixture_with, release_invocation, rewrite_contract,
+    seal_field,
 };
 use crate::session::{PreparedSession, SessionRequest, prepare};
-use eqm_application::evaluation::FrozenVerificationReports;
+use eqm_application::evaluation::{
+    CurrentAcceptanceReason, CurrentAcceptanceStatus, FrozenVerificationReports,
+    evaluate_current_release_phase_acceptance,
+};
 use eqm_application::release::{
     CandidateReadiness, PreparedReleaseEvaluation, ReleaseEvaluation, ReleaseEvaluationError,
     ReleaseExposureReason, ReleasePredecessor, ReleaseSnapshotInputs, prepare_release_evaluation,
 };
 use eqm_application::storage::sqlite::{
-    FreezeEvaluationError, FreezeEvaluationRequest, SupportingRecordError,
-    SupportingRecordExpectation,
+    ArchivedDecision, FreezeEvaluationError, FreezeEvaluationRequest, ReadOnlyEvidenceIndex,
+    SupportingRecordError, SupportingRecordExpectation,
 };
 use eqm_application::{
     AuthorityRequest, PreparedObligationIdentities, PreparedObligations, ProtectedPreparationError,
@@ -108,7 +112,15 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
     let readiness_at: UtcInstant = "2026-08-08T00:00:02Z".parse()?;
     let deployment_at: UtcInstant = "2026-08-08T00:00:03Z".parse()?;
     let evaluated_at: UtcInstant = "2026-08-08T00:00:05Z".parse()?;
-    let repository = release_fixture_with("pass", false, "signed_ci", each_target_only)?;
+    let repository = release_fixture_with("pass", false, "signed_ci", |root| {
+        each_target_only(root)?;
+        rewrite_contract(
+            root,
+            "eqm/policies/release.toml",
+            "required_targets = [\"android\", \"ios\", \"web\"]",
+            "required_targets = [\"web\"]",
+        )
+    })?;
     let root = repository.path();
     let receipt_path = root.join(".eqm/releases/pass.generated.json");
     let mut receipt: Value = serde_json::from_slice(&fs::read(&receipt_path)?)?;
@@ -153,6 +165,10 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
     ));
     pin_authority(&mut authority, &ready_context)?;
     let (phase, prepared, identities) = phase_inputs(&ready_session, &ready_context, &authority)?;
+    assert_eq!(
+        prepared.universe().policy().required_targets(),
+        &BTreeSet::from([ready_context.target().clone()])
+    );
     let template = authority.snapshot.as_ref().ok_or("release template")?;
     let verifier = authority.verifier.as_deref().ok_or("synthetic verifier")?;
     let ready_fixture = template.seed_phase_from(
@@ -193,7 +209,7 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
             .is_some_and(|facets| { facets.iter().any(|facet| facet["status"] == "satisfied") }),
         "readiness must evaluate a checked normal facet: {ready}"
     );
-    ready_fixture.assert_phase_replay(
+    let ready_archive = ready_fixture.assert_phase_replay(
         &ready_session,
         &prepared,
         &identities,
@@ -216,6 +232,13 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         deployment_receipt_digest: receipt.raw.to_string(),
         runtime_facts_digest: runtime.raw.to_string(),
     };
+    verify_current_readiness(
+        &mut authority,
+        root,
+        &ready_record,
+        readiness_at,
+        &ready_archive,
+    )?;
     // Preserve the readiness originals and evaluate the deployed evidence in a
     // fresh capture. The phase-specific evidence has a different material binding.
     fs::rename(
@@ -299,6 +322,107 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         deployment_at,
         deployed_phase,
     )
+}
+
+fn verify_current_readiness(
+    authority: &mut SyntheticReleaseAuthority,
+    root: &Path,
+    record: &ReleaseEvaluationContextV2Dto,
+    readiness_at: UtcInstant,
+    archive: &ArchivedDecision,
+) -> Result<(), Box<dyn Error>> {
+    for (time, status) in [
+        ("2026-08-08T00:00:03Z", CurrentAcceptanceStatus::Acceptable),
+        (
+            "2026-08-09T00:00:03Z",
+            CurrentAcceptanceStatus::Unacceptable,
+        ),
+    ] {
+        let now = time.parse()?;
+        let session = session_at(root, now)?;
+        let context = context_at(
+            record,
+            now,
+            ReleaseEvaluationPhaseV2Dto::CandidateReadiness {},
+        )?;
+        pin_authority(authority, &context)?;
+        let (phase, prepared, identities) = phase_inputs(&session, &context, authority)?;
+        let template = authority.snapshot.as_ref().ok_or("release template")?;
+        let verifier = authority.verifier.as_deref().ok_or("synthetic verifier")?;
+        let fixture = template.seed_phase_from(
+            &session,
+            &prepared,
+            &identities,
+            verifier,
+            SnapshotPhase::Readiness,
+            readiness_at,
+        )?;
+        let current = fixture
+            .with_inputs(
+                &prepared,
+                &identities,
+                verifier,
+                &BTreeSet::new(),
+                &[],
+                |inputs| phase.evaluate(&prepared, inputs, ReleasePredecessor::None),
+            )?
+            .ok_or("exact current readiness decision")?;
+        let evaluator = prepared.evaluator_receipt().ok_or("current evaluator")?;
+        let result = evaluate_current_release_phase_acceptance(archive, &current, now, evaluator)?;
+        assert_eq!(result.decision(), archive.reference().decision());
+        assert_ne!(result.current_evaluation(), result.decision());
+        assert_eq!(result.status(), status, "{time}: {:?}", result.reasons());
+        assert_eq!(
+            result
+                .reasons()
+                .contains(&CurrentAcceptanceReason::ExpiredDecision),
+            status == CurrentAcceptanceStatus::Unacceptable
+        );
+        assert!(
+            !result
+                .reasons()
+                .contains(&CurrentAcceptanceReason::InputsChanged)
+        );
+        assert!(
+            !result
+                .reasons()
+                .contains(&CurrentAcceptanceReason::ScopeChanged)
+        );
+        if status == CurrentAcceptanceStatus::Acceptable {
+            let reused = evaluate_current_release_phase_acceptance(
+                archive,
+                &current,
+                "2026-08-08T00:00:04Z".parse()?,
+                evaluator,
+            )?;
+            assert_ne!(reused.status(), CurrentAcceptanceStatus::Acceptable);
+            assert!(
+                reused
+                    .reasons()
+                    .contains(&CurrentAcceptanceReason::CurrentTimeMismatch)
+            );
+            assert!(
+                !reused
+                    .reasons()
+                    .contains(&CurrentAcceptanceReason::ExpiredDecision)
+            );
+        }
+    }
+    let session = session_at(root, readiness_at)?;
+    let store = session
+        .evidence_store()?
+        .ok_or("retained readiness store")?;
+    let mut reader = ReadOnlyEvidenceIndex::open(&store)?.ok_or("retained readiness index")?;
+    let retained = reader
+        .read_decision_archive(
+            archive.reference().decision(),
+            NonZeroUsize::new(2 * eqm_domain::MAX_RAW_EVIDENCE_BYTES)
+                .ok_or("archive read budget")?,
+        )?
+        .ok_or("retained readiness decision")?;
+    assert_eq!(retained.reference(), archive.reference());
+    assert_eq!(retained.decision().bytes(), archive.decision().bytes());
+    Ok(())
 }
 
 fn verify_rejections(

@@ -141,7 +141,7 @@ impl ProtectedEvaluatorReceipt {
             .waiver_approvals()
             .map(|approval| approval.digest().to_string())
             .collect();
-        let bytes = if approvals.is_empty() {
+        let mut bytes = if approvals.is_empty() {
             base_receipt
         } else {
             serde_json::to_vec(&(
@@ -151,6 +151,15 @@ impl ProtectedEvaluatorReceipt {
             ))
             .map_err(|_| AuthorityError::Invalid)?
         };
+        if let Some(expectation) = configuration.release_expectation() {
+            bytes = serde_json::to_vec(&(
+                "eqm:protected-release-expectation-receipt:v1",
+                Sha256Digest::hash_content(&bytes).to_string(),
+                eqm_protocol::ReleaseRecordDto::from(&expectation.record),
+                expectation.subject_manifest.to_string(),
+            ))
+            .map_err(|_| AuthorityError::Invalid)?;
+        }
         Ok(Self {
             request,
             identity,
@@ -196,6 +205,10 @@ impl ProtectedEvaluatorReceipt {
 
     pub(crate) fn waiver_approvals(&self) -> impl Iterator<Item = &super::ProtectedWaiverApproval> {
         self.operator_configuration.waiver_approvals()
+    }
+
+    pub(crate) const fn release_expectation(&self) -> Option<&super::ProtectedReleaseExpectation> {
+        self.operator_configuration.release_expectation()
     }
 
     /// Returns exact versioned receipt bytes for later recording.

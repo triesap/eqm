@@ -1,7 +1,7 @@
 use eqm_application::evaluation::{
     CurrentAcceptanceReason, CurrentAcceptanceStatus, CurrentReleaseCriteria,
-    FrozenVerificationReports, HistoricalReplayError, HistoricalReplayRequest,
-    evaluate_current_decision_acceptance, evaluate_decision_snapshot,
+    CurrentReleaseVerification, FrozenVerificationReports, HistoricalReplayError,
+    HistoricalReplayRequest, evaluate_current_decision_acceptance, evaluate_decision_snapshot,
     prepare_frozen_participant_inputs, prepare_frozen_release_participant_inputs,
     recheck_historical_decision_receipt, replay_historical_decision,
 };
@@ -48,6 +48,7 @@ pub(super) struct Fixture<'a> {
     pub(super) graph: &'a FinalizedWorkspaceGraph,
     pub(super) preparation: &'a PreparedObligations<'a>,
     pub(super) replacement: &'a PreparedObligations<'a>,
+    pub(super) unpinned: Option<&'a PreparedObligations<'a>>,
     pub(super) identities: &'a PreparedObligationIdentities,
     pub(super) campaign: CampaignPolicy,
     pub(super) admitted: &'a AdmittedEvidenceV2,
@@ -57,7 +58,8 @@ pub(super) struct Fixture<'a> {
     pub(super) release: &'a eqm_domain::ReleaseRecord,
     pub(super) release_bytes: &'a [u8],
     pub(super) revoked_release: &'a VerificationReport,
-    pub(super) other_release: Option<&'a VerificationReport>,
+    pub(super) reencoded_release: CurrentReleaseVerification<'a>,
+    pub(super) other_release: Option<CurrentReleaseVerification<'a>>,
     pub(super) stronger: Option<(
         &'a PreparedObligations<'a>,
         &'a PreparedObligationIdentities,
@@ -68,6 +70,7 @@ pub(super) struct Fixture<'a> {
     pub(super) report: &'a VerificationReport,
     pub(super) alternate_report: &'a VerificationReport,
     pub(super) supporting_reports: [(&'a VerificationRequest<'a>, &'a VerificationReport); 2],
+    pub(super) extra_mandatory_inventory: (&'a VerificationRequest<'a>, &'a VerificationReport),
     pub(super) expected_status: FacetStatus,
     pub(super) extended_checks: bool,
     pub(super) verifier_calls: &'a std::cell::Cell<usize>,
@@ -434,6 +437,27 @@ fn check_lifecycle_pages(
     Ok(())
 }
 
+pub(super) fn capture_subject_bytes(
+    subject: &eqm_domain::EvidenceSubject,
+    target: &eqm_domain::TargetId,
+    configuration: TargetConfigurationDigest,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok(serde_json::to_vec(&serde_json::json!({
+        "schema": SUBJECT_MANIFEST_SCHEMA_V2.to_string(),
+        "id": "fixture.capture",
+        "revision": WireUint::new(1),
+        "entries": [{
+            "occurrence": target.as_str(),
+            "repository": subject.repository().as_str(),
+            "source_commit": subject.source_commit().as_str(),
+            "source_content_digest": Sha256Digest::hash_content(b"fixture source content").to_string(),
+            "target_configuration_digest": configuration.to_string(),
+            "build_id": subject.build_id().map(|value| value.as_str()).ok_or("fixture build")?,
+            "artifact_digest": subject.artifact_digest().ok_or("fixture artifact")?.to_string(),
+        }],
+    }))?)
+}
+
 pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let repository = directory.path().canonicalize()?;
@@ -447,20 +471,11 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     );
     let source = Sha256Digest::hash_content(b"fixture source content");
     let occurrence = OccurrenceId::new(fixture.admitted.result().target().as_str())?;
-    let subject_bytes = serde_json::to_vec(&serde_json::json!({
-        "schema": SUBJECT_MANIFEST_SCHEMA_V2.to_string(),
-        "id": "fixture.capture",
-        "revision": WireUint::new(1),
-        "entries": [{
-            "occurrence": occurrence.as_str(),
-            "repository": subject.repository().as_str(),
-            "source_commit": subject.source_commit().as_str(),
-            "source_content_digest": source.to_string(),
-            "target_configuration_digest": fixture.target_configuration.to_string(),
-            "build_id": subject.build_id().map(|value| value.as_str()).ok_or("fixture build")?,
-            "artifact_digest": subject.artifact_digest().ok_or("fixture artifact")?.to_string(),
-        }],
-    }))?;
+    let subject_bytes = capture_subject_bytes(
+        subject,
+        fixture.admitted.result().target(),
+        fixture.target_configuration,
+    )?;
     let manifest = CheckedSubjectManifestV2::from_bytes(&subject_bytes)?;
     let context = ExpectedSubjectContext::new([(
         occurrence,
@@ -777,6 +792,59 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         )?,
         None,
     )?;
+    // Freeze both controls while the shared facet deliveries still describe
+    // every original in this campaign. Later checks admit additional deliveries.
+    let removed_binding_control = if fixture.stronger.is_some() {
+        let (inventory_request, inventory_report) = fixture.extra_mandatory_inventory;
+        let reports = [
+            full_reports[0],
+            release,
+            runtime_report,
+            (inventory_request, inventory_report),
+        ];
+        let verification = reports
+            .iter()
+            .map(|&(request, report)| {
+                Ok::<_, Box<dyn Error>>(FrozenVerificationInput::for_checked_request(
+                    writer.commit_checked_verification(request, report)?,
+                    request,
+                )?)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut expanded = mandatory.clone();
+        expanded
+            .get_mut(coordinate)
+            .ok_or("fixture mandatory coordinate")?
+            .insert(inventory_request.binding().clone());
+        let mut evaluate = |label, required_verification| -> Result<_, Box<dyn Error>> {
+            let capture = writer
+                .freeze_evaluation_inputs(FreezeEvaluationRequest {
+                    required_verification,
+                    verification: &verification,
+                    ..release_capture_request()?
+                })
+                .map_err(|error| format!("{label} freeze: {error}"))?;
+            let prepared = prepare_frozen_release_participant_inputs(
+                &capture,
+                facets(),
+                trust,
+                FrozenVerificationReports {
+                    reports: &reports,
+                    future_skew: Some(DurationMillis::new(1)?),
+                },
+                &candidate,
+            )
+            .map_err(|error| format!("{label} prepare: {error}"))?;
+            Ok(evaluate_decision_snapshot(fixture.graph, prepared, None)
+                .map_err(|error| format!("{label} evaluation: {error}"))?)
+        };
+        Some((
+            evaluate("mandatory inventory", &expanded)?,
+            evaluate("optional inventory", &mandatory)?,
+        ))
+    } else {
+        None
+    };
     let release_record: serde_json::Value = serde_json::from_slice(release_snapshot.bytes())?;
     assert_eq!(
         release_record["inputs"]["release_candidate_subject"],
@@ -1607,6 +1675,12 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert!(writer.is_archive_protected(frozen.subjects().digest().as_digest())?);
     assert!(writer.is_archive_protected(receipt.as_digest())?);
     let release_archive = writer.archive_decision(release_snapshot.digest(), &release_snapshot)?;
+    let removed_binding_control = removed_binding_control
+        .map(|(historical, current)| {
+            let archived = writer.archive_decision(historical.digest(), &historical)?;
+            Ok::<_, DecisionArchiveError>((archived, historical, current))
+        })
+        .transpose()?;
     drop(writer);
     let read_only = open_read_only_store(StoreLocation::Development {
         repository: &repository,
@@ -1852,15 +1926,118 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         evaluated_at: archived_at,
         authority: original_authority,
         release: fixture.release,
-        release_verification: Some(release.1),
+        release_verification: Some(CurrentReleaseVerification {
+            request: release.0,
+            verification: release.1,
+        }),
+        runtime: Some(CurrentReleaseVerification {
+            request: runtime_report.0,
+            verification: runtime_report.1,
+        }),
     };
-    let baseline = evaluate_current_decision_acceptance(&opened, &original_snapshot, &criteria)?;
+    let baseline =
+        evaluate_current_decision_acceptance(&opened_release, &release_snapshot, &criteria)?;
+    if let Some((reference, historical, current)) = removed_binding_control {
+        let inventory = fixture.extra_mandatory_inventory.1.assessment();
+        assert!(
+            historical.result().conformance().resolution().decisions()[coordinate]
+                .verification()
+                .contains(inventory)
+        );
+        assert!(current.result().optional_verification().contains(inventory));
+        let archived = reader
+            .read_decision_archive(reference.decision(), budget)?
+            .ok_or("archive with additional verified inventory binding")?;
+        let accepted = evaluate_current_decision_acceptance(&archived, &historical, &criteria)?;
+        assert_eq!(
+            accepted.status(),
+            CurrentAcceptanceStatus::Acceptable,
+            "{:?}",
+            accepted.reasons()
+        );
+        let dropped = evaluate_current_decision_acceptance(&archived, &current, &criteria)?;
+        assert_eq!(dropped.status(), CurrentAcceptanceStatus::Unacceptable);
+        assert_eq!(
+            dropped.reasons(),
+            &BTreeSet::from([CurrentAcceptanceReason::InputsChanged])
+        );
+    }
     assert!(
         !baseline
             .reasons()
-            .contains(&CurrentAcceptanceReason::DeploymentVerificationUnavailable)
+            .contains(&CurrentAcceptanceReason::DeploymentVerificationUnavailable),
+        "{:?}",
+        baseline.reasons(),
     );
-    assert_eq!(baseline.decision(), replay.decision());
+    assert_eq!(baseline.decision(), release_replay.decision());
+    let reencoded = fixture.reencoded_release;
+    assert_eq!(reencoded.verification.assessment(), release.1.assessment());
+    assert_eq!(
+        reencoded.verification.effective_trust(),
+        release.1.effective_trust()
+    );
+    assert_ne!(
+        reencoded.verification.payload_digest(),
+        release.1.payload_digest()
+    );
+    assert_eq!(
+        eqm_domain::RawObjectDigest::hash_content(reencoded.request.originals().payload),
+        alternative_release.digest()
+    );
+    for proof in [None, Some(reencoded)] {
+        let unavailable = evaluate_current_decision_acceptance(
+            &opened_release,
+            &release_snapshot,
+            &CurrentReleaseCriteria {
+                release_verification: proof,
+                ..criteria
+            },
+        )?;
+        assert_ne!(unavailable.status(), CurrentAcceptanceStatus::Acceptable);
+        assert!(
+            unavailable
+                .reasons()
+                .contains(&CurrentAcceptanceReason::DeploymentVerificationUnavailable)
+        );
+    }
+    for runtime in [
+        None,
+        Some(CurrentReleaseVerification {
+            request: runtime_report.0,
+            verification: fixture.alternate_report,
+        }),
+    ] {
+        let unavailable = evaluate_current_decision_acceptance(
+            &opened_release,
+            &release_snapshot,
+            &CurrentReleaseCriteria {
+                runtime,
+                ..criteria
+            },
+        )?;
+        assert_ne!(unavailable.status(), CurrentAcceptanceStatus::Acceptable);
+        assert!(
+            unavailable
+                .reasons()
+                .contains(&CurrentAcceptanceReason::DeploymentVerificationUnavailable)
+        );
+    }
+    if let Some(unpinned) = fixture.unpinned {
+        let unavailable = evaluate_current_decision_acceptance(
+            &opened_release,
+            &release_snapshot,
+            &CurrentReleaseCriteria {
+                authority: unpinned.evaluator_receipt().ok_or("unpinned evaluator")?,
+                ..criteria
+            },
+        )?;
+        assert_eq!(unavailable.status(), CurrentAcceptanceStatus::Unknown);
+        assert!(
+            unavailable
+                .reasons()
+                .contains(&CurrentAcceptanceReason::CurrentAuthorityMismatch)
+        );
+    }
     if let Some((stronger_decision, stronger_authority)) = &stronger {
         assert_eq!(
             baseline.status(),
@@ -1871,6 +2048,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
         let updated = CurrentReleaseCriteria {
             authority: stronger_authority,
             release_verification: None,
+            runtime: None,
             ..criteria
         };
         let updated = evaluate_current_decision_acceptance(&opened, stronger_decision, &updated)?;
@@ -1885,11 +2063,11 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
             .other_release
             .ok_or("release proof from another obligation")?;
         assert_eq!(
-            other.assessment().binding().object,
+            other.verification.assessment().binding().object,
             release.1.assessment().binding().object
         );
         assert_ne!(
-            other.assessment().binding().obligation,
+            other.verification.assessment().binding().obligation,
             release.1.assessment().binding().obligation
         );
         let substituted = CurrentReleaseCriteria {
@@ -1897,7 +2075,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
             ..criteria
         };
         let substituted =
-            evaluate_current_decision_acceptance(&opened, &original_snapshot, &substituted)?;
+            evaluate_current_decision_acceptance(&opened_release, &release_snapshot, &substituted)?;
         assert!(
             substituted
                 .reasons()
@@ -1907,6 +2085,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     let expired = CurrentReleaseCriteria {
         evaluated_at: current_at,
         release_verification: None,
+        runtime: None,
         ..criteria
     };
     let expired = evaluate_current_decision_acceptance(&opened, &stale_snapshot, &expired)?;
@@ -1917,7 +2096,11 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
             .contains(&CurrentAcceptanceReason::ExpiredDecision)
     );
     let revoked = CurrentReleaseCriteria {
-        release_verification: Some(fixture.revoked_release),
+        release_verification: Some(CurrentReleaseVerification {
+            request: release.0,
+            verification: fixture.revoked_release,
+        }),
+        runtime: None,
         ..criteria
     };
     let revoked = evaluate_current_decision_acceptance(&opened, &revoked_snapshot, &revoked)?;
@@ -1937,6 +2120,7 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
             .replacement
             .evaluator_receipt()
             .ok_or("changed authority")?,
+        runtime: None,
         ..criteria
     };
     let changed =

@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S169",
+ "next_step": "S170",
  "implementation": "in_progress",
- "local_verification": "S168 checkpoint. The completion entry applies when this exact tree is committed after native macOS arm64 schema, owning and standard gates and independent source and evidence acceptance.",
+ "local_verification": "S169 proposed checkpoint. The completion entry applies when this exact tree is committed after native macOS arm64 owning and standard gates, package validation and independent source and evidence acceptance.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3124,7 +3124,7 @@
   {
    "id": "S168",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "0c4e781199c08a6ffb47a1f78c5e4928d584789e",
    "report": "implementation/reports/S168.md",
    "verification": ["protected authority independently pins the readiness or deployed phase", "readiness evaluates normal candidate evidence before deployment", "deployed comparison requires the earlier readiness decision and exact later promotion and runtime originals", "both phase decisions archive and replay exactly while v1 schemas stay byte-stable", "acceptance requires exact-tree native schema, owning and standard receipts, package validation and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3132,11 +3132,12 @@
   },
   {
    "id": "S169",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S169.md",
+   "verification": ["release and matrix share the application gate for independently protected expectations and actual verified release subjects", "wrong artifact, build, channel and candidate manifest refuse under a fixed authority pin", "missing release or runtime verification and stale mandatory evidence refuse despite other valid receipts", "archived acceptance requires the exact selected originals and current mandatory checks while historical replay retains its bytes", "acceptance requires exact-tree native owning and standard receipts, package validation and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S170",
@@ -3798,7 +3799,7 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. The accepted local S168 commit opens S169.",
+ "planning_status": "DEV-037 product scope approved. S168 accepted. S169 completion applies after exact-tree verification, independent acceptance and the local commit.",
  "current_scope_amendment": {
   "id": "DEV-037",
   "approved_on": "2026-12-19",
@@ -3932,10 +3933,10 @@
    "first_step": "S165",
    "last_step": "S178",
    "status": "in_progress",
-   "completed_steps": 4,
+   "completed_steps": 5,
    "total_steps": 14,
-   "accepted_steps": 4,
-   "next_step": "S169"
+   "accepted_steps": 5,
+   "next_step": "S170"
   },
   {
    "id": "EQM-P13",

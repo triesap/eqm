@@ -103,6 +103,30 @@ pub struct ReleaseGateInput {
     pub empty_scope_authorized: bool,
 }
 
+/// Release-gate inputs supplied by a caller that independently verified the
+/// subject and assessed the exact current evaluation context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedReleaseGateInput<'a> {
+    /// Independently expected immutable release subject.
+    pub expected_subject: &'a ReleaseSubject,
+    /// Actual subject recovered from the verified release record, if available.
+    pub verified_subject: Option<&'a ReleaseSubject>,
+    /// Independent assessment of the exact current context. Only `Match` admits it.
+    pub current_acceptance: ReleaseCheck,
+    /// Independent required exposure comparisons.
+    pub exposure: &'a [ReleaseCheck],
+    /// Complete target conformance.
+    pub conformance: Option<TargetConformance>,
+    /// All required release facet statuses.
+    pub release_facets: &'a [FacetStatus],
+    /// Independently verified effective trust.
+    pub effective_trust: Option<TrustLevel>,
+    /// Visible waivers contributing to conditional state.
+    pub waivers: &'a BTreeSet<WaiverId>,
+    /// Explicit protected permission for an otherwise empty required release scope.
+    pub empty_scope_authorized: bool,
+}
+
 /// Closed exact release gate result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReleaseGateStatus {
@@ -119,6 +143,30 @@ pub enum ReleaseGateStatus {
 /// Evaluates one exact release gate with a default `signed_ci` trust floor.
 #[must_use]
 pub fn evaluate_release_gate(input: &ReleaseGateInput) -> ReleaseGateStatus {
+    evaluate_verified_release_gate(&VerifiedReleaseGateInput {
+        expected_subject: &input.expected_subject,
+        verified_subject: input
+            .observed_subject
+            .as_ref()
+            .filter(|_| input.release_record_verified),
+        current_acceptance: if input.observed_context == Some(input.expected_context) {
+            ReleaseCheck::Match
+        } else {
+            ReleaseCheck::Unknown
+        },
+        exposure: &input.exposure,
+        conformance: input.conformance,
+        release_facets: &input.release_facets,
+        effective_trust: input.effective_trust,
+        waivers: &input.waivers,
+        empty_scope_authorized: input.empty_scope_authorized,
+    })
+}
+
+/// Evaluates a release gate at the `signed_ci` trust floor using the caller's
+/// checked subject and current assessment. This pure operation performs no verification.
+#[must_use]
+pub fn evaluate_verified_release_gate(input: &VerifiedReleaseGateInput<'_>) -> ReleaseGateStatus {
     // An empty required release scope is not a vacuous pass: without explicit
     // protected permission it is non-authorizing rather than authorized by
     // absence of obligations.
@@ -126,9 +174,8 @@ pub fn evaluate_release_gate(input: &ReleaseGateInput) -> ReleaseGateStatus {
     {
         return ReleaseGateStatus::Unknown;
     }
-    if !input.release_record_verified
-        || input.observed_subject.as_ref() != Some(&input.expected_subject)
-        || input.observed_context != Some(input.expected_context)
+    if input.verified_subject != Some(input.expected_subject)
+        || input.current_acceptance != ReleaseCheck::Match
         || input.conformance.is_none()
         || input.effective_trust != Some(TrustLevel::SignedCi)
         || input.exposure.contains(&ReleaseCheck::Unknown)
@@ -330,6 +377,62 @@ mod tests {
 
         for (input, expected) in cases {
             assert_eq!(evaluate_release_gate(&input), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verified_gate_requires_the_actual_subject_and_current_match() -> Result<(), Box<dyn Error>> {
+        let legacy = base()?;
+        let mut other_subject = legacy.expected_subject.clone();
+        other_subject.build_number = BuildNumber::new("43")?;
+        let input = VerifiedReleaseGateInput {
+            expected_subject: &legacy.expected_subject,
+            verified_subject: legacy.observed_subject.as_ref(),
+            current_acceptance: ReleaseCheck::Match,
+            exposure: &legacy.exposure,
+            conformance: legacy.conformance,
+            release_facets: &legacy.release_facets,
+            effective_trust: legacy.effective_trust,
+            waivers: &legacy.waivers,
+            empty_scope_authorized: legacy.empty_scope_authorized,
+        };
+        assert_eq!(
+            evaluate_verified_release_gate(&input),
+            ReleaseGateStatus::Pass
+        );
+        for verified_subject in [None, Some(&other_subject)] {
+            assert_eq!(
+                evaluate_verified_release_gate(&VerifiedReleaseGateInput {
+                    verified_subject,
+                    ..input
+                }),
+                ReleaseGateStatus::Unknown
+            );
+        }
+        let mismatch = [ReleaseCheck::Mismatch];
+        let exposure_mismatch = VerifiedReleaseGateInput {
+            exposure: &mismatch,
+            ..input
+        };
+        assert_eq!(
+            evaluate_verified_release_gate(&exposure_mismatch),
+            ReleaseGateStatus::Fail
+        );
+        for current_acceptance in [
+            ReleaseCheck::Unknown,
+            ReleaseCheck::Mismatch,
+            ReleaseCheck::Waived,
+        ] {
+            for other_inputs in [input, exposure_mismatch] {
+                assert_eq!(
+                    evaluate_verified_release_gate(&VerifiedReleaseGateInput {
+                        current_acceptance,
+                        ..other_inputs
+                    }),
+                    ReleaseGateStatus::Unknown
+                );
+            }
         }
         Ok(())
     }

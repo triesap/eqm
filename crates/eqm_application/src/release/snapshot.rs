@@ -2,6 +2,7 @@
 
 use super::PreparedReleaseCandidate;
 use super::exposure::{ReleaseExposureReason, runtime_time};
+use super::lifecycle::candidate_subject;
 use crate::evaluation::{
     AdmittedFacetRequest, FrozenVerificationReports, evaluate_decision_snapshot,
     prepare_frozen_release_participant_inputs,
@@ -17,9 +18,9 @@ use eqm_domain::{
 };
 use eqm_engine::{
     CompleteCoverageExpectation, CompleteParticipantConformance, EvaluationMode, ObligationKey,
-    ScopeSubject, VerificationBinding, VerificationObject, VerificationStatus,
+    ReleaseSubject, ScopeSubject, VerificationBinding, VerificationObject, VerificationStatus,
 };
-use eqm_protocol::{RuntimeFactsDto, RuntimeFactsV2Dto};
+use eqm_protocol::{ReleaseRecordDto, RuntimeFactsDto, RuntimeFactsV2Dto};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::PathBuf;
@@ -40,6 +41,8 @@ pub struct ReleaseSnapshot {
     repository_root: PathBuf,
     evaluator: Sha256Digest,
     conformance: CompleteParticipantConformance,
+    expected_release: ReleaseSubject,
+    observed_release: Option<ReleaseSubject>,
     runtime: Result<RuntimeFactsDto, ReleaseExposureReason>,
     record_trust: Option<TrustLevel>,
     runtime_trust: Option<TrustLevel>,
@@ -129,6 +132,14 @@ impl ReleaseSnapshot {
         &self.conformance
     }
 
+    pub(super) const fn expected_release(&self) -> &ReleaseSubject {
+        &self.expected_release
+    }
+
+    pub(super) const fn observed_release(&self) -> Option<&ReleaseSubject> {
+        self.observed_release.as_ref()
+    }
+
     /// Returns the independently checked current runtime observation.
     #[must_use]
     pub const fn runtime(&self) -> Option<&RuntimeFactsDto> {
@@ -207,6 +218,12 @@ impl PreparedReleaseCandidate<'_> {
         let evaluator = capture
             .evaluator
             .ok_or("protected release evaluator required")?;
+        let Some(expectation) = evaluator.release_expectation() else {
+            return Ok(None);
+        };
+        if expectation.record.record_digest() != self.record.record_digest() {
+            return Ok(None);
+        }
         let trust = evaluator.trust_configuration();
         let Some(store) = self.workspace.evidence_store()? else {
             return Ok(None);
@@ -223,15 +240,25 @@ impl PreparedReleaseCandidate<'_> {
             ) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let (provenance, subject) = self.source_subject()?;
+        let (provenance, observed_subject) = self.source_subject()?;
+        let subject = match candidate_subject(
+            expectation.record.target(),
+            expectation.subject_manifest.as_digest(),
+            &frozen,
+        ) {
+            Ok(subject) if observed_subject == subject => subject,
+            _ => return Ok(None),
+        };
         let release_raw = RawObjectDigest::hash_content(&self.original);
-        if !frozen
+        let Some(original) = frozen
             .supporting()
             .iter()
-            .any(|original| original.digest() == release_raw)
-            || self.record.released_at() > now
-            || !frozen.matches_subjects(&subject, None)
-        {
+            .find(|original| original.digest() == release_raw)
+        else {
+            return Ok(None);
+        };
+        let (_, observed_record) = ReleaseRecordDto::decode(original.bytes())?;
+        if observed_record.released_at() > now {
             return Ok(None);
         }
         let mut runtime_inputs = supporting.iter().filter_map(|input| match &input.expected {
@@ -282,10 +309,12 @@ impl PreparedReleaseCandidate<'_> {
             VerifiedReleaseInputs::new(participants, self.record.target(), &subject, reports)?;
         let record_trust = verified
             .trust(
-                VerificationObject::Release(self.record.record_digest()),
-                &self.original,
+                VerificationObject::Release(observed_record.record_digest()),
+                original.bytes(),
             )
-            .map(|trust| trust.min(self.record.claimed_trust()));
+            .map(|trust| trust.min(observed_record.claimed_trust()));
+        let observed_release = (record_trust == Some(TrustLevel::SignedCi))
+            .then(|| ReleaseSubject::from(&observed_record));
         let mut runtime_trust = None;
         let runtime = if let Some((raw, digest, format)) = runtime_input
             && let Some(original) = frozen
@@ -349,6 +378,12 @@ impl PreparedReleaseCandidate<'_> {
                             })
                     })
             });
+        let all_required_current = frozen
+            .required_verification()
+            .iter()
+            .filter(|(key, _)| key.subject.participates(self.record.target()))
+            .flat_map(|(_, bindings)| bindings)
+            .all(|binding| verified.current.contains(binding));
         let evidence: BTreeSet<_> = frozen
             .evidence()
             .iter()
@@ -365,10 +400,12 @@ impl PreparedReleaseCandidate<'_> {
             repository_root: self.workspace.repository_root().to_owned(),
             evaluator: evaluator.digest(),
             conformance: participants.clone(),
+            expected_release: ReleaseSubject::from(&expectation.record),
+            observed_release,
             runtime,
             record_trust,
             runtime_trust,
-            effective_trust,
+            effective_trust: effective_trust.filter(|_| all_required_current),
             current_source,
             evidence_set,
             decision_digest: decision.digest(),

@@ -21,7 +21,8 @@ mod replay;
 ))]
 pub use acceptance::{
     CurrentAcceptanceReason, CurrentAcceptanceStatus, CurrentDecisionAcceptance,
-    CurrentReleaseCriteria, evaluate_current_decision_acceptance,
+    CurrentReleaseCriteria, CurrentReleaseVerification, evaluate_current_decision_acceptance,
+    evaluate_current_release_phase_acceptance,
 };
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),

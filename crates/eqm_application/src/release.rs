@@ -9,6 +9,11 @@ mod exposure;
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
+mod gate;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 mod lifecycle;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
@@ -22,6 +27,11 @@ mod snapshot;
 pub use exposure::{
     ReleaseExposure, ReleaseExposureCoordinate, ReleaseExposureFinding, ReleaseExposureReason,
 };
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use gate::ReleaseGateAssessment;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")

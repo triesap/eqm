@@ -454,7 +454,7 @@ pub(crate) fn checked_frozen_phase_candidate(
     candidate_subject(target, phase.candidate_manifest_digest(), frozen)
 }
 
-fn candidate_subject(
+pub(super) fn candidate_subject(
     target: &TargetId,
     expected: Sha256Digest,
     frozen: &FrozenEvaluationInputs,

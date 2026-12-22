@@ -109,6 +109,24 @@ Explicit local archival uses the existing exact-original retention boundary.
 Historical replay checks the phase against the protected frozen inputs before
 reproducing the decision.
 
+S169 requires the operator's protected legacy release configuration to name
+the exact release record and candidate manifest. The evaluator receipt binds
+both expectations. The application derives the expected primary subject from
+the pinned manifest and the observed release tuple from independently
+verified retained bytes. It checks that the current source, runtime, selected
+profiles, evaluation instant, and mandatory verification receipts belong to
+that evaluation. Release and matrix adapters project the same application gate
+and retain the v1 command and response shapes.
+
+Archived legacy release acceptance also requires the current independently
+pinned record and manifest. The release and runtime proofs must match
+the originals and receipts selected by the evaluated decision.
+Phase acceptance checks a freshly pinned evaluation against the
+archived stable dependencies and mandatory verification. The comparison
+preserves grouped subjects and roles while rebasing the current verification
+binding to the historical instant and obligation identity. Historical replay
+continues to use the archived bytes.
+
 An independently selected existing v1 release original supplies the recorded
 promotion witness in this use case. Its target, source, build, artifact and
 approved channel must match the checked occurrence. The protected manifest pins

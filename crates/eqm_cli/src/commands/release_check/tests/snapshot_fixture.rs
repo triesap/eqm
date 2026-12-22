@@ -10,8 +10,8 @@ use eqm_application::release::{
 };
 use eqm_application::session::PreparedSession;
 use eqm_application::storage::sqlite::{
-    FreezeEvaluationRequest, FrozenSupportingInput, FrozenVerificationInput, ReadOnlyEvidenceIndex,
-    StoreEvidenceIndex, SupportingRecordExpectation,
+    ArchivedDecision, FreezeEvaluationRequest, FrozenSupportingInput, FrozenVerificationInput,
+    ReadOnlyEvidenceIndex, StoreEvidenceIndex, SupportingRecordExpectation,
 };
 use eqm_application::storage::{
     StoreLocation, StoreRoots, initialize_store_roots, install_staged_evidence_object,
@@ -107,8 +107,8 @@ impl SnapshotFixture {
         prepared: &PreparedObligations<'_>,
         identities: &PreparedObligationIdentities,
         verifier: &FixtureVerifier,
+        evidence_at: UtcInstant,
     ) -> Result<Self, Box<dyn Error>> {
-        let evidence_at = seed.now;
         Self::seed_phase(
             seed,
             prepared,
@@ -260,6 +260,16 @@ impl SnapshotFixture {
 
     pub(super) fn manifest_digest(&self) -> eqm_domain::SubjectManifestDigest {
         self.subject_manifest.1
+    }
+
+    pub(super) fn retained_release_expectation(
+        &self,
+    ) -> Result<eqm_application::authority::ProtectedReleaseExpectation, Box<dyn Error>> {
+        let (_, record) = eqm_protocol::ReleaseRecordDto::decode(&self.release_bytes)?;
+        Ok(eqm_application::authority::ProtectedReleaseExpectation {
+            record,
+            subject_manifest: self.manifest_digest(),
+        })
     }
 
     pub(super) fn subjects(&self) -> FrozenSupportingInput<'_> {
@@ -601,7 +611,7 @@ impl SnapshotFixture {
         verifier: &FixtureVerifier,
         supporting: &[FrozenSupportingInput<'_>],
         decision: &ReleasePhaseDecision,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<ArchivedDecision, Box<dyn Error>> {
         let store = initialize_store_roots(StoreLocation::Development {
             repository: session.repository_root(),
         })?;
@@ -670,7 +680,7 @@ impl SnapshotFixture {
             },
         )?
         .ok_or("phase replay fixture evaluator")?;
-        Ok(())
+        Ok(opened)
     }
 
     pub(super) fn evaluate(
@@ -851,6 +861,14 @@ fn subject_manifest(
         },
     )])?;
     Ok((bytes, context))
+}
+
+pub(super) fn subject_manifest_digest(
+    subject: &EvidenceSubject,
+    configuration: TargetConfigurationDigest,
+) -> Result<eqm_domain::SubjectManifestDigest, Box<dyn Error>> {
+    let (bytes, _) = subject_manifest(subject, configuration)?;
+    Ok(CheckedSubjectManifestV2::from_bytes(&bytes)?.digest())
 }
 
 fn selected_profiles(
