@@ -18,6 +18,9 @@ use eqm_application::storage::{
     },
     stage_evidence_object,
 };
+use eqm_application::trust::decision_signing::{
+    AttestationSigningAuthority, DecisionSigner, DecisionSigningError, sign_stored_decision,
+};
 use eqm_application::{
     AdmittedFacetRequest, AdmittedParticipantConformance, AdmittedParticipantError,
     CompleteEvidenceDelivery, EvidenceVerifier, PreparedObligationIdentities, PreparedObligations,
@@ -26,7 +29,8 @@ use eqm_application::{
     evaluate_frozen_participant_conformance,
 };
 use eqm_domain::{
-    DurationMillis, OccurrenceId, Sha256Digest, TargetConfigurationDigest, TrustConfigurationDigest,
+    DurationMillis, OccurrenceId, SelectorText, Sha256Digest, TargetConfigurationDigest,
+    TrustConfigurationDigest,
 };
 use eqm_engine::{
     CampaignPolicy, CompleteCoverageExpectation, ConformanceError, FacetStatus,
@@ -40,6 +44,10 @@ use eqm_protocol::{
     MAX_DECISION_CURSOR_BYTES, MAX_REPORT_JSON_BYTES, MIN_DECISION_PAGE_BYTES,
     SUBJECT_MANIFEST_SCHEMA_V2, SubjectMatchMode, WireUint,
 };
+use eqm_runner::CancellationToken;
+use sigstore_verify::crypto::{KeyPair, VerificationKey};
+use sigstore_verify::types::{DsseEnvelope, SignatureBytes};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::Write;
@@ -459,8 +467,183 @@ pub(super) fn capture_subject_bytes(
     }))?)
 }
 
+struct FixtureSigner {
+    id: SelectorText,
+    key: KeyPair,
+    offline: bool,
+    calls: Cell<usize>,
+}
+
+impl FixtureSigner {
+    fn new(offline: bool) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            id: SelectorText::new("fixture-local")?,
+            key: KeyPair::generate_ecdsa_p256()?,
+            offline,
+            calls: Cell::new(0),
+        })
+    }
+
+    fn sign_and_verify(
+        &self,
+        session: &eqm_application::PreparedSession,
+        digest: Sha256Digest,
+        expected: &eqm_protocol::InTotoStatementV2Dto,
+    ) -> Result<DsseEnvelope, Box<dyn Error>> {
+        let key = self.key.public_key_der()?;
+        let authority = AttestationSigningAuthority::new(
+            self.id.clone(),
+            digest,
+            VerificationKey::from_spki(&key)?,
+            self,
+        );
+        assert!(authority.supports_offline());
+        let before = self.calls.get();
+        let wire = sign_stored_decision(
+            session,
+            digest,
+            &self.id,
+            true,
+            &CancellationToken::default(),
+            &authority,
+        )?;
+        let envelope: DsseEnvelope = serde_json::from_value(serde_json::to_value(wire)?)?;
+        assert_eq!(
+            envelope.payload.as_bytes(),
+            eqm_protocol::canonical_member_bytes(expected)?
+        );
+        VerificationKey::from_spki(&key)?.verify(envelope.pae(), &envelope.signature.sig)?;
+        assert_eq!(self.calls.get(), before + 1);
+        Ok(envelope)
+    }
+}
+
+impl DecisionSigner for FixtureSigner {
+    fn identifier(&self) -> &SelectorText {
+        &self.id
+    }
+
+    fn supports_offline(&self) -> bool {
+        self.offline
+    }
+
+    fn sign(&self, bytes: &[u8]) -> Result<SignatureBytes, Box<dyn Error>> {
+        self.calls.set(self.calls.get() + 1);
+        Ok(self.key.sign(bytes)?)
+    }
+}
+
+fn check_stored_signing(
+    session: &eqm_application::PreparedSession,
+    archived: eqm_application::storage::sqlite::DecisionArchiveReference,
+    absent: Sha256Digest,
+    expected: &eqm_protocol::InTotoStatementV2Dto,
+    unknown: &eqm_protocol::InTotoStatementV2Dto,
+) -> Result<(), Box<dyn Error>> {
+    let signer = FixtureSigner::new(true)?;
+    let key = signer.key.public_key_der()?;
+    let digest = archived.decision();
+    let pin = || VerificationKey::from_spki(&key);
+    let authority = AttestationSigningAuthority::new(signer.id.clone(), digest, pin()?, &signer);
+    let missing = AttestationSigningAuthority::new(signer.id.clone(), absent, pin()?, &signer);
+    let cancellation = CancellationToken::default();
+    let cancelled = CancellationToken::default();
+    cancelled.cancel();
+    assert!(authority.authorizes(&signer.id, digest));
+    assert!(matches!(
+        sign_stored_decision(session, digest, &signer.id, true, &cancelled, &authority),
+        Err(DecisionSigningError::Cancelled)
+    ));
+    assert!(matches!(
+        sign_stored_decision(session, absent, &signer.id, true, &cancelled, &missing),
+        Err(DecisionSigningError::Cancelled)
+    ));
+    assert_eq!(signer.calls.get(), 0);
+    let other_signer = SelectorText::new("fixture-other")?;
+    let wrong_provider =
+        AttestationSigningAuthority::new(other_signer.clone(), digest, pin()?, &signer);
+    assert!(matches!(
+        sign_stored_decision(
+            session,
+            digest,
+            &other_signer,
+            false,
+            &cancellation,
+            &authority
+        ),
+        Err(DecisionSigningError::SignerMismatch)
+    ));
+    assert!(matches!(
+        sign_stored_decision(
+            session,
+            digest,
+            &other_signer,
+            false,
+            &cancellation,
+            &wrong_provider
+        ),
+        Err(DecisionSigningError::SignerMismatch)
+    ));
+    assert!(matches!(
+        sign_stored_decision(
+            session,
+            absent,
+            &signer.id,
+            false,
+            &cancellation,
+            &authority
+        ),
+        Err(DecisionSigningError::DecisionMismatch)
+    ));
+    assert!(matches!(
+        sign_stored_decision(session, absent, &signer.id, false, &cancellation, &missing),
+        Err(DecisionSigningError::MissingArchive)
+    ));
+    assert_eq!(signer.calls.get(), 0);
+
+    let no_offline = FixtureSigner::new(false)?;
+    let online_authority = AttestationSigningAuthority::new(
+        no_offline.id.clone(),
+        digest,
+        VerificationKey::from_spki(&no_offline.key.public_key_der()?)?,
+        &no_offline,
+    );
+    assert!(!online_authority.supports_offline());
+    assert!(matches!(
+        sign_stored_decision(
+            session,
+            digest,
+            &no_offline.id,
+            true,
+            &cancellation,
+            &online_authority
+        ),
+        Err(DecisionSigningError::OfflineUnsupported)
+    ));
+    assert_eq!(no_offline.calls.get(), 0);
+
+    let original = session
+        .repository_root()
+        .join(".eqm/store/objects")
+        .join(archived.decision_original().to_string());
+    let held = original.with_file_name("fixture-held-decision-original");
+    std::fs::rename(&original, &held)?;
+    let unavailable =
+        sign_stored_decision(session, digest, &signer.id, true, &cancellation, &authority);
+    std::fs::rename(&held, &original)?;
+    assert!(matches!(
+        unavailable,
+        Err(DecisionSigningError::Attestation(_))
+    ));
+    assert_eq!(signer.calls.get(), 0);
+
+    signer.sign_and_verify(session, digest, expected)?;
+    signer.sign_and_verify(session, unknown.predicate.decision.parse()?, unknown)?;
+    Ok(())
+}
+
 pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
+    let directory = super::example()?;
     let repository = directory.path().canonicalize()?;
     let store = initialize_store_roots(StoreLocation::Development {
         repository: &repository,
@@ -724,6 +907,29 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
                     .iter()
                     .any(|item| item.state == eqm_protocol::DecisionFacetStateV2::Waived)
             );
+        } else if fixture.expected_status == FacetStatus::Failed {
+            let archived = writer.archive_decision(snapshot.digest(), &snapshot)?;
+            drop(writer);
+            let session = super::session_for(&repository)?;
+            let signer = FixtureSigner::new(true)?;
+            let envelope = signer.sign_and_verify(&session, archived.decision(), &statement)?;
+            let signed =
+                eqm_protocol::InTotoStatementV2Dto::from_json(envelope.payload.as_bytes())?;
+            assert!(signed.predicate.facet_outcomes.contains(
+                &eqm_protocol::AttestationFacetOutcomeV2Dto {
+                    obligation: obligation.to_string(),
+                    status: eqm_protocol::DecisionFacetStateV2::Failed,
+                },
+            ));
+            assert!(signed.predicate.waivers.is_empty());
+            let body: serde_json::Value = serde_json::from_slice(envelope.payload.as_bytes())?;
+            for field in [
+                "release_approval",
+                "release_authorization",
+                "release_status",
+            ] {
+                assert!(body["predicate"].get(field).is_none());
+            }
         }
         return Ok(());
     }
@@ -1756,6 +1962,31 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     assert_eq!(archived_inputs["inputs"], record["inputs"]);
     let live_statement = attest_snapshot(&original_snapshot)?;
     assert_eq!(attest_archive(&opened)?, live_statement);
+    let unknown_reference = substitution_archives
+        .first()
+        .ok_or("saved substitution outcome")?
+        .1;
+    let unknown_archive = reader
+        .read_decision_archive(unknown_reference.decision(), budget)?
+        .ok_or("archived unknown decision")?;
+    let unknown_statement = attest_archive(&unknown_archive)?;
+    assert!(
+        unknown_statement
+            .predicate
+            .facet_outcomes
+            .iter()
+            .any(|outcome| {
+                outcome.obligation == obligation.to_string()
+                    && outcome.status == eqm_protocol::DecisionFacetStateV2::Unknown
+            })
+    );
+    check_stored_signing(
+        &super::session_for(&repository)?,
+        archived,
+        retry_snapshot.digest(),
+        &live_statement,
+        &unknown_statement,
+    )?;
     let saved_targets = record["outcome"]["targets"]
         .as_array()
         .ok_or("saved target outcomes")?;

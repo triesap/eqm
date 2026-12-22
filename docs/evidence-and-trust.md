@@ -96,3 +96,10 @@ release authorization.
 The evidence-only form continues to emit the v1 predicate for a common exact
 subject. It evaluates no waivers. Verdicts without independent verification
 remain Unknown.
+
+An operator-configured signer can sign an exact archived decision selected
+with `--decision` and `--signer`. The signed result contains a DSSE envelope
+whose payload is the canonical v2 statement. The signer and decision must
+match the independent approval, and EQM checks the signature against the
+approved public key. A signature preserves the recorded result, including
+failure and unknown outcomes. Release authorization uses its separate gate.

@@ -95,40 +95,15 @@
       ],
       "type": "object"
     },
-    "AttestResultDto": {
-      "additionalProperties": false,
-      "properties": {
-        "kind": {
-          "$ref": "#/$defs/CommandIdentity"
+    "AttestReportShape": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UnsignedAttestShape"
         },
-        "signed": {
-          "type": "boolean"
-        },
-        "signer": {
-          "allOf": [
-            {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            {
-              "not": {
-                "type": "null"
-              }
-            }
-          ]
-        },
-        "statement": {
-          "$ref": "#/$defs/EmbeddedAttestationStatement"
+        {
+          "$ref": "#/$defs/SignedAttestShape"
         }
-      },
-      "required": [
-        "kind",
-        "statement",
-        "signed"
-      ],
-      "type": "object"
+      ]
     },
     "AttestationFacetOutcomeV2Dto": {
       "additionalProperties": false,
@@ -4368,6 +4343,76 @@
       ],
       "type": "object"
     },
+    "SignedAttestShape": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/CommandIdentity"
+        },
+        "signed": {
+          "const": true,
+          "type": "boolean"
+        },
+        "signer": {
+          "maxLength": 512,
+          "minLength": 1,
+          "type": "string"
+        },
+        "statement": {
+          "additionalProperties": false,
+          "properties": {
+            "payload": {
+              "maxLength": 8388608,
+              "minLength": 4,
+              "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+              "type": "string"
+            },
+            "payloadType": {
+              "const": "application/vnd.in-toto+json",
+              "type": "string"
+            },
+            "signatures": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "keyid": {
+                    "maxLength": 512,
+                    "type": "string"
+                  },
+                  "sig": {
+                    "maxLength": 16384,
+                    "minLength": 4,
+                    "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "keyid",
+                  "sig"
+                ],
+                "type": "object"
+              },
+              "maxItems": 1,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "payloadType",
+            "payload",
+            "signatures"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "kind",
+        "statement",
+        "signed",
+        "signer"
+      ],
+      "type": "object"
+    },
     "SourceLocationDto": {
       "additionalProperties": false,
       "description": "One source span in CLI protocol output.",
@@ -4419,6 +4464,27 @@
       },
       "required": [
         "sha256"
+      ],
+      "type": "object"
+    },
+    "UnsignedAttestShape": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/CommandIdentity"
+        },
+        "signed": {
+          "const": false,
+          "type": "boolean"
+        },
+        "statement": {
+          "$ref": "#/$defs/EmbeddedAttestationStatement"
+        }
+      },
+      "required": [
+        "kind",
+        "statement",
+        "signed"
       ],
       "type": "object"
     },
@@ -4773,7 +4839,7 @@
                 {
                   "anyOf": [
                     {
-                      "$ref": "#/$defs/AttestResultDto"
+                      "$ref": "#/$defs/AttestReportShape"
                     },
                     {
                       "type": "null"

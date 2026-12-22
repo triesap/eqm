@@ -34,6 +34,7 @@ rustix.workspace = true
 [dev-dependencies]
 # Existing pinned local-only Draft 2020-12 validator for actual query outputs.
 jsonschema.workspace = true
+sigstore-verify.workspace = true
 
 [lints]
 workspace = true

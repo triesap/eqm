@@ -45,6 +45,44 @@ pub fn execute_cancellable(
     start: &Path,
     cancellation: &CancellationToken,
 ) -> Result<CommandExecution, Box<dyn Error>> {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        execute_cancellable_with_signer(parsed, start, cancellation, None)
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        execute_dispatch(parsed, start, cancellation, attest::execute)
+    }
+}
+
+/// Executes a parsed command with an explicitly supplied attestation capability.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) fn execute_cancellable_with_signer(
+    parsed: ParsedCli,
+    start: &Path,
+    cancellation: &CancellationToken,
+    authority: Option<&eqm_application::trust::decision_signing::AttestationSigningAuthority<'_>>,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    execute_dispatch(parsed, start, cancellation, |parsed, start| {
+        attest::execute_with_signer(parsed, start, cancellation, authority)
+    })
+}
+
+fn execute_dispatch(
+    parsed: ParsedCli,
+    start: &Path,
+    cancellation: &CancellationToken,
+    attest_command: impl FnOnce(ParsedCli, &Path) -> Result<CommandExecution, Box<dyn Error>>,
+) -> Result<CommandExecution, Box<dyn Error>> {
     crate::cli::validate_format(parsed.command.name, parsed.global.format)?;
     match parsed.command.name {
         CommandName::Init => init_new::init(parsed, start),
@@ -62,7 +100,7 @@ pub fn execute_cancellable(
         CommandName::Discover => discover::execute_cancellable(parsed, start, cancellation),
         CommandName::Reconcile => reconcile::execute(parsed, start),
         CommandName::Verify => verify::execute_cancellable(parsed, start, cancellation),
-        CommandName::Attest => attest::execute(parsed, start),
+        CommandName::Attest => attest_command(parsed, start),
         CommandName::ReleaseCheck => release_check::execute(parsed, start),
         CommandName::Explain => explain::execute_workspace(parsed, start),
         CommandName::Doctor => doctor::execute(parsed, start),

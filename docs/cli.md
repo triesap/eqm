@@ -216,6 +216,11 @@ an unsigned in-toto statement for an exact decision retained in the
 workspace's archive. The digest includes its `sha256:` prefix. Selection
 of a recorded decision excludes evidence paths and evaluation overrides.
 Standalone `attest` refuses `--signer` while signer authority is unavailable.
+An operator-configured host can admit `--signer ID` with the approved
+`--decision DIGEST`. The default output delivers the DSSE envelope directly.
+With `--format json`, the command result identifies the signer and includes
+the envelope in `result.statement`. With `--offline`, the selected provider
+must support signing without a network connection.
 
 ## Output and exit behavior
 

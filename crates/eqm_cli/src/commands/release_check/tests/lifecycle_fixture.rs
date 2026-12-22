@@ -218,6 +218,7 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
         readiness.decision(),
     )?;
     assert_archived_attestation(&ready_session, &ready_archive)?;
+    assert_signed_archive(&ready_session, &ready_archive)?;
 
     let [receipt, runtime] = template
         .supporting(SnapshotPhase::Legacy)
@@ -382,6 +383,248 @@ fn assert_archived_attestation(
     );
     assert_eq!(statement, &serde_json::to_value(expected)?);
     Ok(report)
+}
+
+fn assert_signed_archive(
+    session: &PreparedSession,
+    archive: &ArchivedDecision,
+) -> Result<(), Box<dyn Error>> {
+    use eqm_application::trust::decision_signing::{
+        AttestationSigningAuthority, DecisionSigner, DecisionSigningError,
+    };
+    use eqm_domain::SelectorText;
+    use sigstore_verify::{
+        crypto::{KeyPair, VerificationKey},
+        types::{DsseEnvelope, SignatureBytes},
+    };
+    use std::cell::Cell;
+
+    struct FixtureSigner<'a> {
+        id: &'a SelectorText,
+        key: &'a KeyPair,
+        offline: bool,
+        calls: Cell<usize>,
+    }
+
+    impl DecisionSigner for FixtureSigner<'_> {
+        fn identifier(&self) -> &SelectorText {
+            self.id
+        }
+
+        fn supports_offline(&self) -> bool {
+            self.offline
+        }
+
+        fn sign(&self, bytes: &[u8]) -> Result<SignatureBytes, Box<dyn Error>> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(self.key.sign(bytes)?)
+        }
+    }
+
+    let cancellation = eqm_runner::CancellationToken::default();
+    let decision = archive.reference().decision();
+    let signer = SelectorText::new("fixture-local")?;
+    let key = KeyPair::generate_ecdsa_p256()?;
+    let public_key = key.public_key_der()?;
+    let local = FixtureSigner {
+        id: &signer,
+        key: &key,
+        offline: true,
+        calls: Cell::new(0),
+    };
+    let network = FixtureSigner {
+        id: &signer,
+        key: &key,
+        offline: false,
+        calls: Cell::new(0),
+    };
+    let authority = AttestationSigningAuthority::new(
+        signer.clone(),
+        decision,
+        VerificationKey::from_spki(&public_key)?,
+        &local,
+    );
+    let online_only = AttestationSigningAuthority::new(
+        signer.clone(),
+        decision,
+        VerificationKey::from_spki(&public_key)?,
+        &network,
+    );
+    let execute = |parsed, root| {
+        crate::commands::execute_cancellable_with_signer(
+            parsed,
+            root,
+            &cancellation,
+            Some(&authority),
+        )
+    };
+    let selected = decision.to_string();
+    let invocation = |decision: &str, signer: &str| -> Result<_, Box<dyn Error>> {
+        let crate::cli::ParseOutcome::Run(parsed) = crate::cli::parse([
+            "attest",
+            "--decision",
+            decision,
+            "--signer",
+            signer,
+            "--offline",
+            "--format",
+            "json",
+        ])?
+        else {
+            return Err("unexpected help".into());
+        };
+        Ok(parsed)
+    };
+    let missing = tempfile::tempdir()?.path().join("missing");
+    let Err(error) = crate::commands::execute(invocation(&selected, signer.as_str())?, &missing)
+    else {
+        return Err("standalone signing obtained authority".into());
+    };
+    assert_eq!(
+        error.to_string(),
+        "no signer authority is configured for this workspace"
+    );
+
+    let different_decision = Sha256Digest::hash_content(b"different archived decision").to_string();
+    for parsed in [
+        invocation(&selected, "fixture-other")?,
+        invocation(&different_decision, signer.as_str())?,
+    ] {
+        let Err(error) = execute(parsed, &missing) else {
+            return Err("unapproved signing selection reached the workspace".into());
+        };
+        assert!(matches!(
+            error.downcast_ref::<AuthorityError>(),
+            Some(AuthorityError::Invalid)
+        ));
+    }
+    let crate::cli::ParseOutcome::Run(parsed) =
+        crate::cli::parse(["attest", "--signer", signer.as_str()])?
+    else {
+        return Err("unexpected help".into());
+    };
+    let Err(error) = execute(parsed, &missing) else {
+        return Err("signing without an exact decision was accepted".into());
+    };
+    assert_eq!(error.to_string(), "--signer requires --decision");
+
+    let Err(error) = crate::commands::execute_cancellable_with_signer(
+        invocation(&selected, signer.as_str())?,
+        session.repository_root(),
+        &cancellation,
+        Some(&online_only),
+    ) else {
+        return Err("offline signing used a provider without offline capability".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<DecisionSigningError>(),
+        Some(DecisionSigningError::OfflineUnsupported)
+    ));
+    assert_eq!(network.calls.get(), 0);
+    assert_eq!(local.calls.get(), 0);
+    let failure =
+        crate::failure::execution_failure(crate::cli::CommandName::Attest, error.as_ref());
+    assert_eq!(
+        failure.error.code,
+        eqm_protocol::CommandFailureCode::UnavailableCapability
+    );
+    assert_eq!(failure.error.exit_code, 7);
+
+    let cancelled = eqm_runner::CancellationToken::default();
+    cancelled.cancel();
+    let Err(error) = crate::commands::execute_cancellable_with_signer(
+        invocation(&selected, signer.as_str())?,
+        session.repository_root(),
+        &cancelled,
+        Some(&authority),
+    ) else {
+        return Err("pre-cancelled signing produced a result".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<DecisionSigningError>(),
+        Some(DecisionSigningError::Cancelled)
+    ));
+    let failure =
+        crate::failure::execution_failure(crate::cli::CommandName::Attest, error.as_ref());
+    assert_eq!(
+        failure.error.code,
+        eqm_protocol::CommandFailureCode::Cancelled
+    );
+    assert_eq!(failure.error.exit_code, 130);
+    assert_eq!(local.calls.get(), 0);
+
+    let execution = execute(
+        invocation(&selected, signer.as_str())?,
+        session.repository_root(),
+    )?;
+    assert_eq!(execution.exit_code, 0);
+    let report = execution.payload.json;
+    assert_eq!(
+        report["schema"],
+        eqm_protocol::COMMAND_RESULT_SCHEMA_V2.to_string()
+    );
+    assert_eq!(report["result"]["kind"], "attest");
+    assert_eq!(report["result"]["signed"], true);
+    assert_eq!(report["result"]["signer"], signer.as_str());
+    assert_eq!(report["context"]["offline"], true);
+    let validator = jsonschema::draft202012::new(&eqm_protocol::command_result_schema_v2()?)?;
+    assert!(
+        validator.is_valid(&report),
+        "signed command result did not match the public schema"
+    );
+    let envelope: eqm_protocol::DsseEnvelopeDto =
+        serde_json::from_value(report["result"]["statement"].clone())?;
+    assert_eq!(envelope.payload_type, eqm_protocol::DSSE_PAYLOAD_TYPE);
+    assert_eq!(envelope.signatures.len(), 1);
+    let expected = eqm_application::attestation::attest_archive(archive)?;
+    let expected = eqm_protocol::canonical_member_bytes(&expected)?;
+    let verified: DsseEnvelope = serde_json::from_value(serde_json::to_value(envelope)?)?;
+    let verification_key = VerificationKey::from_spki(&public_key)?;
+    let verify = |envelope: &DsseEnvelope| -> Result<(), Box<dyn Error>> {
+        assert_eq!(envelope.payload.as_bytes(), expected.as_slice());
+        assert_eq!(envelope.signature.keyid.as_str(), signer.as_str());
+        verification_key.verify(envelope.pae(), &envelope.signature.sig)?;
+        Ok(())
+    };
+    verify(&verified)?;
+    assert_eq!(local.calls.get(), 1);
+
+    let crate::cli::ParseOutcome::Run(parsed) = crate::cli::parse([
+        "attest",
+        "--decision",
+        selected.as_str(),
+        "--signer",
+        signer.as_str(),
+        "--offline",
+    ])?
+    else {
+        return Err("unexpected help".into());
+    };
+    let format = parsed.global.format;
+    assert_eq!(format, crate::cli::OutputFormat::Human);
+    let execution = execute(parsed, session.repository_root())?;
+    assert_eq!(execution.exit_code, 0);
+    let document = crate::renderer::render(&execution.payload, format)?;
+    let mut stdout = Vec::new();
+    crate::renderer::deliver(&document, None, &mut stdout)?;
+    let statement: Value = serde_json::from_slice(&stdout)?;
+    assert_eq!(statement, execution.payload.json["result"]["statement"]);
+    assert_eq!(
+        stdout.as_slice(),
+        format!("{}\n", serde_json::to_string(&statement)?).as_bytes()
+    );
+    let delivered: DsseEnvelope = serde_json::from_value(statement)?;
+    verify(&delivered)?;
+
+    let destination = tempfile::tempdir()?;
+    let path = destination.path().join("decision.dsse.json");
+    let output = crate::renderer::prepare_explicit_output(&path)?;
+    let mut unused_stdout = Vec::new();
+    crate::renderer::deliver(&document, Some(&output), &mut unused_stdout)?;
+    assert!(unused_stdout.is_empty());
+    assert_eq!(fs::read(path)?, stdout);
+    assert_eq!(local.calls.get(), 2);
+    Ok(())
 }
 
 fn verify_current_readiness(

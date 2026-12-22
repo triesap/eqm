@@ -53,6 +53,11 @@ Statement v1 envelope and the v2 command-result wrapper. The explicit
 `--decision` selection emits the v2 predicate. The existing evidence-only
 form retains the v1 predicate and its unsigned compatibility behavior.
 
+S171 adds the explicit signed result to the v2 command-result schema. A
+signed attestation carries a DSSE envelope with the canonical v2 statement
+as payload. Existing unsigned statements retain their established shapes
+and their original stored bytes.
+
 ## DEV-003 conformance clarification
 
 DEV-003 in the governing COMMIT_SEQUENCE.md closes reader version isolation,

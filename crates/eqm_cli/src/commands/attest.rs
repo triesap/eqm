@@ -5,6 +5,11 @@ use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
 use eqm_application::evaluation::local_acquisition_profiles;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+use eqm_application::trust::decision_signing::{AttestationSigningAuthority, sign_stored_decision};
 use eqm_domain::{RepoPath, Sha256Digest, ToolVersion, UtcInstant};
 use eqm_protocol::{
     AttestResultDto, AttestationPredicateDto, AttestationSubjectDto, CommandIdentity,
@@ -22,23 +27,71 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     if option(&parsed, "--signer").is_some() {
         return Err("no signer authority is configured for this workspace".into());
     }
-    if let Some(decision) = option(&parsed, "--decision") {
+    execute_unsigned(parsed, start)
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub(super) fn execute_with_signer(
+    parsed: ParsedCli,
+    start: &Path,
+    cancellation: &eqm_runner::CancellationToken,
+    authority: Option<&AttestationSigningAuthority<'_>>,
+) -> Result<CommandExecution, Box<dyn Error>> {
+    let Some(authority) = authority else {
+        return execute(parsed, start);
+    };
+    let Some(signer) = option(&parsed, "--signer") else {
+        return execute_unsigned(parsed, start);
+    };
+    let decision = selected_decision(&parsed)?
+        .ok_or_else(|| crate::cli::usage("--signer requires --decision"))?;
+    let signer = eqm_domain::SelectorText::new(signer)
+        .map_err(|_| crate::cli::usage("--signer requires a valid signer identity"))?;
+    if !authority.authorizes(&signer, decision) {
+        return Err(eqm_application::AuthorityError::Invalid.into());
+    }
+    let offline = parsed.global.offline;
+    let request = SessionRequest::new(parsed.global, parsed.command.name);
+    let session = prepare(&request, start)?;
+    let statement = sign_stored_decision(
+        &session,
+        decision,
+        &signer,
+        offline,
+        cancellation,
+        authority,
+    )?;
+    render_archive(&session, offline, statement, Some(signer.to_string()))
+}
+
+fn execute_unsigned(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
+    if let Some(decision) = selected_decision(&parsed)? {
+        return execute_archived(parsed, start, decision);
+    }
+    execute_legacy(parsed, start)
+}
+
+fn selected_decision(parsed: &ParsedCli) -> Result<Option<Sha256Digest>, ArchiveSelectionError> {
+    if let Some(decision) = option(parsed, "--decision") {
         if parsed.command.options.contains_key("--evidence") {
-            return Err(ArchiveSelectionError::Evidence.into());
+            return Err(ArchiveSelectionError::Evidence);
         }
         if parsed.global.policy.is_some()
             || !parsed.global.profiles.is_empty()
             || !parsed.global.scenarios.is_empty()
             || parsed.global.baseline.is_some()
         {
-            return Err(ArchiveSelectionError::Scope.into());
+            return Err(ArchiveSelectionError::Scope);
         }
-        let decision = decision
+        return decision
             .parse()
-            .map_err(|_| ArchiveSelectionError::Digest)?;
-        return execute_archived(parsed, start, decision);
+            .map(Some)
+            .map_err(|_| ArchiveSelectionError::Digest);
     }
-    execute_legacy(parsed, start)
+    Ok(None)
 }
 
 #[derive(Debug)]
@@ -73,20 +126,37 @@ fn execute_archived(
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let session = prepare(&request, start)?;
     let statement = eqm_application::attestation::attest_stored_decision(&session, decision)?;
+    render_archive(&session, offline, statement, None)
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn render_archive<S: serde::Serialize>(
+    session: &PreparedSession,
+    offline: bool,
+    statement: S,
+    signer: Option<String>,
+) -> Result<CommandExecution, Box<dyn Error>> {
     // The envelope describes this local read. The statement records the archived instant.
     let context = crate::session::inspection_context(offline, session.evaluation_time())?;
-    render(ReportEnvelope::new(
-        CommandIdentity::Attest,
-        Some(session.workspace_digest()),
-        context,
-        Some(AttestResultDto {
-            kind: CommandIdentity::Attest,
-            statement,
-            signed: false,
-            signer: None,
-        }),
-        Vec::new(),
-    )?)
+    let signed = signer.is_some();
+    render(
+        ReportEnvelope::new(
+            CommandIdentity::Attest,
+            Some(session.workspace_digest()),
+            context,
+            Some(AttestResultDto {
+                kind: CommandIdentity::Attest,
+                statement,
+                signed,
+                signer,
+            }),
+            Vec::new(),
+        )?,
+        signed,
+    )
 }
 
 #[cfg(not(any(
@@ -197,27 +267,39 @@ fn execute_legacy(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, B
         signed: false,
         signer: None,
     };
-    render(ReportEnvelope::new(
-        CommandIdentity::Attest,
-        Some(session.workspace_digest()),
-        context(offline)?,
-        Some(result),
-        evaluation::scope_diagnostics(scope.derivation())?
-            .iter()
-            .map(eqm_protocol::DiagnosticDto::from_domain)
-            .collect(),
-    )?)
+    render(
+        ReportEnvelope::new(
+            CommandIdentity::Attest,
+            Some(session.workspace_digest()),
+            context(offline)?,
+            Some(result),
+            evaluation::scope_diagnostics(scope.derivation())?
+                .iter()
+                .map(eqm_protocol::DiagnosticDto::from_domain)
+                .collect(),
+        )?,
+        false,
+    )
 }
 
 fn render<S: serde::Serialize>(
     envelope: ReportEnvelope<AttestResultDto<S>, (), ()>,
+    signed: bool,
 ) -> Result<CommandExecution, Box<dyn Error>> {
+    let json: serde_json::Value =
+        serde_json::from_slice(&envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?)?;
+    let human = if signed {
+        let statement = json
+            .pointer("/result/statement")
+            .ok_or("missing signed attestation statement")?;
+        serde_json::to_string(statement)?
+    } else {
+        "unsigned attestation emitted".to_owned()
+    };
     Ok(CommandExecution {
         payload: OutputPayload {
-            human: "unsigned attestation emitted".to_owned(),
-            json: serde_json::from_slice(
-                &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
-            )?,
+            human,
+            json,
             sarif: None,
             markdown: None,
         },
@@ -505,6 +587,23 @@ mod tests {
             return Err("unexpected help".into());
         };
         let error = execute(parsed, &missing).err().ok_or("signing accepted")?;
+        assert_eq!(
+            error.to_string(),
+            "no signer authority is configured for this workspace"
+        );
+        let ParseOutcome::Run(parsed) = parse([
+            "attest",
+            "--decision",
+            digest.as_str(),
+            "--signer",
+            "fixture",
+        ])?
+        else {
+            return Err("unexpected help".into());
+        };
+        let Err(error) = crate::commands::execute(parsed, &missing) else {
+            return Err("the standalone dispatcher accepted signing".into());
+        };
         assert_eq!(
             error.to_string(),
             "no signer authority is configured for this workspace"

@@ -5,6 +5,11 @@
 //! trust, and a stored receipt stays a claim until it is verified again.
 
 mod adapter;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub mod decision_signing;
 mod eligibility;
 mod inputs;
 #[cfg(any(

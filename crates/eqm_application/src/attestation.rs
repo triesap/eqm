@@ -102,6 +102,13 @@ pub fn attest_stored_decision(
     session: &PreparedSession,
     digest: Sha256Digest,
 ) -> Result<InTotoStatementV2Dto, DecisionAttestationError> {
+    attest_archive(&resolve_stored_decision(session, digest)?)
+}
+
+pub(crate) fn resolve_stored_decision(
+    session: &PreparedSession,
+    digest: Sha256Digest,
+) -> Result<ArchivedDecision, DecisionAttestationError> {
     use DecisionAttestationError::{Archive, Index, MissingDecision, Store};
     let store = session
         .evidence_store()
@@ -110,11 +117,10 @@ pub fn attest_stored_decision(
     let mut index = ReadOnlyEvidenceIndex::open(&store)
         .map_err(Index)?
         .ok_or(MissingDecision)?;
-    let archive = index
+    index
         .read_decision_archive(digest, ARCHIVE_READ_LIMIT)
         .map_err(Archive)?
-        .ok_or(MissingDecision)?;
-    attest_archive(&archive)
+        .ok_or(MissingDecision)
 }
 
 // Deserialize only the exact fields retained by the canonical decision that this

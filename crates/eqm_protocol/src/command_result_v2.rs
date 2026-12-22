@@ -3,14 +3,15 @@
 use crate::attestation_v2::EmbeddedAttestationStatement;
 use crate::v2::CanonicalInstant;
 use crate::{
-    ATTESTATION_SCHEMA, AffectedResultDto, AttestResultDto, COMMAND_RESULT_SCHEMA_V2,
-    CheckResultDto, CommandIdentity, ContextResultDto, DiffResultDto, DiscoverResultV2Dto,
-    DoctorResultDto, ExplainResultDto, FmtResultDto, INVENTORY_SCHEMA, InitResultDto, InventoryDto,
-    LocateResultDto, LockUpdateResultDto, MatrixResultDto, NewResultDto, ReconcileResultV2Dto,
-    ReleaseCheckResultDto, ReportEnvelope, ShowResultDto, VerifyResultDto, WireInt, WireUint,
-    bounded_unsigned_schema, canonical_member_bytes,
+    ATTESTATION_SCHEMA, AffectedResultDto, COMMAND_RESULT_SCHEMA_V2, CheckResultDto,
+    CommandIdentity, ContextResultDto, DSSE_PAYLOAD_TYPE, DiffResultDto, DiscoverResultV2Dto,
+    DoctorResultDto, DsseEnvelopeDto, ExplainResultDto, FmtResultDto, INVENTORY_SCHEMA,
+    InitResultDto, InventoryDto, LocateResultDto, LockUpdateResultDto, MAX_REPORT_JSON_BYTES,
+    MatrixResultDto, NewResultDto, ReconcileResultV2Dto, ReleaseCheckResultDto, ReportEnvelope,
+    ShowResultDto, VerifyResultDto, WireInt, WireUint, bounded_unsigned_schema,
+    canonical_member_bytes,
 };
-use schemars::{JsonSchema, Schema, SchemaGenerator, schema_for};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema, schema_for};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
@@ -28,10 +29,7 @@ fn report_schema<R: JsonSchema>() -> Result<Value, serde_json::Error> {
 // exact representation of their own schemas. The enclosing result is typed.
 const COMMAND_SCHEMAS: &[(&str, SchemaFactory)] = &[
     ("affected", report_schema::<AffectedResultDto>),
-    (
-        "attest",
-        report_schema::<AttestResultDto<EmbeddedAttestationStatement>>,
-    ),
+    ("attest", report_schema::<AttestReportShape>),
     ("check", report_schema::<CheckResultDto>),
     (
         "context",
@@ -65,6 +63,86 @@ const COMMAND_SCHEMAS: &[(&str, SchemaFactory)] = &[
         report_schema::<VerifyResultDto<BTreeSet<String>, BTreeSet<String>>>,
     ),
 ];
+
+// Only the public command-result v2 schema distinguishes signing state. The
+// generic result DTO and the legacy statement and DSSE types retain their
+// existing representations.
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code, reason = "Schema-only union for the public attest report")]
+enum AttestReportShape {
+    Unsigned(UnsignedAttestShape),
+    Signed(SignedAttestShape),
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(
+    dead_code,
+    reason = "Schema-only shape for the unchanged unsigned result"
+)]
+struct UnsignedAttestShape {
+    kind: CommandIdentity,
+    statement: EmbeddedAttestationStatement,
+    #[schemars(schema_with = "unsigned_state_schema")]
+    signed: bool,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code, reason = "Schema-only shape for the signed result")]
+struct SignedAttestShape {
+    kind: CommandIdentity,
+    #[schemars(schema_with = "signed_statement_schema")]
+    statement: DsseEnvelopeDto,
+    #[schemars(schema_with = "signed_state_schema")]
+    signed: bool,
+    #[schemars(length(min = 1, max = 512))]
+    signer: String,
+}
+
+fn unsigned_state_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"const": false, "type": "boolean"})
+}
+
+fn signed_state_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"const": true, "type": "boolean"})
+}
+
+const MAX_ATTEST_SIGNATURE_BASE64: usize = 16 * 1024;
+// Standard padded base64, including the unused low bits of the final sextet.
+const STANDARD_BASE64: &str =
+    "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$";
+
+fn signed_statement_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["payloadType", "payload", "signatures"],
+        "properties": {
+            "payloadType": {"type": "string", "const": DSSE_PAYLOAD_TYPE},
+            "payload": {
+                "type": "string", "minLength": 4, "maxLength": MAX_REPORT_JSON_BYTES,
+                "pattern": STANDARD_BASE64,
+            },
+            "signatures": {
+                "type": "array", "minItems": 1, "maxItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["keyid", "sig"],
+                    "properties": {
+                        "keyid": {"type": "string", "maxLength": 512},
+                        "sig": {
+                            "type": "string", "minLength": 4, "maxLength": MAX_ATTEST_SIGNATURE_BASE64,
+                            "pattern": STANDARD_BASE64,
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
 
 /// A compound schema resource preserves the embedded inventory's own wire
 /// rules and definition names, including its v1 nulls and numbers.
@@ -492,6 +570,9 @@ fn resolved_shape<'a>(value: &Value, shape: &'a Value, root: &'a Value) -> &'a V
                 && candidate["properties"]["status"]["const"]
                     .as_str()
                     .is_none_or(|status| value["status"] == status)
+                && candidate["properties"]["signed"]["const"]
+                    .as_bool()
+                    .is_none_or(|signed| value["signed"] == signed)
                 && candidate["properties"]["predicateType"]["const"]
                     .as_str()
                     .is_none_or(|predicate_type| value["predicateType"] == predicate_type)

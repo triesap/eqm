@@ -2,9 +2,10 @@
 
 use eqm_protocol::{
     ATTESTATION_SCHEMA, ATTESTATION_SCHEMA_V2, AttestResultDto, AttestationSubjectDto,
-    AttestationTargetConformanceV2, AttestationV2DtoError, CommandIdentity, DecisionFacetStateV2,
-    EvaluationModeDto, IN_TOTO_STATEMENT_V1, InTotoStatementDto, InTotoStatementV2Dto,
-    InvocationContextDto, MAX_REPORT_JSON_BYTES, ReportEnvelope, StrictJsonError, SubjectDigestDto,
+    AttestationTargetConformanceV2, AttestationV2DtoError, CommandIdentity, DSSE_PAYLOAD_TYPE,
+    DecisionFacetStateV2, DsseEnvelopeDto, DsseSignatureDto, EvaluationModeDto,
+    IN_TOTO_STATEMENT_V1, InTotoStatementDto, InTotoStatementV2Dto, InvocationContextDto,
+    MAX_REPORT_JSON_BYTES, ReportEnvelope, StrictJsonError, SubjectDigestDto,
 };
 use jsonschema::{Draft, Validator};
 use serde_json::{Value, json};
@@ -110,6 +111,15 @@ fn validate_schema(name: &str) -> Result<Validator, Box<dyn Error>> {
 }
 
 fn report(statement: Value) -> Result<Value, Box<dyn Error>> {
+    report_for(AttestResultDto {
+        kind: CommandIdentity::Attest,
+        statement,
+        signed: false,
+        signer: None,
+    })
+}
+
+fn report_for<S: serde::Serialize>(result: AttestResultDto<S>) -> Result<Value, Box<dyn Error>> {
     let envelope = ReportEnvelope::new(
         CommandIdentity::Attest,
         None,
@@ -121,17 +131,93 @@ fn report(statement: Value) -> Result<Value, Box<dyn Error>> {
             true,
             TIME.parse()?,
         )?,
-        Some(AttestResultDto {
-            kind: CommandIdentity::Attest,
-            statement,
-            signed: false,
-            signer: None,
-        }),
+        Some(result),
         vec![],
     )?;
     Ok(serde_json::from_slice(
         &envelope.to_public_json(MAX_REPORT_JSON_BYTES)?,
     )?)
+}
+
+#[test]
+fn public_attest_schema_distinguishes_signed_dsse_and_unsigned_statements()
+-> Result<(), Box<dyn Error>> {
+    let commands = validate_schema("command-result")?;
+    // The protocol schema checks the envelope shape. Application tests bind
+    // and verify the actual v2 statement and signature bytes.
+    let statement = DsseEnvelopeDto {
+        payload_type: DSSE_PAYLOAD_TYPE.to_owned(),
+        payload: "e30=".to_owned(),
+        signatures: [DsseSignatureDto {
+            keyid: "fixture-key".to_owned(),
+            sig: "AQIDBA==".to_owned(),
+        }]
+        .into(),
+    };
+    let signed = report_for(AttestResultDto {
+        kind: CommandIdentity::Attest,
+        statement: statement.clone(),
+        signed: true,
+        signer: Some("fixture-signer".to_owned()),
+    })?;
+    assert!(commands.is_valid(&signed));
+    assert_eq!(
+        signed["result"]["statement"],
+        serde_json::to_value(statement)?
+    );
+
+    let v2 = InTotoStatementV2Dto::from_json(&serde_json::to_vec(&v2_statement())?)?;
+    for original in [v1_statement(), serde_json::to_value(v2)?] {
+        let unsigned = report(original.clone())?;
+        assert!(commands.is_valid(&unsigned));
+        assert_eq!(unsigned["result"]["statement"], original);
+        assert_eq!(unsigned["result"]["signed"], false);
+        assert!(unsigned["result"].get("signer").is_none());
+        let mut wrong_state = unsigned.clone();
+        wrong_state["result"]["signed"] = json!(true);
+        wrong_state["result"]["signer"] = json!("fixture-signer");
+        assert!(!commands.is_valid(&wrong_state));
+        let mut with_signer = unsigned;
+        with_signer["result"]["signer"] = json!("fixture-signer");
+        assert!(!commands.is_valid(&with_signer));
+    }
+
+    let repeated_signature = signed["result"]["statement"]["signatures"][0].clone();
+    for (pointer, value) in [
+        ("/result/signed", json!(false)),
+        ("/result/signed", json!("true")),
+        ("/result/signer", json!("")),
+        ("/result/signer", Value::Null),
+        ("/result/statement/payloadType", json!("application/json")),
+        ("/result/statement/payload", json!("")),
+        ("/result/statement/payload", json!("e30")),
+        ("/result/statement/payload", json!("e31=")),
+        ("/result/statement/signatures", json!([])),
+        (
+            "/result/statement/signatures",
+            json!([repeated_signature, repeated_signature]),
+        ),
+        ("/result/statement/signatures/0/sig", json!("////=")),
+        (
+            "/result/statement/signatures/0/sig",
+            json!("AAAA".repeat(4_097)),
+        ),
+        ("/result/statement/signatures/0/keyid", Value::Null),
+    ] {
+        let mut malformed = signed.clone();
+        *malformed.pointer_mut(pointer).ok_or("fixture field")? = value;
+        assert!(!commands.is_valid(&malformed), "{pointer}");
+    }
+    let mut no_signer = signed.clone();
+    no_signer["result"]
+        .as_object_mut()
+        .ok_or("result object")?
+        .remove("signer");
+    assert!(!commands.is_valid(&no_signer));
+    let mut unknown_envelope_field = signed;
+    unknown_envelope_field["result"]["statement"]["predicate"] = json!({});
+    assert!(!commands.is_valid(&unknown_envelope_field));
+    Ok(())
 }
 
 #[test]

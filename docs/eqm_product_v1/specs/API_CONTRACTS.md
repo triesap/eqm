@@ -150,6 +150,14 @@ the archived evaluation. The enclosing command result describes the current
 inspection invocation. Current release approval and signing are separate
 operations.
 
+S171 authorizes signing through a signer provider and verification key
+supplied by an independent operator. The approval binds the selected
+signer and exact decision digest. A CLI selector carries only the request.
+The application verifies the returned signature over the same canonical
+statement bytes that the signed DSSE envelope carries. Its predicate
+retains the original decision outcomes. A release gate consumes its own
+protected approval.
+
 S061 strengthens `CoverageExpectation` to include the full primary subject and
 runtime-facts reference. `evaluate_complete_evidence_coverage` and application
 `match_admitted_evidence` consume explicit complete obligation/identity, frozen

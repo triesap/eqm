@@ -355,6 +355,22 @@ fn classify(error: &(dyn Error + 'static)) -> Option<CommandFailureCode> {
         all(target_os = "linux", target_arch = "x86_64")
     ))]
     if let Some(error) =
+        error.downcast_ref::<eqm_application::trust::decision_signing::DecisionSigningError>()
+    {
+        use eqm_application::trust::decision_signing::DecisionSigningError;
+        return match error {
+            DecisionSigningError::Cancelled => Some(Cancelled),
+            DecisionSigningError::OfflineUnsupported => Some(UnavailableCapability),
+            DecisionSigningError::MissingArchive => Some(UnavailableWorkspace),
+            DecisionSigningError::Limit => Some(ResourceLimit),
+            _ => None,
+        };
+    }
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    if let Some(error) =
         error.downcast_ref::<eqm_application::storage::sqlite::CampaignHistoryError>()
     {
         return Some(match error {
