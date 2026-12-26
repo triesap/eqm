@@ -48,6 +48,7 @@ pub mod host_execution;
 pub mod inventory;
 pub mod legacy_attestation;
 pub mod obligation_identity;
+mod preparation_cache;
 pub mod provenance;
 pub mod query;
 pub mod release;

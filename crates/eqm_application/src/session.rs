@@ -7,6 +7,7 @@
 
 use crate::clock::ClockError;
 use crate::cohort::{CohortError, resolve_cohort};
+use crate::preparation_cache::{PreparationCache, retention_weight};
 use eqm_domain::{
     DigestDomain, RepoPath, RepoPathError, RiskClass, SchemaVersion, Sha256Digest, UtcInstant,
     WorkspaceGraph,
@@ -24,7 +25,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 mod generated;
 pub use generated::{DevelopmentStateInspection, inspect_development_state};
@@ -249,18 +250,48 @@ impl Error for SessionError {
 
 /// Prepares one immutable session without execution or workspace writes.
 pub fn prepare(request: &SessionRequest, start: &Path) -> Result<PreparedSession, SessionError> {
-    prepare_with_projection_cache(request, start, &WORKSPACE_PROJECTIONS)
+    prepare_with_caches(request, start, &WORKSPACE_PROJECTIONS, &PREPARED_GRAPHS)
 }
 
 const MAX_RETAINED_PROJECTIONS: usize = 64;
 type ProjectionKey = (SchemaVersion, Sha256Digest);
 type ProjectionCache = Mutex<VecDeque<(ProjectionKey, Sha256Digest)>>;
 static WORKSPACE_PROJECTIONS: ProjectionCache = Mutex::new(VecDeque::new());
+type GraphCache = Mutex<PreparationCache<PreparedGraph>>;
+static PREPARED_GRAPHS: GraphCache = Mutex::new(PreparationCache::new());
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GraphKey {
+    source: ProjectionKey,
+    limits: PreparationLimits,
+}
+
+#[derive(Debug)]
+struct PreparedGraph {
+    key: GraphKey,
+    finalized: FinalizedWorkspaceGraph,
+    workspace_digest: Sha256Digest,
+}
+
+#[cfg(test)]
 fn prepare_with_projection_cache(
     request: &SessionRequest,
     start: &Path,
-    cache: &ProjectionCache,
+    projections: &ProjectionCache,
+) -> Result<PreparedSession, SessionError> {
+    prepare_with_caches(
+        request,
+        start,
+        projections,
+        &Mutex::new(PreparationCache::new()),
+    )
+}
+
+fn prepare_with_caches(
+    request: &SessionRequest,
+    start: &Path,
+    projections: &ProjectionCache,
+    graphs: &GraphCache,
 ) -> Result<PreparedSession, SessionError> {
     let limits = request.limits.unwrap_or_default();
     let (loaded, source_identity) =
@@ -269,11 +300,50 @@ fn prepare_with_projection_cache(
     let repository_root = loaded.repository_root().to_path_buf();
     let source_map = loaded.source_map().clone();
     let graph_version = loaded.authored_version();
+    let key = GraphKey {
+        source: (graph_version, source_identity),
+        limits,
+    };
+    let cached = graphs
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(|entry| entry.key == key));
+    let (finalized, workspace_digest) = if let Some(entry) = cached {
+        (entry.finalized.clone(), entry.workspace_digest)
+    } else {
+        let entry = Arc::new(prepare_graph(loaded, &source_map, key, projections)?);
+        if let Some(weight) = retention_weight(entry.as_ref())
+            && let Ok(mut cache) = graphs.lock()
+            && cache.get(|entry| entry.key == key).is_none()
+        {
+            cache.insert(weight, Arc::clone(&entry));
+        }
+        match Arc::try_unwrap(entry) {
+            Ok(entry) => (entry.finalized, entry.workspace_digest),
+            Err(entry) => (entry.finalized.clone(), entry.workspace_digest),
+        }
+    };
+    Ok(PreparedSession {
+        repository_root,
+        finalized,
+        source_map,
+        workspace_digest,
+        graph_version,
+        evaluation_time: request.evaluation_time(),
+    })
+}
+
+fn prepare_graph(
+    loaded: eqm_manifest::LoadedWorkspace,
+    source_map: &BTreeMap<Box<str>, RepoPath>,
+    key: GraphKey,
+    projections: &ProjectionCache,
+) -> Result<PreparedGraph, SessionError> {
     let graph =
-        resolve_graph(loaded.into_graph_input(), &source_map).map_err(SessionError::Resolve)?;
-    let digests = prepare_expansion(&graph, limits)?;
-    check_profile_budget(&graph, limits.profile_combinations)?;
-    let finalized = expand_fragments(graph, &digests, &source_map).map_err(SessionError::Expand)?;
+        resolve_graph(loaded.into_graph_input(), source_map).map_err(SessionError::Resolve)?;
+    let digests = prepare_expansion(&graph, key.limits)?;
+    check_profile_budget(&graph, key.limits.profile_combinations)?;
+    let finalized = expand_fragments(graph, &digests, source_map).map_err(SessionError::Expand)?;
     // Validate every loaded cohort before a prepared session can succeed. Each
     // cohort must be the exact graph-owned record, resolve exactly one scenario
     // revision, cover all and only the scenario occurrences with complete
@@ -286,14 +356,11 @@ fn prepare_with_projection_cache(
     // v2-only metadata is rejected by `canonicalize_graph` rather than lossily
     // omitted.
     let workspace_digest =
-        project_workspace_digest(finalized.graph(), graph_version, source_identity, cache)?;
-    Ok(PreparedSession {
-        repository_root,
+        project_workspace_digest(finalized.graph(), key.source.0, key.source.1, projections)?;
+    Ok(PreparedGraph {
+        key,
         finalized,
-        source_map,
         workspace_digest,
-        graph_version,
-        evaluation_time: request.evaluation_time(),
     })
 }
 
@@ -448,7 +515,7 @@ fn check_profile_budget(graph: &WorkspaceGraph, limit: usize) -> Result<(), Sess
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::error::Error;
     use std::fs;
@@ -472,6 +539,100 @@ mod tests {
                 fs::copy(entry.path(), target)?;
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn prepared_graph_variants() -> Result<Vec<PreparedSession>, Box<dyn Error>> {
+        let repository = example()?;
+        let root = repository.path();
+        let request = SessionRequest::new(None, "2026-01-02T03:04:05Z".parse()?);
+        let projections = Mutex::new(VecDeque::new());
+        let graphs = Mutex::new(PreparationCache::new());
+        let first = prepare_with_caches(&request, root, &projections, &graphs)?;
+        let warm_request = SessionRequest::new(None, "2026-01-02T03:05:05Z".parse()?);
+        let warm = prepare_with_caches(&warm_request, root, &projections, &graphs)?;
+        assert_eq!(warm.finalized(), first.finalized());
+        assert_eq!(warm.evaluation_time(), warm_request.evaluation_time());
+        assert_eq!(graphs.lock().map_err(|_| "graph cache lock")?.len(), 1);
+
+        let restricted = request.clone().with_limits(PreparationLimits {
+            expansion_work: 0,
+            ..PreparationLimits::default()
+        });
+        assert!(matches!(
+            prepare_with_caches(&restricted, root, &projections, &graphs),
+            Err(SessionError::ExpansionBudget)
+        ));
+        let first_fragment = first
+            .finalized()
+            .graph()
+            .fragments()
+            .values()
+            .next()
+            .ok_or("fixture fragment")?;
+        let old_fragment_digest = canonicalize_fragment(first_fragment)?.digest().to_string();
+        let mut variants = vec![first];
+        for (name, before, after) in [
+            (
+                "eqm/contracts/participation.signup.identifier.toml",
+                "targets = [\"android\", \"ios\"]",
+                "targets = [\"android\"]",
+            ),
+            (
+                "eqm/profiles/audience.default.toml",
+                "region = \"us\"",
+                "region = \"eu\"",
+            ),
+            (
+                "eqm/contracts/auth.otp_entry.toml",
+                "title = \"OTP entry\"",
+                "title = \"Updated OTP entry\"",
+            ),
+            (
+                "eqm/policies/consumer.critical_flow.toml",
+                "minimum_count = 1",
+                "minimum_count = 2",
+            ),
+        ] {
+            let path = root.join(name);
+            let original = fs::read_to_string(&path)?;
+            assert!(original.contains(before));
+            fs::write(path, original.replace(before, after))?;
+            if name.ends_with("auth.otp_entry.toml") {
+                let loaded = eqm_manifest::load_workspace(root, None)?;
+                let fragment = loaded
+                    .graph_input()
+                    .fragments
+                    .first()
+                    .ok_or("updated fixture fragment")?;
+                let digest = canonicalize_fragment(fragment)?.digest().to_string();
+                assert_ne!(digest, old_fragment_digest);
+                let path = root.join("eqm/contracts/auth.signup.otp.toml");
+                let source = fs::read_to_string(&path)?;
+                assert!(source.contains(&old_fragment_digest));
+                fs::write(path, source.replace(&old_fragment_digest, &digest))?;
+            }
+            let prepared = prepare_with_caches(&request, root, &projections, &graphs)?;
+            let reference =
+                prepare_with_projection_cache(&request, root, &Mutex::new(VecDeque::new()))?;
+            assert_eq!(prepared, reference);
+            assert_ne!(
+                prepared.finalized(),
+                variants.last().ok_or("previous graph")?.finalized()
+            );
+            variants.push(prepared);
+            assert_eq!(
+                graphs.lock().map_err(|_| "graph cache lock")?.len(),
+                variants.len()
+            );
+        }
+        Ok(variants)
+    }
+
+    #[test]
+    fn prepared_graph_cache_matches_reference_and_invalidates_authored_dependencies()
+    -> Result<(), Box<dyn Error>> {
+        assert_eq!(prepared_graph_variants()?.len(), 5);
         Ok(())
     }
 

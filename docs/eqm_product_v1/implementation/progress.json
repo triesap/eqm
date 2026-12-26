@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S183",
+ "next_step": "S184",
  "implementation": "in_progress",
- "local_verification": "S182 acceptance is conditional on exact-tree macOS arm64 cache controls, owning and standard receipts, compatibility checks, and independent source and evidence review.",
+ "local_verification": "S183 acceptance is conditional on exact-tree macOS arm64 graph and obligation cache controls, owning and standard receipts, compatibility checks, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3250,7 +3250,7 @@
   {
    "id": "S182",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "a299b9e9d49853c0c8a58ebc1b8853be3eba42f1",
    "report": "implementation/reports/S182.md",
    "verification": ["successful parses reuse exact input bytes under bounded retention with caller-specific source spans", "the canonical workspace digest is cached by exact confined source identity and authored schema after the full validation and preparation boundary", "warm and reference results match; source and schema invalidation, eviction and unchanged ingress limits are covered", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3258,11 +3258,12 @@
   },
   {
    "id": "S183",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S183.md",
+   "verification": ["prepared graph reuse requires exact freshly admitted source, schema, and preparation limits", "development obligations reuse only the exact finalized graph, resolved policy and profiles, applicability and scope bindings", "participation, profile, fragment and policy changes invalidate reuse while warm and reference outputs match", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S184",
@@ -3955,10 +3956,10 @@
    "first_step": "S179",
    "last_step": "S190",
    "status": "in_progress",
-   "completed_steps": 4,
+   "completed_steps": 5,
    "total_steps": 12,
-   "accepted_steps": 4,
-   "next_step": "S183"
+   "accepted_steps": 5,
+   "next_step": "S184"
   },
   {
    "id": "EQM-P14",
@@ -5299,7 +5300,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S183",
+ "first_unfinished_original_step": "S184",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

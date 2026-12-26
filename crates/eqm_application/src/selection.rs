@@ -10,6 +10,7 @@
 //! executes a runner. Host verification stays a separate capability port.
 
 use crate::authority::{AppliedAuthorityTransition, ProtectedEvaluatorReceipt, VerifiedBaseline};
+use crate::preparation_cache::{PreparationCache, retention_weight};
 use crate::{AuthorityError, AuthorityProvider, AuthorityRequest, PreparedExpectedSelections};
 use eqm_domain::{
     DimensionId, PolicyId, ProfileId, RequirementScenarioBindings, Revision, Sha256Digest,
@@ -24,6 +25,7 @@ use eqm_engine::{
 };
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::sync::{Arc, Mutex};
 
 /// Failure at the capability-backed protected preparation boundary.
 #[derive(Debug)]
@@ -875,13 +877,60 @@ fn prepare_obligations_with_authority<'a>(
     scope_bindings: &RequirementScenarioBindings,
     request: AuthorityRequest,
 ) -> Result<PreparedObligations<'a>, ObligationPreparationError> {
+    prepare_obligations_with_cache(
+        finalized,
+        explicit,
+        development_default,
+        scope_bindings,
+        request,
+        &DEVELOPMENT_DERIVATIONS,
+    )
+}
+
+struct PreparedDerivation {
+    applicability: ApplicabilityContext,
+    derivation: ObligationDerivation,
+    universe: RequiredUniverse,
+}
+
+type DerivationCache = Mutex<PreparationCache<PreparedDerivation>>;
+static DEVELOPMENT_DERIVATIONS: DerivationCache = Mutex::new(PreparationCache::new());
+
+fn prepare_obligations_with_cache<'a>(
+    finalized: &'a FinalizedWorkspaceGraph,
+    explicit: Option<&PolicyProfileRequest>,
+    development_default: Option<&PolicyProfileRequest>,
+    scope_bindings: &RequirementScenarioBindings,
+    request: AuthorityRequest,
+    cache: &DerivationCache,
+) -> Result<PreparedObligations<'a>, ObligationPreparationError> {
     let graph = finalized.graph();
     let selection = select_policy_profiles(graph, request.mode, explicit, development_default)
         .map_err(ObligationPreparationError::Selection)?;
     let applicability = applicability_context(graph, &selection)?;
     let release_context = request.release_context();
-    let (derivation, universe) =
-        if let (Some(context), Some(record)) = (release_context, request.release_phase_record()) {
+    let cacheable = selection.mode() == EvaluationMode::Development
+        && selection.origin() == AuthorityOrigin::CandidateLocal
+        && release_context.is_none()
+        && request.release_phase_record().is_none();
+    let matches = |entry: &PreparedDerivation| {
+        entry.universe.policy() == selection.policy()
+            && entry.universe.profiles() == selection.profiles()
+            && entry.universe.scope_bindings() == scope_bindings
+            && entry.applicability == applicability
+            && entry.universe.matches_graph(finalized)
+    };
+    let cached = if cacheable {
+        cache.lock().ok().and_then(|entries| entries.get(matches))
+    } else {
+        None
+    };
+    let (derivation, universe) = if let Some(entry) = cached {
+        (entry.derivation.clone(), entry.universe.clone())
+    } else {
+        let (derivation, universe) = if let (Some(context), Some(record)) =
+            (release_context, request.release_phase_record())
+        {
             eqm_engine::derive_obligations_and_universe_for_release_phase(
                 finalized,
                 &selection,
@@ -910,6 +959,22 @@ fn prepare_obligations_with_authority<'a>(
             .map_err(ObligationPreparationError::Obligations)?;
             (derivation, universe)
         };
+        if cacheable
+            && let Some(weight) = retention_weight(&(&applicability, &derivation, &universe))
+            && let Ok(mut entries) = cache.lock()
+            && entries.get(matches).is_none()
+        {
+            entries.insert(
+                weight,
+                Arc::new(PreparedDerivation {
+                    applicability: applicability.clone(),
+                    derivation: derivation.clone(),
+                    universe: universe.clone(),
+                }),
+            );
+        }
+        (derivation, universe)
+    };
     Ok(PreparedObligations {
         evaluator_receipt: None,
         protected_expected_selections: None,
@@ -939,4 +1004,98 @@ pub fn applicability_context(
         inputs.push((definition, selected.values()));
     }
     ApplicabilityContext::from_profiles(inputs).map_err(ObligationPreparationError::Applicability)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn obligation_cache_reuses_only_the_exact_checked_graph_and_selection()
+    -> Result<(), Box<dyn Error>> {
+        let variants = crate::session::tests::prepared_graph_variants()?;
+        let cache = Mutex::new(PreparationCache::new());
+        let authority = AuthorityRequest::new(EvaluationMode::Development);
+        let bindings = RequirementScenarioBindings::new(Vec::new())?;
+        let request = PolicySelectionRequest::development(None, Vec::new());
+        let mut preceding = None;
+        for (index, session) in variants.iter().enumerate() {
+            let graph = session.finalized();
+            let selected = resolve_selection_request(graph, EvaluationMode::Development, &request)?;
+            let cold = prepare_obligations_with_cache(
+                graph,
+                Some(&selected),
+                None,
+                &bindings,
+                authority,
+                &cache,
+            )?;
+            let warm = prepare_obligations_with_cache(
+                graph,
+                Some(&selected),
+                None,
+                &bindings,
+                authority,
+                &cache,
+            )?;
+            let reference = prepare_obligations_with_cache(
+                graph,
+                Some(&selected),
+                None,
+                &bindings,
+                authority,
+                &Mutex::new(PreparationCache::new()),
+            )?;
+            assert_eq!(warm.derivation(), reference.derivation());
+            assert_eq!(warm.universe(), reference.universe());
+            assert!(std::ptr::eq(
+                cold.universe().obligations(),
+                warm.universe().obligations()
+            ));
+            assert!(!std::ptr::eq(
+                cold.universe().obligations(),
+                reference.universe().obligations()
+            ));
+            if let Some(previous) = &preceding {
+                assert_ne!(cold.universe(), previous);
+            }
+            preceding = Some(cold.universe().clone());
+            assert_eq!(
+                cache.lock().map_err(|_| "obligation cache lock")?.len(),
+                index + 1
+            );
+        }
+
+        let graph = variants.last().ok_or("fixture graph")?.finalized();
+        let profile = ProfileSelection::new(
+            "audience.default".parse()?,
+            None,
+            vec![("region".parse()?, Some("us".parse()?))],
+        );
+        let alternate = PolicySelectionRequest::development(None, vec![profile]);
+        let selected = resolve_selection_request(graph, EvaluationMode::Development, &alternate)?;
+        let changed = prepare_obligations_with_cache(
+            graph,
+            Some(&selected),
+            None,
+            &bindings,
+            authority,
+            &cache,
+        )?;
+        assert_ne!(changed.universe(), &preceding.ok_or("previous scope")?);
+        let repeated = prepare_obligations_with_cache(
+            graph,
+            Some(&selected),
+            None,
+            &bindings,
+            authority,
+            &cache,
+        )?;
+        assert!(std::ptr::eq(
+            changed.universe().obligations(),
+            repeated.universe().obligations()
+        ));
+        Ok(())
+    }
 }
