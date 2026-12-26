@@ -1738,6 +1738,56 @@ pub(super) fn check_capture(fixture: Fixture<'_>) -> Result<(), Box<dyn Error>> 
     )?;
     assert_eq!(permuted.digest(), retry_snapshot.digest());
     assert_eq!(permuted.bytes(), retry_snapshot.bytes());
+    let required = with_retry.identities().universe().coordinates();
+    let current_target = fixture.admitted.result().target();
+    let indexes = eqm_engine::AffectedIndexes {
+        all_units: required.iter().map(|key| key.unit.clone()).collect(),
+        all_obligations: required.clone(),
+        target_units: BTreeMap::from([(
+            current_target.clone(),
+            BTreeSet::from([coordinate.unit.clone()]),
+        )]),
+        unclassified_authority_paths: BTreeSet::from(["fixture/partial-authority.toml".into()]),
+        ..eqm_engine::AffectedIndexes::default()
+    };
+    for (path, target) in [
+        ("fixture/partial-authority.toml", None),
+        ("fixture/target-only", Some(current_target.clone())),
+        ("fixture/old-renamed-path", None),
+        ("fixture/new-target", Some("newtarget".parse()?)),
+    ] {
+        let changes = BTreeSet::from([eqm_engine::ChangedFile {
+            path: path.into(),
+            target,
+        }]);
+        let affected = eqm_engine::analyze_affected_set(&indexes, &changes, &[]);
+        assert!(affected.conservative, "{path}");
+        assert_eq!(affected.obligations, *required, "{path}");
+        let mut requests = facets();
+        requests.insert(
+            coordinate.clone(),
+            Some(AdmittedFacetRequest {
+                deliveries: &permuted_deliveries,
+                ..facet()
+            }),
+        );
+        requests.retain(|key, _| affected.obligations.contains(key));
+        let candidate = evaluate_decision_snapshot(
+            fixture.graph,
+            prepare_frozen_participant_inputs(
+                &with_retry,
+                requests,
+                trust,
+                FrozenVerificationReports {
+                    reports: &reports,
+                    future_skew: Some(DurationMillis::new(1)?),
+                },
+            )?,
+            None,
+        )?;
+        assert_eq!(candidate.digest(), retry_snapshot.digest(), "{path}");
+        assert_eq!(candidate.bytes(), retry_snapshot.bytes(), "{path}");
+    }
     let view_verifier_calls = fixture.verifier_calls.get();
     let views = PreparedDecisionQuery::from_snapshot(&retry_snapshot)?;
     let original_views = PreparedDecisionQuery::from_snapshot(&original_snapshot)?;

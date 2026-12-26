@@ -440,12 +440,38 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
     let configuration = TrustConfigurationDigest::hash_content(b"golden trust configuration");
     let future_skew = Some(DurationMillis::new(1)?);
 
-    for (label, mut deliveries, at, authorized, golden) in [
+    let indexes = eqm_engine::AffectedIndexes {
+        all_units: BTreeSet::from([key.unit.clone()]),
+        all_obligations: universe.coordinates().clone(),
+        target_units: BTreeMap::from([(
+            fixture.expected.structural.target.clone(),
+            BTreeSet::from([key.unit.clone()]),
+        )]),
+        ..eqm_engine::AffectedIndexes::default()
+    };
+    let affected = eqm_engine::analyze_affected_set(
+        &indexes,
+        &BTreeSet::from([eqm_engine::ChangedFile {
+            path: "fixture/partially_indexed_input".into(),
+            target: Some(fixture.expected.structural.target.clone()),
+        }]),
+        &[],
+    );
+    assert!(affected.conservative);
+    assert_eq!(affected.obligations, *universe.coordinates());
+    assert!(
+        affected
+            .fallback_reasons
+            .contains(&eqm_engine::AffectedFallbackReason::IncompleteObligationIndex)
+    );
+
+    for (label, mut deliveries, at, authorized, effective_trust, golden) in [
         (
             "complete",
             vec![first, pass],
             clock,
             true,
+            Some(TrustLevel::SignedCi),
             FacetStatus::Satisfied,
         ),
         (
@@ -453,6 +479,7 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
             vec![first],
             clock,
             true,
+            Some(TrustLevel::SignedCi),
             FacetStatus::Missing,
         ),
         (
@@ -460,6 +487,7 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
             vec![first, fail],
             clock,
             true,
+            Some(TrustLevel::SignedCi),
             FacetStatus::Failed,
         ),
         (
@@ -467,6 +495,7 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
             vec![first, pass, retry_failure],
             clock,
             true,
+            Some(TrustLevel::SignedCi),
             FacetStatus::Unstable,
         ),
         (
@@ -474,6 +503,7 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
             vec![first, pass, conflict],
             clock,
             true,
+            Some(TrustLevel::SignedCi),
             FacetStatus::Unknown,
         ),
         (
@@ -481,6 +511,7 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
             vec![first, pass],
             later,
             true,
+            Some(TrustLevel::SignedCi),
             FacetStatus::Stale,
         ),
         (
@@ -488,6 +519,15 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
             vec![first, pass],
             clock,
             false,
+            Some(TrustLevel::SignedCi),
+            FacetStatus::Unknown,
+        ),
+        (
+            "absent effective trust",
+            vec![first, pass],
+            clock,
+            true,
+            None,
             FacetStatus::Unknown,
         ),
     ] {
@@ -511,7 +551,7 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
                         .into_iter()
                         .map(|dimension| (dimension, VerificationCheck::Passed))
                         .collect(),
-                    effective_trust: Some(TrustLevel::SignedCi),
+                    effective_trust,
                     source_content: None,
                 })
                 .collect::<Vec<_>>();
@@ -546,12 +586,14 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
                 },
             };
             let reference = evaluate(&universe, at, configuration, [(key.clone(), precise)])?;
-            let actual = evaluate_precise_participants(
-                &universe,
-                at,
-                configuration,
-                BTreeMap::from([(key.clone(), precise)]),
-            )?;
+            let candidate_work = affected
+                .obligations
+                .iter()
+                .cloned()
+                .map(|coordinate| (coordinate, precise))
+                .collect();
+            let actual =
+                evaluate_precise_participants(&universe, at, configuration, candidate_work)?;
             assert_matches(&reference, &actual);
             assert_eq!(reference.decisions[key].status(), golden, "{label}");
             let audited = &reference.campaigns[key];
@@ -593,6 +635,27 @@ fn frozen_campaign_lifecycle_matches_literal_reference_outcomes()
         let initial = inspect(&deliveries)?;
         deliveries.reverse();
         assert_eq!(initial, inspect(&deliveries)?, "{label}");
+        let mut seed = 0x4551_4d31_8931_u64;
+        for round in 0..12 {
+            // Preserve the fixed scenario's semantics while introducing a
+            // reproducible duplicate envelope and a different delivery order.
+            let pick = |seed: &mut u64, limit: usize| {
+                *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (*seed % limit as u64) as usize
+            };
+            let mut sampled = deliveries.clone();
+            let duplicate = deliveries[pick(&mut seed, deliveries.len())];
+            sampled.push(duplicate);
+            let reference = inspect(&sampled)?;
+            for position in (1..sampled.len()).rev() {
+                sampled.swap(position, pick(&mut seed, position + 1));
+            }
+            assert_eq!(
+                reference,
+                inspect(&sampled)?,
+                "{label}, bounded sample {round}"
+            );
+        }
     }
     Ok(())
 }

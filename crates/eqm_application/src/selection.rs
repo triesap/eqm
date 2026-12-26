@@ -1012,6 +1012,48 @@ mod cache_tests {
     use std::error::Error;
 
     #[test]
+    fn seeded_warm_scope_matches_cold_canonical_obligation_identities() -> Result<(), Box<dyn Error>>
+    {
+        let variants = crate::session::tests::prepared_graph_variants()?;
+        let authority = AuthorityRequest::new(EvaluationMode::Development);
+        let bindings = RequirementScenarioBindings::new(Vec::new())?;
+        let mut seed = 0x4551_4d31_8900_u64;
+        for round in 0..48 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let session = &variants[(seed >> 32) as usize % variants.len()];
+            let graph = session.finalized();
+            let region = [None, Some("us"), Some("eu")][(seed >> 48) as usize % 3];
+            let request = PolicySelectionRequest::development(
+                None,
+                vec![ProfileSelection::new(
+                    "audience.default".parse()?,
+                    None,
+                    vec![("region".parse()?, region.map(str::parse).transpose()?)],
+                )],
+            );
+
+            let (_, first) = crate::query::prepare_development_scope(graph, &request)?;
+            let (warm, repeated) = crate::query::prepare_development_scope(graph, &request)?;
+            let selected = resolve_selection_request(graph, EvaluationMode::Development, &request)?;
+            let reference = prepare_obligations_with_cache(
+                graph,
+                Some(&selected),
+                None,
+                &bindings,
+                authority,
+                &Mutex::new(PreparationCache::new()),
+            )?;
+            let expected = crate::prepare_expected_selections(graph, &reference, None)?;
+            let cold = crate::prepare_obligation_identities(graph, &expected)?;
+            assert_eq!(warm.derivation(), reference.derivation(), "sample {round}");
+            assert_eq!(warm.universe(), reference.universe(), "sample {round}");
+            assert_eq!(first.identities(), cold.identities(), "sample {round}");
+            assert_eq!(repeated.identities(), cold.identities(), "sample {round}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn obligation_cache_reuses_only_the_exact_checked_graph_and_selection()
     -> Result<(), Box<dyn Error>> {
         let variants = crate::session::tests::prepared_graph_variants()?;

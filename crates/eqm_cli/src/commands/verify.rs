@@ -2808,6 +2808,7 @@ JSON
             );
             let mut evidence_count = 0;
             let mut after_edit = 0;
+            let mut observations = BTreeSet::new();
             for result in fs::read_dir(root.join(".eqm/results"))? {
                 let evidence: serde_json::Value =
                     serde_json::from_slice(&fs::read(result?.path())?)?;
@@ -2818,16 +2819,35 @@ JSON
                 {
                     after_edit += 1;
                 }
+                observations.insert(eqm_protocol::canonical_member_bytes(&serde_json::json!([
+                    evidence["target"],
+                    evidence["unit"],
+                    evidence["requirements"],
+                    evidence["facets"],
+                    evidence["kind"],
+                    evidence["payload"],
+                    evidence["attachments"],
+                ]))?);
                 evidence_count += 1;
             }
             assert_eq!(evidence_count, if overlapping { 4 } else { 3 });
             assert_eq!(after_edit, if edits_source { 2 } else { 0 });
             if !opt_in {
-                unbatched = Some((report["acquisition"].clone(), report["conformance"].clone()));
+                unbatched = Some((
+                    report["acquisition"].clone(),
+                    report["conformance"].clone(),
+                    observations,
+                ));
             } else if !overlapping {
-                let (acquisition, conformance) = unbatched.as_ref().ok_or("unbatched evidence")?;
+                let (acquisition, conformance, reference) =
+                    unbatched.as_ref().ok_or("unbatched evidence")?;
                 assert_eq!(&report["acquisition"], acquisition);
                 assert_eq!(&report["conformance"], conformance);
+                if edits_source {
+                    assert_ne!(&observations, reference);
+                } else {
+                    assert_eq!(&observations, reference);
+                }
             }
         }
         Ok(())
