@@ -95,6 +95,34 @@ fn pin_authority(
     Ok(())
 }
 
+fn context_only_authority(
+    phase: &SyntheticReleaseAuthority,
+    trust: eqm_domain::TrustConfigurationDigest,
+) -> Result<SyntheticReleaseAuthority, Box<dyn Error>> {
+    let configuration = configured_baseline::configuration_with_pins(
+        AuthorityRequest::new(EvaluationMode::Release),
+        &BaselineMaterial {
+            graph: &phase.graph,
+            scope_bindings: &phase.scope_bindings,
+            selection: phase.selection.clone(),
+            expected_selections: phase.selections.clone(),
+        },
+        configured_baseline::evaluator_identity()?,
+        trust,
+    )?;
+    Ok(SyntheticReleaseAuthority {
+        graph: phase.graph.clone(),
+        scope_bindings: phase.scope_bindings.clone(),
+        selection: phase.selection.clone(),
+        configuration,
+        evaluator_override: None,
+        verifier: phase.verifier.clone(),
+        selections: phase.selections.clone(),
+        snapshot: None,
+        additional_required: BTreeSet::new(),
+    })
+}
+
 type PhaseInputs<'a> = (
     PreparedReleaseEvaluation<'a>,
     PreparedObligations<'a>,
@@ -782,7 +810,7 @@ fn verify_current_readiness(
             SnapshotPhase::Readiness,
         ),
         (
-            "2026-08-08T00:00:03.000000001Z",
+            "2026-08-08T00:00:03Z",
             CurrentAcceptanceStatus::Unacceptable,
             SnapshotPhase::TamperedReadiness,
         ),
@@ -865,6 +893,32 @@ fn verify_current_readiness(
                 .contains(&CurrentAcceptanceReason::ScopeChanged)
         );
         if status == CurrentAcceptanceStatus::Acceptable {
+            let repeated =
+                evaluate_current_release_phase_acceptance(archive, &current, now, evaluator)?;
+            assert_eq!(repeated.current_evaluation(), result.current_evaluation());
+            assert_eq!(repeated.status(), result.status());
+            assert_eq!(repeated.reasons(), result.reasons());
+            let plain = context_only_authority(authority, evaluator.trust_configuration())?;
+            let plain_prepared = eqm_application::prepare_protected_obligations(
+                session.finalized(),
+                EvaluationMode::Release,
+                &plain.selection,
+                Some(&plain),
+                evaluator.request().release_context(),
+            )?;
+            let plain_receipt = plain_prepared
+                .evaluator_receipt()
+                .ok_or("context receipt")?;
+            assert_eq!(plain_receipt.digest(), evaluator.digest());
+            assert_ne!(plain_receipt.request(), evaluator.request());
+            let refused =
+                evaluate_current_release_phase_acceptance(archive, &current, now, plain_receipt)?;
+            assert_ne!(refused.status(), CurrentAcceptanceStatus::Acceptable);
+            assert!(
+                refused
+                    .reasons()
+                    .contains(&CurrentAcceptanceReason::CurrentAuthorityMismatch)
+            );
             let issued =
                 issue_release_authorization(authorization, archive, &current, now, evaluator)?;
             let record = issued.record();

@@ -5,9 +5,10 @@ use super::{
     snapshot::{evaluator_projection, release_candidate_digest},
 };
 use crate::authority::{ProtectedEvaluatorReceipt, ProtectedWaiverApproval};
+use crate::preparation_cache::PreparationCache;
 use crate::release::{ReleaseEvaluation, ReleasePhaseDecision};
 use crate::storage::sqlite::{ArchivedDecision, DecisionArchiveError};
-use crate::{VerificationReport, VerificationRequest};
+use crate::{AuthorityRequest, VerificationReport, VerificationRequest};
 use eqm_domain::{
     DurationMillis, EvidenceScopeSubject, ObligationDigest, RawObjectDigest, ReleaseDeviation,
     ReleaseRecord, Sha256Digest, TrustLevel, UtcInstant,
@@ -25,6 +26,7 @@ use eqm_protocol::{
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 /// Independently authorized present-day context for one exact release candidate.
 pub struct CurrentReleaseCriteria<'a> {
@@ -120,7 +122,7 @@ impl CurrentAcceptanceReason {
 }
 
 /// Bounded outcome for one named historical decision and current evaluation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CurrentDecisionAcceptance {
     decision: Sha256Digest,
     current_evaluation: Sha256Digest,
@@ -392,6 +394,49 @@ pub(crate) struct ReleaseAuthorizationDeviations<'a> {
     pub allowed: &'a [ReleaseDeviation],
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct PhaseDecisionKey {
+    archived_decision: Sha256Digest,
+    archived_original: Sha256Digest,
+    archived_inputs: Sha256Digest,
+    current: Sha256Digest,
+    authority: Sha256Digest,
+    authority_request: AuthorityRequest,
+    exposure: Option<(ReleaseCheck, bool)>,
+}
+
+struct ReusablePhaseDecision {
+    key: PhaseDecisionKey,
+    evaluated_at: UtcInstant,
+    archived_at: UtcInstant,
+    maximum_age: DurationMillis,
+    acceptance: CurrentDecisionAcceptance,
+}
+
+impl ReusablePhaseDecision {
+    fn matches(&self, key: PhaseDecisionKey, evaluated_at: UtcInstant) -> bool {
+        self.key == key
+            // A composed decision binds the evaluation instant, including the
+            // freshness and material windows of its current evidence.
+            && self.evaluated_at == evaluated_at
+            && archive_age_reason(self.archived_at, evaluated_at, self.maximum_age).is_none()
+    }
+}
+
+static PHASE_DECISIONS: Mutex<PreparationCache<ReusablePhaseDecision>> =
+    Mutex::new(PreparationCache::new());
+
+fn cached_phase_acceptance(
+    key: PhaseDecisionKey,
+    evaluated_at: UtcInstant,
+) -> Option<CurrentDecisionAcceptance> {
+    PHASE_DECISIONS
+        .lock()
+        .ok()?
+        .get(|entry| entry.matches(key, evaluated_at))
+        .map(|entry| entry.acceptance.clone())
+}
+
 pub(crate) fn evaluate_release_phase_acceptance(
     archive: &ArchivedDecision,
     current: &ReleaseEvaluation,
@@ -408,7 +453,39 @@ pub(crate) fn evaluate_release_phase_acceptance(
             (result.decision(), Some(result.exposure()))
         }
     };
+    let reevaluated = decision.conformance();
+    let resolution = reevaluated.resolution();
+    // A decision digest binds the current outcome and frozen inputs, including
+    // campaigns and checked verification material. Waiver and authorization
+    // paths always re-evaluate their distinct approval provenance.
+    let reuse_key = (authorization.is_none()
+        && decision.applied_waivers().is_empty()
+        && resolution.decisions().values().all(|facet| {
+            facet.waiver().is_none_or(|waiver| {
+                waiver.contributing.is_none()
+                    && waiver.ambiguous.is_empty()
+                    && waiver.rejected.is_empty()
+            })
+        }))
+    .then(|| {
+        let reference = archive.reference();
+        PhaseDecisionKey {
+            archived_decision: reference.decision(),
+            archived_original: reference.decision_original(),
+            archived_inputs: reference.input_original(),
+            current: decision.digest(),
+            authority: authority.digest(),
+            authority_request: authority.request(),
+            exposure: exposure.map(|value| (value.status(), value.runtime_matches_context())),
+        }
+    });
+    if let Some(key) = reuse_key
+        && let Some(acceptance) = cached_phase_acceptance(key, evaluated_at)
+    {
+        return Ok((acceptance, true));
+    }
     let historical = archive.input_record()?;
+    let archived_at = archive.evaluated_at()?;
     let original: Value =
         serde_json::from_slice(archive.decision().bytes()).map_err(|_| Inconsistent)?;
     let record: Value = serde_json::from_slice(decision.bytes()).map_err(|_| Inconsistent)?;
@@ -429,14 +506,12 @@ pub(crate) fn evaluate_release_phase_acceptance(
     let (historical_scope, current_scope) =
         compare_phase_inputs(&historical, &record, &mut reasons)?;
 
-    let reevaluated = decision.conformance();
     let context = reevaluated.evaluation_context();
-    let resolution = reevaluated.resolution();
     if !matches_historical_mandatory_bindings(
         &original,
         &historical_scope,
         &current_scope,
-        archive.evaluated_at()?,
+        archived_at,
         resolution
             .decisions()
             .values()
@@ -470,6 +545,7 @@ pub(crate) fn evaluate_release_phase_acceptance(
     if archive.trust_configuration()? != authority.trust_configuration().as_digest() {
         reasons.insert(TrustChanged);
     }
+    let mut cache_maximum_age = None;
     let deviations_match = if let Some(deviations) = authorization {
         let exact = matches_release_deviations(
             &deviations,
@@ -482,7 +558,7 @@ pub(crate) fn evaluate_release_phase_acceptance(
             &record,
             decision,
             &historical_scope,
-            (archive.evaluated_at()?, evaluated_at),
+            (archived_at, evaluated_at),
             exact.then_some(deviations.historical),
             &mut reasons,
         )?;
@@ -501,11 +577,8 @@ pub(crate) fn evaluate_release_phase_acceptance(
         }
         if let Some(participant) = reevaluated.target(phase.target()) {
             if let Some(maximum_age) = participant_maximum_age(resolution, participant.required()) {
-                reasons.extend(archive_age_reason(
-                    archive.evaluated_at()?,
-                    evaluated_at,
-                    maximum_age,
-                ));
+                reasons.extend(archive_age_reason(archived_at, evaluated_at, maximum_age));
+                cache_maximum_age = Some(maximum_age);
             } else {
                 reasons.insert(CurrentCohortUnavailable);
             }
@@ -526,10 +599,26 @@ pub(crate) fn evaluate_release_phase_acceptance(
             }
         }
     }
-    Ok((
-        acceptance_result(archive, decision.digest(), reasons),
-        deviations_match,
-    ))
+    let acceptance = acceptance_result(archive, decision.digest(), reasons);
+    if let (Some(key), Some(maximum_age)) = (reuse_key, cache_maximum_age)
+        && acceptance.status() == CurrentAcceptanceStatus::Acceptable
+        && let Ok(mut cache) = PHASE_DECISIONS.lock()
+        && cache
+            .get(|entry| entry.matches(key, evaluated_at))
+            .is_none()
+    {
+        cache.insert(
+            std::mem::size_of::<ReusablePhaseDecision>() + 64,
+            Arc::new(ReusablePhaseDecision {
+                key,
+                evaluated_at,
+                archived_at,
+                maximum_age,
+                acceptance: acceptance.clone(),
+            }),
+        );
+    }
+    Ok((acceptance, deviations_match))
 }
 
 fn matches_release_deviations(
@@ -1291,6 +1380,83 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn phase_decision_reuse_needs_the_exact_frozen_context_and_inclusive_age()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let archived_at = "2026-08-08T00:00:00Z".parse()?;
+        let evaluated_at = "2026-08-08T00:00:01Z".parse()?;
+        let digest = |value: &str| Sha256Digest::hash_content(value.as_bytes());
+        let phase = digest("release phase context");
+        let key = PhaseDecisionKey {
+            archived_decision: digest("archive"),
+            archived_original: digest("archive bytes"),
+            archived_inputs: digest("archive inputs"),
+            current: digest("current exact campaigns and verification material"),
+            authority: digest("current exact trust, policy and evaluator"),
+            authority_request: AuthorityRequest::new(EvaluationMode::Release)
+                .with_release_phase(phase, None),
+            exposure: None,
+        };
+        let mut entry = ReusablePhaseDecision {
+            key,
+            evaluated_at,
+            archived_at,
+            maximum_age: DurationMillis::new(1_000)?,
+            acceptance: CurrentDecisionAcceptance {
+                decision: key.archived_decision,
+                current_evaluation: key.current,
+                status: CurrentAcceptanceStatus::Acceptable,
+                reasons: BTreeSet::new(),
+            },
+        };
+        assert!(entry.matches(key, evaluated_at));
+        let context_only = PhaseDecisionKey {
+            authority_request: AuthorityRequest::new(EvaluationMode::Release)
+                .with_release_context(Some(phase)),
+            ..key
+        };
+        assert!(cached_phase_acceptance(key, evaluated_at).is_none());
+        PHASE_DECISIONS.lock().map_err(|_| "phase cache")?.insert(
+            std::mem::size_of::<ReusablePhaseDecision>() + 64,
+            Arc::new(ReusablePhaseDecision {
+                acceptance: entry.acceptance.clone(),
+                ..entry
+            }),
+        );
+        let hit = cached_phase_acceptance(key, evaluated_at).ok_or("exact warm phase")?;
+        assert_eq!(hit.status(), CurrentAcceptanceStatus::Acceptable);
+        assert!(cached_phase_acceptance(context_only, evaluated_at).is_none());
+        for changed in [
+            PhaseDecisionKey {
+                archived_inputs: digest("changed archived bytes"),
+                ..key
+            },
+            PhaseDecisionKey {
+                current: digest("changed current campaign"),
+                ..key
+            },
+            PhaseDecisionKey {
+                current: digest("changed revocation snapshot"),
+                ..key
+            },
+            PhaseDecisionKey {
+                authority: digest("changed evaluator"),
+                ..key
+            },
+            PhaseDecisionKey {
+                exposure: Some((ReleaseCheck::Mismatch, true)),
+                ..key
+            },
+        ] {
+            assert!(!entry.matches(changed, evaluated_at));
+        }
+        let after_boundary = "2026-08-08T00:00:01.000000001Z".parse()?;
+        assert!(!entry.matches(key, after_boundary));
+        entry.evaluated_at = after_boundary;
+        assert!(!entry.matches(key, after_boundary));
+        Ok(())
+    }
+
+    #[test]
     fn fresh_phase_preserves_inferred_grouped_binding_subjects_and_roles()
     -> Result<(), Box<dyn std::error::Error>> {
         let repository: RepositoryIdentity = "https://example.com/fixture".parse()?;
@@ -1536,6 +1702,14 @@ mod tests {
                 "{field}"
             );
         }
+        let mut changed = current.clone();
+        changed["inputs"]["campaigns"][0]["eligible"] = json!(["different campaign"]);
+        compare_phase_inputs(&historical, &changed, &mut reasons)?;
+        assert_eq!(
+            reasons,
+            BTreeSet::from([CurrentAcceptanceReason::InputsChanged])
+        );
+        reasons.clear();
         let mut changed = current;
         changed["inputs"]["required_verification"][0]["bindings"][0]["object"]["digest"] =
             json!("different runtime semantic");

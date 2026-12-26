@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S185",
+ "next_step": "S186",
  "implementation": "in_progress",
- "local_verification": "S184 acceptance is conditional on exact-tree macOS arm64 signature reuse and protected replay controls, owning and standard receipts, compatibility checks, and independent source and evidence review.",
+ "local_verification": "S185 acceptance is conditional on exact-tree macOS arm64 decision reuse boundary and release lifecycle controls, owning and standard receipts, compatibility checks, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3268,7 +3268,7 @@
   {
    "id": "S184",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "514a554fc15769255493f005ae67e3d01428771f",
    "report": "implementation/reports/S184.md",
    "verification": ["bounded native signature reuse binds admitted bytes, material roles, verifier, exact trust context, subject and evaluation time", "recorded host lower bounds and fresh signing and material eligibility gate signer reuse", "protected assessments, revocation and historical receipts retain their separate verification paths", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3276,11 +3276,12 @@
   },
   {
    "id": "S185",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S185.md",
+   "verification": ["ordinary release phase decision reuse is scoped to successful eligibility for the exact immutable archive, current decision, authority, and exposure", "reuse requires the captured evaluation instant and inclusive approved archive age; changed campaign, verifier, trust or stored original identity yields a cold path", "waiver-bearing and authorizing flows always re-evaluate approval provenance", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S186",
@@ -3957,10 +3958,10 @@
    "first_step": "S179",
    "last_step": "S190",
    "status": "in_progress",
-   "completed_steps": 6,
+   "completed_steps": 7,
    "total_steps": 12,
-   "accepted_steps": 6,
-   "next_step": "S185"
+   "accepted_steps": 7,
+   "next_step": "S186"
   },
   {
    "id": "EQM-P14",
@@ -5301,7 +5302,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S185",
+ "first_unfinished_original_step": "S186",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",
