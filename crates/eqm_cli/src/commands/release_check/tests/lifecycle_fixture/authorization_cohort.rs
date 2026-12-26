@@ -69,6 +69,7 @@ test_id = "fixture ios otp advance"
     })?;
     let root = repository.path();
     let mut authority = checked_release_authority(root, now)?;
+    authority.enable_lifecycle_test_signatures()?;
     let parked = tempfile::tempdir()?;
     for name in ["store", "releases", "runtime-facts"] {
         fs::rename(root.join(".eqm").join(name), parked.path().join(name))?;

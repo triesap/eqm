@@ -157,7 +157,8 @@ impl ConditionalFixture {
             Ok(())
         })?;
         let root = repository.path();
-        let authority = checked_release_authority(root, readiness_at)?;
+        let mut authority = checked_release_authority(root, readiness_at)?;
+        authority.enable_lifecycle_test_signatures()?;
         let template = authority.snapshot.as_ref().ok_or("release template")?;
         let subject = template
             .receipts

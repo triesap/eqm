@@ -725,6 +725,7 @@ pub(crate) mod tests {
         eqm_application::authority::AuthorityProgram,
         std::cell::RefCell<Option<eqm_application::AdapterVerification>>,
         std::cell::Cell<Option<(Sha256Digest, UtcInstant)>>,
+        std::cell::RefCell<Option<sigstore_verify::crypto::VerificationKey>>,
     );
 
     impl eqm_application::EvidenceVerifier for FixtureVerifier {
@@ -747,6 +748,40 @@ pub(crate) mod tests {
                 assert_ne!(request.identity(), original);
                 assert_eq!(request.binding().evaluated_at, instant);
                 observation.request = request.identity();
+            }
+            if let Some(key) = self.3.borrow().as_ref() {
+                use eqm_application::VerificationMaterialRole::{Signature, TrustRoots};
+                use eqm_engine::{VerificationCheck, VerificationDimension};
+                use sigstore_verify::types::SignatureBytes;
+
+                let originals = request.originals();
+                let mut signatures = originals
+                    .material
+                    .values()
+                    .filter(|value| value.role == Signature);
+                let signature = signatures.next();
+                let roots_match = originals
+                    .material
+                    .values()
+                    .any(|value| value.role == TrustRoots && value.bytes == key.as_bytes());
+                let valid = roots_match
+                    && signatures.next().is_none()
+                    && signature.is_some_and(|signature| {
+                        key.verify(
+                            originals.payload,
+                            &SignatureBytes::from_bytes(signature.bytes),
+                        )
+                        .is_ok()
+                    });
+                let signature_check = if valid {
+                    VerificationCheck::Passed
+                } else {
+                    observation.effective_trust = None;
+                    VerificationCheck::Rejected
+                };
+                observation
+                    .checks
+                    .insert(VerificationDimension::Signature, signature_check);
             }
             Ok(observation)
         }
@@ -772,6 +807,20 @@ pub(crate) mod tests {
             all(target_os = "linux", target_arch = "x86_64")
         ))]
         additional_required: BTreeSet<VerificationBinding>,
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    impl SyntheticReleaseAuthority {
+        fn enable_lifecycle_test_signatures(&mut self) -> Result<(), Box<dyn Error>> {
+            let verifier = self.verifier.as_deref().ok_or("synthetic verifier")?;
+            self.snapshot
+                .as_mut()
+                .ok_or("release template")?
+                .enable_test_signatures(verifier)
+        }
     }
 
     fn synthetic_release_authority(
@@ -2229,6 +2278,7 @@ key = "/signup"
             },
             std::cell::RefCell::new(None),
             std::cell::Cell::new(None),
+            std::cell::RefCell::new(None),
         ));
         authority.verifier = Some(verifier.clone());
         if let Some(fixture) = waiver_fixture {
@@ -2315,9 +2365,10 @@ key = "/signup"
                         evidence: evidence_grant,
                         release: release_grant,
                         runtime: runtime_grant,
-                        roots: root_bytes,
+                        roots: root_bytes.to_vec(),
                         signature,
                         revocation,
+                        signing: None,
                     },
                     selections: frozen
                         .universe()

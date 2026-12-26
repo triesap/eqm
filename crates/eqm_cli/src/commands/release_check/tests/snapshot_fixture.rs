@@ -1,6 +1,7 @@
 //! Synthetic protected inputs for the release and matrix command paths.
 
 use super::FixtureVerifier;
+use eqm_application::acquisition::{AcquisitionBackend, dispatch_acquisition};
 use eqm_application::evaluation::{
     AdmittedFacetRequest, FrozenVerificationReports, HistoricalReplayRequest,
     recheck_historical_decision_receipt, replay_historical_decision,
@@ -25,16 +26,19 @@ use eqm_application::{
     VerificationReport, VerificationRequest, admit_evidence_bytes, verify_protected_input,
 };
 use eqm_domain::{
-    AttemptId, ContractDigest, EvidenceExecution, EvidenceKind, EvidenceLineage,
+    AttemptId, ContractDigest, DurationMillis, EvidenceExecution, EvidenceKind, EvidenceLineage,
     EvidenceLineageParts, EvidenceScopeSubject, EvidenceSubject, ExpectedLineageAuthority,
-    ExpectedSelectionManifest, ExpectedSelectionSource, OccurrenceId, PolicySelectionDigest,
-    ProfileSelection, RawObjectDigest, ReleaseRecord, RunId, RunnerDigest, SelectorText,
-    Sha256Digest, TargetConfigurationDigest, TargetId, TrustLevel, UtcInstant,
+    ExpectedSelectionManifest, ExpectedSelectionSource, Extensions, OccurrenceId,
+    PolicySelectionDigest, PositiveCount, ProfileSelection, RawObjectDigest, ReleaseRecord,
+    RepoPath, Revision, RunId, RunnerBackend, RunnerDefinition, RunnerDigest, RunnerId,
+    RunnerLimits, RunnerProgram, SelectorText, Sha256Digest, TargetConfigurationDigest, TargetId,
+    TrustLevel, UtcInstant,
 };
 use eqm_engine::{
     CampaignPolicy, CompleteCoverageExpectation, CoverageExpectation, ExpectedSelectionMap,
     FinalizedWorkspaceGraph, ObligationKey, ReleaseSubject, ScopeSubject, VerificationBinding,
-    VerificationCheck, VerificationDimension, VerificationObject,
+    VerificationCheck, VerificationDimension, VerificationObject, VerificationReason,
+    VerificationStatus,
 };
 use eqm_protocol::{
     AdmittedEvidenceV2, AttemptV2Dto, CanonicalInstant, CanonicalSet, CheckedEvidenceResultV2,
@@ -44,12 +48,21 @@ use eqm_protocol::{
     ExpectedSubjectContext, ProfileValueV2Dto, RuntimeFactsDto, SUBJECT_MANIFEST_SCHEMA_V2,
     ScopeSubjectV2Dto, SubjectMatchMode, WireUint,
 };
+use eqm_runner::{
+    CancellationToken, ExecutionOutcome, InvocationBindings, LocalExecutionContext, ResolvedRunner,
+    RunnerResolutionAuthority, resolve_runner,
+};
 use serde_json::{Value, json};
+use sigstore_verify::crypto::{KeyPair, VerificationKey};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
+use std::fs;
 use std::io::Write;
 use std::num::NonZeroUsize;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::rc::Rc;
 
 #[derive(Clone)]
 pub(super) struct SignerFixture {
@@ -57,9 +70,110 @@ pub(super) struct SignerFixture {
     pub evidence: SignerAuthorization,
     pub release: SignerAuthorization,
     pub runtime: SignerAuthorization,
-    pub roots: &'static [u8],
+    pub roots: Vec<u8>,
     pub signature: &'static [u8],
     pub revocation: Vec<u8>,
+    pub signing: Option<Rc<FixtureSigning>>,
+}
+
+pub(super) struct FixtureSigning {
+    key: KeyPair,
+    signatures: RefCell<BTreeMap<Sha256Digest, Vec<u8>>>,
+}
+
+impl FixtureSigning {
+    fn signature(&self, bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+        use std::collections::btree_map::Entry;
+
+        let digest = Sha256Digest::hash_content(bytes);
+        let mut issued = self.signatures.borrow_mut();
+        Ok(match issued.entry(digest) {
+            Entry::Vacant(entry) => entry.insert(self.key.sign(bytes)?.as_bytes().to_vec()),
+            Entry::Occupied(entry) => entry.into_mut(),
+        }
+        .clone())
+    }
+}
+
+struct FixtureWorker {
+    _directory: tempfile::TempDir,
+    runner: ResolvedRunner,
+    context: LocalExecutionContext,
+}
+
+impl FixtureWorker {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        // The fixture producer releases only the staged synthetic original.
+        const PROGRAM: &[u8] = b"#!/bin/sh\nexec /bin/cat ./delivery.json\n";
+        let directory = tempfile::tempdir()?;
+        let root = fs::canonicalize(directory.path())?;
+        let program = RepoPath::new("fixture-producer")?;
+        let executable = root.join(program.as_str());
+        fs::write(&executable, PROGRAM)?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        let id = RunnerId::new("runner.fixture")?;
+        let revision = Revision::new(1)?;
+        let timeout = DurationMillis::new(10_000)?;
+        let output = PositiveCount::new(1024 * 1024)?;
+        let definition = RunnerDefinition::new(
+            id.clone(),
+            revision,
+            vec!["owner://team/release_review".parse()?],
+            RunnerBackend::Local,
+            RunnerProgram::Repository(program.clone()),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            RunnerLimits::new(timeout, output, None)?,
+            Vec::new(),
+            Extensions::default(),
+        )?;
+        let runner = resolve_runner(
+            &definition,
+            &RunnerResolutionAuthority {
+                id,
+                revision,
+                backends: BTreeSet::from([RunnerBackend::Local]),
+                repository_programs: BTreeMap::from([(
+                    program,
+                    Sha256Digest::hash_content(PROGRAM),
+                )]),
+                backend_guarantees: BTreeMap::new(),
+                maximum_timeout: timeout,
+                maximum_output_bytes: output,
+                maximum_concurrency: PositiveCount::new(1)?,
+            },
+        )?;
+        Ok(Self {
+            _directory: directory,
+            runner,
+            context: LocalExecutionContext {
+                workspace_root: root,
+                trusted_path: "".into(),
+                secrets: BTreeMap::new(),
+                cancellation: CancellationToken::default(),
+            },
+        })
+    }
+
+    fn acquire(&self, original: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+        let root = &self.context.workspace_root;
+        fs::write(root.join("delivery.json"), original)?;
+        let bindings = InvocationBindings::new(root.clone(), "{}", root.join("unused-output"))?;
+        let execution = dispatch_acquisition(
+            &self.runner,
+            &bindings,
+            AcquisitionBackend::Local {
+                context: &self.context,
+                locked_program: None,
+            },
+        )?;
+        assert_eq!(execution.outcome, ExecutionOutcome::Succeeded);
+        assert!(!execution.output_truncated);
+        assert_eq!(execution.stdout, original);
+        Ok(execution.stdout)
+    }
 }
 
 pub(super) struct SnapshotSeed<'a> {
@@ -93,6 +207,8 @@ pub(super) struct SnapshotFixture {
     campaigns: Vec<CampaignPolicy>,
     pub receipts: BTreeMap<VerificationBinding, RawObjectDigest>,
     required: BTreeMap<ObligationKey, BTreeSet<VerificationBinding>>,
+    signatures: BTreeMap<Sha256Digest, Vec<u8>>,
+    tampered_payload: Option<Sha256Digest>,
 }
 
 #[derive(Clone)]
@@ -107,7 +223,14 @@ struct ReadinessPeer {
 pub(super) enum SnapshotPhase<'a> {
     Legacy,
     Readiness,
+    TamperedReadiness,
     Deployed(&'a CheckedReleaseEvaluationContextV2),
+}
+
+impl SnapshotPhase<'_> {
+    fn is_readiness(self) -> bool {
+        matches!(self, Self::Readiness | Self::TamperedReadiness)
+    }
 }
 
 impl SnapshotFixture {
@@ -169,6 +292,51 @@ impl SnapshotFixture {
         Ok(())
     }
 
+    pub(super) fn enable_test_signatures(
+        &mut self,
+        verifier: &FixtureVerifier,
+    ) -> Result<(), Box<dyn Error>> {
+        let key = KeyPair::generate_ecdsa_p256()?;
+        let public_key = VerificationKey::from_spki(&key.public_key_der()?)?;
+        let previous = Sha256Digest::hash_content(&self.signer.roots);
+        let previous_revocation = Sha256Digest::hash_content(&self.signer.revocation);
+        self.signer.roots = public_key.as_bytes().to_vec();
+        let selected = Sha256Digest::hash_content(&self.signer.roots);
+        self.signer.revocation = serde_json::to_vec(&json!({
+            "trustRoot": selected.to_string(),
+            "signer": self.signer.evidence.credential_digest().to_string(),
+            "revoked": false,
+        }))?;
+        let revocation = Sha256Digest::hash_content(&self.signer.revocation);
+        let policy = &mut self.signer.policy;
+        let validity = &mut policy
+            .eligibility
+            .as_mut()
+            .ok_or("fixture eligibility")?
+            .material_validity;
+        for (previous, selected, role) in [
+            (previous, selected, VerificationMaterialRole::TrustRoots),
+            (
+                previous_revocation,
+                revocation,
+                VerificationMaterialRole::Revocation,
+            ),
+        ] {
+            assert_eq!(policy.required_material.remove(&previous), Some(role));
+            policy.required_material.insert(selected, role);
+            let interval = validity
+                .remove(&previous)
+                .ok_or("fixture material validity")?;
+            validity.insert(selected, interval);
+        }
+        self.signer.signing = Some(Rc::new(FixtureSigning {
+            key,
+            signatures: RefCell::new(BTreeMap::new()),
+        }));
+        verifier.3.replace(Some(public_key));
+        Ok(())
+    }
+
     pub(super) fn seed_phase_from(
         &self,
         session: &PreparedSession,
@@ -213,7 +381,7 @@ impl SnapshotFixture {
         evidence_at: UtcInstant,
         readiness_peer: Option<&ReadinessPeer>,
     ) -> Result<Self, Box<dyn Error>> {
-        if readiness_peer.is_some() && !matches!(phase, SnapshotPhase::Readiness) {
+        if readiness_peer.is_some() && !phase.is_readiness() {
             return Err("fixture peer is scoped to candidate readiness".into());
         }
         let target = seed
@@ -227,7 +395,7 @@ impl SnapshotFixture {
         if target_configuration.as_digest() != seed.subject.target_configuration_digest() {
             return Err("fixture subject differs from the canonical target configuration".into());
         }
-        let runtime_current = if matches!(phase, SnapshotPhase::Readiness) {
+        let runtime_current = if phase.is_readiness() {
             false
         } else {
             let runtime = RuntimeFactsDto::from_exact_json(&seed.runtime_bytes)?;
@@ -275,6 +443,8 @@ impl SnapshotFixture {
             campaigns: Vec::new(),
             receipts: BTreeMap::new(),
             required: BTreeMap::new(),
+            signatures: BTreeMap::new(),
+            tampered_payload: None,
         };
         for (input, original) in fixture.supporting(phase).into_iter().zip([
             fixture.release_bytes.as_slice(),
@@ -296,6 +466,7 @@ impl SnapshotFixture {
         if fixture.expectations.is_empty() {
             return Err("fixture selected no release coordinates".into());
         }
+        fixture.prepare_signatures(phase)?;
         for admitted in fixture.originals.values() {
             retain(&store, admitted.raw_bytes(), |installed| {
                 index.commit_original(installed, admitted)?;
@@ -404,7 +575,7 @@ impl SnapshotFixture {
                 subject: &self.release,
                 digest: self.release_digest,
             },
-            SnapshotPhase::Readiness => return Vec::new(),
+            SnapshotPhase::Readiness | SnapshotPhase::TamperedReadiness => return Vec::new(),
             SnapshotPhase::Deployed(phase) => SupportingRecordExpectation::ReleaseForPhase {
                 subject: &self.release,
                 digest: self.release_digest,
@@ -455,6 +626,12 @@ impl SnapshotFixture {
                 })
                 .collect(),
         )?;
+        let worker = self
+            .signer
+            .signing
+            .as_ref()
+            .map(|_| FixtureWorker::new())
+            .transpose()?;
         for (key, identity) in identities.identities() {
             let Some(expected) = selections.get(key) else {
                 continue;
@@ -478,8 +655,15 @@ impl SnapshotFixture {
                     .get("policy_selection")
                     .ok_or("fixture canonical policy")?,
             )?);
-            let runner = (selection.kind() == EvidenceKind::Test)
-                .then(|| RunnerDigest::hash_content(b"synthetic protected release fixture runner"));
+            let test_worker = worker
+                .as_ref()
+                .filter(|_| selection.kind() == EvidenceKind::Test);
+            let runner = (selection.kind() == EvidenceKind::Test).then(|| {
+                test_worker.map_or_else(
+                    || RunnerDigest::hash_content(b"synthetic protected release fixture runner"),
+                    |worker| worker.runner.identity_v2(),
+                )
+            });
             let structural = CoverageExpectation {
                 evidence_spec_id: source.specification.clone(),
                 evidence_spec_digest: source.specification_digest.as_digest(),
@@ -494,11 +678,9 @@ impl SnapshotFixture {
                 policy_digest: policy.as_digest(),
                 runner_digest: runner.map(RunnerDigest::as_digest),
                 adapter_digest: None,
-                runtime_facts_digest: (!matches!(phase, SnapshotPhase::Readiness))
-                    .then_some(self.runtime_digest),
+                runtime_facts_digest: (!phase.is_readiness()).then_some(self.runtime_digest),
                 profiles: profiles.clone(),
-                release_record_digest: (!matches!(phase, SnapshotPhase::Readiness))
-                    .then_some(self.release_digest),
+                release_record_digest: (!phase.is_readiness()).then_some(self.release_digest),
             };
             let expected = CompleteCoverageExpectation {
                 structural,
@@ -534,10 +716,12 @@ impl SnapshotFixture {
                         runner,
                         run,
                         now: evidence_at,
+                        signing: self.signer.signing.as_deref(),
+                        worker: test_worker,
                     })?)
                 }
             };
-            let deployment = (!matches!(phase, SnapshotPhase::Readiness)).then_some([
+            let deployment = (!phase.is_readiness()).then_some([
                 VerificationObject::Release(self.release_digest),
                 VerificationObject::Runtime(self.runtime_digest),
             ]);
@@ -566,6 +750,35 @@ impl SnapshotFixture {
         Ok(())
     }
 
+    fn prepare_signatures(&mut self, phase: SnapshotPhase<'_>) -> Result<(), Box<dyn Error>> {
+        let Some(signing) = &self.signer.signing else {
+            assert!(!matches!(phase, SnapshotPhase::TamperedReadiness));
+            return Ok(());
+        };
+        let evidence = self.originals.values().map(AdmittedEvidenceV2::raw_bytes);
+        let deployment = (!phase.is_readiness())
+            .then_some([self.release_bytes.as_slice(), self.runtime_bytes.as_slice()]);
+        for bytes in evidence.chain(deployment.into_iter().flatten()) {
+            let digest = Sha256Digest::hash_content(bytes);
+            self.signatures.insert(digest, signing.signature(bytes)?);
+        }
+        if matches!(phase, SnapshotPhase::TamperedReadiness) {
+            let mut entry = self
+                .signatures
+                .first_entry()
+                .ok_or("signed readiness original")?;
+            self.tampered_payload = Some(*entry.key());
+            entry.insert(
+                signing
+                    .key
+                    .sign(b"unrelated fixture original")?
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+        Ok(())
+    }
+
     fn check<'a>(
         &'a self,
         prepared: &'a PreparedObligations<'a>,
@@ -586,14 +799,21 @@ impl SnapshotFixture {
             binding,
         };
         let policy = &self.signer.policy;
-        let material = || {
+        let material = |payload: &[u8]| {
+            let signature = self
+                .signatures
+                .get(&Sha256Digest::hash_content(payload))
+                .map_or(self.signer.signature, Vec::as_slice);
             [
-                (self.signer.roots, VerificationMaterialRole::TrustRoots),
+                (
+                    self.signer.roots.as_slice(),
+                    VerificationMaterialRole::TrustRoots,
+                ),
                 (
                     self.signer.revocation.as_slice(),
                     VerificationMaterialRole::Revocation,
                 ),
-                (self.signer.signature, VerificationMaterialRole::Signature),
+                (signature, VerificationMaterialRole::Signature),
             ]
             .into_iter()
             .map(|(bytes, role)| {
@@ -607,7 +827,7 @@ impl SnapshotFixture {
         let originals = |payload| VerificationOriginals {
             payload,
             payload_digest: Sha256Digest::hash_content(payload),
-            material: material(),
+            material: material(payload),
         };
         let (request, grant) = match binding.object {
             VerificationObject::Release(_) => (
@@ -636,7 +856,12 @@ impl SnapshotFixture {
                     .filter(|peer| &peer.target == target)
                     .map_or(&self.signer.evidence, |peer| &peer.signer);
                 (
-                    VerificationRequest::for_evidence(original, material(), coordinates, policy)?,
+                    VerificationRequest::for_evidence(
+                        original,
+                        material(original.raw_bytes()),
+                        coordinates,
+                        policy,
+                    )?,
                     grant,
                 )
             }
@@ -645,12 +870,24 @@ impl SnapshotFixture {
         let request = request.with_signer_authorization(grant)?;
         self.configure_verifier(verifier, key, &request)?;
         let report = verify_protected_input(&request, verifier, binding.evaluated_at)?;
-        assert_eq!(
-            report.effective_trust(),
-            Some(TrustLevel::SignedCi),
-            "{:?}",
-            report.assessment()
-        );
+        if self.tampered_payload == Some(request.originals().payload_digest) {
+            assert_eq!(report.effective_trust(), None);
+            assert_eq!(report.assessment().status(), VerificationStatus::Unknown);
+            let reasons = report.assessment().reasons();
+            assert!(reasons.contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::Signature,
+            )));
+            assert!(reasons.contains(&VerificationReason::MissingDimension(
+                VerificationDimension::TemporalEligibility,
+            )));
+        } else {
+            assert_eq!(
+                report.effective_trust(),
+                Some(TrustLevel::SignedCi),
+                "{:?}",
+                report.assessment()
+            );
+        }
         Ok((request, report))
     }
 
@@ -1030,6 +1267,8 @@ struct EvidenceSeed<'a> {
     runner: Option<RunnerDigest>,
     run: RunId,
     now: UtcInstant,
+    signing: Option<&'a FixtureSigning>,
+    worker: Option<&'a FixtureWorker>,
 }
 
 fn admit_fixture_result(seed: EvidenceSeed<'_>) -> Result<AdmittedEvidenceV2, Box<dyn Error>> {
@@ -1153,10 +1392,14 @@ fn admit_fixture_result(seed: EvidenceSeed<'_>) -> Result<AdmittedEvidenceV2, Bo
             source.campaign.clone(),
         ),
     };
+    let mut bytes = serde_json::to_vec(&dto)?;
+    if let Some(signing) = seed.signing {
+        signing.signature(&bytes)?;
+    }
+    if let Some(worker) = seed.worker {
+        bytes = worker.acquire(&bytes)?;
+    }
     Ok(admit_evidence_bytes(
-        &serde_json::to_vec(&dto)?,
-        &lineage,
-        &execution,
-        &context,
+        &bytes, &lineage, &execution, &context,
     )?)
 }

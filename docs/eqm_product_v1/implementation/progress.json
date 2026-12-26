@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S177",
+ "next_step": "S178",
  "implementation": "in_progress",
- "local_verification": "S176 completion is conditional on exact-tree macOS arm64 owning and standard gates, schema and package validation, and independent source and evidence review.",
+ "local_verification": "S177 completion is conditional on exact-tree macOS arm64 owning and standard gates, signed lifecycle and refusal controls, schema and package validation, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3196,7 +3196,7 @@
   {
    "id": "S176",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "49de72bdf26ff3382e8d63665b449472f2cd0d06",
    "report": "implementation/reports/S176.md",
    "verification": ["CLI release check reports its actual outcome in shadow and preserves JSON and exit semantics", "unconfigured and reverted enforcement deny the synthetic deployment effect and exact protected activation admits one effect with separately checked completion", "live config, issued authority, time, artifact set and transformation policy are checked at commitment", "acceptance requires exact-tree native owning and standard receipts, public golden, schema freshness, package validation and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3204,11 +3204,12 @@
   },
   {
    "id": "S177",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S177.md",
+   "verification": ["the approved fixture runner yields the exact signed bytes admitted into the lifecycle", "independent detached signature verification over evidence, release and runtime originals feeds readiness, historical replay, issuance, promotion consumption and deployed conformance", "a signature over a different original rejects the signature dimension, withholds timing verification and prevents issuance", "subject, scope, waiver, peer, expiry and promotion controls remain non-authorizing", "acceptance requires exact-tree native owning and standard receipts, focused lifecycle controls, public golden, schema freshness, package validation and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S178",
@@ -3940,10 +3941,10 @@
    "first_step": "S165",
    "last_step": "S178",
    "status": "in_progress",
-   "completed_steps": 12,
+   "completed_steps": 13,
    "total_steps": 14,
-   "accepted_steps": 12,
-   "next_step": "S177"
+   "accepted_steps": 13,
+   "next_step": "S178"
   },
   {
    "id": "EQM-P13",
@@ -5292,7 +5293,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S177",
+ "first_unfinished_original_step": "S178",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

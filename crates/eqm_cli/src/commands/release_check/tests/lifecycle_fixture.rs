@@ -27,7 +27,9 @@ use eqm_application::{
     prepare_expected_selections, prepare_obligation_identities,
 };
 use eqm_domain::{RawObjectDigest, ReleaseLifecycleTimeError, Sha256Digest, UtcInstant};
-use eqm_engine::{EvaluationMode, ReleaseCheck, VerificationObject};
+use eqm_engine::{
+    EvaluationMode, ReleaseCheck, VerificationDimension, VerificationObject, VerificationReason,
+};
 use eqm_protocol::{
     CanonicalInstant, CheckedReleaseEvaluationContextV2, FactValueDto,
     RELEASE_EVALUATION_CONTEXT_SCHEMA_V2, ReleaseEvaluationContextV2Dto,
@@ -151,6 +153,7 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
                 }
             }
         })?;
+    authority.enable_lifecycle_test_signatures()?;
     let observed_release_bytes = fs::read(&receipt_path)?;
     let (_, observed_release) = ReleaseRecordDto::decode(&observed_release_bytes)?;
     let observed_release_raw = RawObjectDigest::hash_content(&observed_release_bytes);
@@ -772,11 +775,21 @@ fn verify_current_readiness(
     historical_evaluator: &ProtectedEvaluatorReceipt,
 ) -> Result<IssuedReleaseAuthorization, Box<dyn Error>> {
     let mut issued_authorization = None;
-    for (time, status) in [
-        ("2026-08-08T00:00:03Z", CurrentAcceptanceStatus::Acceptable),
+    for (time, status, evidence_phase) in [
+        (
+            "2026-08-08T00:00:03Z",
+            CurrentAcceptanceStatus::Acceptable,
+            SnapshotPhase::Readiness,
+        ),
+        (
+            "2026-08-08T00:00:03.000000001Z",
+            CurrentAcceptanceStatus::Unacceptable,
+            SnapshotPhase::TamperedReadiness,
+        ),
         (
             "2026-08-09T00:00:03Z",
             CurrentAcceptanceStatus::Unacceptable,
+            SnapshotPhase::Readiness,
         ),
     ] {
         let now = time.parse()?;
@@ -795,7 +808,7 @@ fn verify_current_readiness(
             &prepared,
             &identities,
             verifier,
-            SnapshotPhase::Readiness,
+            evidence_phase,
             readiness_at,
         )?;
         let current = fixture
@@ -813,6 +826,28 @@ fn verify_current_readiness(
         assert_eq!(result.decision(), archive.reference().decision());
         assert_ne!(result.current_evaluation(), result.decision());
         assert_eq!(result.status(), status, "{time}: {:?}", result.reasons());
+        if matches!(evidence_phase, SnapshotPhase::TamperedReadiness) {
+            assert!(result.reasons().iter().any(|reason| matches!(
+                reason,
+                CurrentAcceptanceReason::Verification(
+                    VerificationObject::Evidence(_),
+                    VerificationReason::RejectedDimension(VerificationDimension::Signature),
+                )
+            )));
+            for unrelated in [
+                CurrentAcceptanceReason::ExpiredDecision,
+                CurrentAcceptanceReason::CurrentTimeMismatch,
+                CurrentAcceptanceReason::ScopeChanged,
+                CurrentAcceptanceReason::TrustChanged,
+            ] {
+                assert!(!result.reasons().contains(&unrelated), "{unrelated:?}");
+            }
+            assert!(matches!(
+                issue_release_authorization(authorization, archive, &current, now, evaluator),
+                Err(ReleaseAuthorizationIssueError::CurrentAcceptance)
+            ));
+            continue;
+        }
         assert_eq!(
             result
                 .reasons()
