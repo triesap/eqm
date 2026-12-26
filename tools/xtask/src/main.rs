@@ -819,13 +819,59 @@ fn fuzz() -> Result<()> {
 }
 
 fn benchmark() -> Result<()> {
-    cargo([
+    let mut development = Command::new("cargo");
+    development.args([
         "run",
         "--release",
         "--package",
         "eqm-benchmarks",
         "--locked",
-    ])
+    ]);
+    let development = benchmark_output(development)?;
+    let mut metrics: Value = serde_json::from_slice(&development.stdout).map_err(Error::json)?;
+
+    let mut deployed = Command::new("cargo");
+    deployed.env("EQM_MEASURE_DEPLOYED_FIXTURE", "1").args([
+        "test",
+        "--release",
+        "--locked",
+        "--package",
+        "eqm",
+        "--bin",
+        "eqm",
+        "application_release_phases_bind_readiness_and_verified_deployment",
+        "--",
+        "--nocapture",
+    ]);
+    let deployed = benchmark_output(deployed)?;
+    let stdout = String::from_utf8_lossy(&deployed.stdout);
+    let mut samples = stdout.lines().filter_map(|line| {
+        line.split_once("eqm_deployed_benchmark ")
+            .map(|(_, metrics)| metrics)
+    });
+    let report = samples
+        .next()
+        .ok_or_else(|| Error::message("missing deployed benchmark measurements"))?;
+    if samples.next().is_some() {
+        return Err(Error::message("duplicate deployed benchmark measurements"));
+    }
+    metrics["deployed"] = serde_json::from_str(report).map_err(Error::json)?;
+    println!("{}", serde_json::to_string(&metrics).map_err(Error::json)?);
+    Ok(())
+}
+
+fn benchmark_output(mut command: Command) -> Result<Output> {
+    command.current_dir(repository_root());
+    let display = format!("{command:?}");
+    let output = command
+        .output()
+        .map_err(|source| Error::spawn(display.clone(), source))?;
+    if !output.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&output.stdout));
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        return Err(Error::status(display, output.status.code()));
+    }
+    Ok(output)
 }
 
 fn check_package() -> Result<()> {

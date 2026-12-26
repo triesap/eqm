@@ -384,6 +384,8 @@ dependencies = [
  "eqm_engine",
  "eqm_manifest",
  "eqm_mcp",
+ "eqm_protocol",
+ "eqm_runner",
  "serde_json",
  "tempfile",
 ]

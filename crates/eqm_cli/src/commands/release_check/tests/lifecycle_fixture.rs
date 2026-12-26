@@ -393,6 +393,35 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
             coordinate.surface.as_str() == "account.create.signup.identifier"
         }) && finding.reason == ReleaseExposureReason::RequiredDisabled
     }));
+    let benchmark_runtime = std::env::var_os("EQM_MEASURE_DEPLOYED_FIXTURE").is_some();
+    let mut runtime_samples = Vec::new();
+    if benchmark_runtime {
+        for _ in 0..7 {
+            let started = std::time::Instant::now();
+            let measured = deployed_fixture
+                .with_inputs(
+                    &prepared,
+                    &identities,
+                    verifier,
+                    &BTreeSet::new(),
+                    &supporting,
+                    |inputs| {
+                        phase.evaluate_consumed_deployment(
+                            &prepared,
+                            inputs,
+                            &readiness,
+                            &consumption,
+                        )
+                    },
+                )?
+                .ok_or("timed deployment decision")?;
+            runtime_samples.push(u64::try_from(started.elapsed().as_micros())?);
+            let measured = measured.conformance();
+            assert_eq!(measured.decision().digest(), result.decision().digest());
+            assert_eq!(measured.exposure().status(), ReleaseCheck::Mismatch);
+            assert!(measured.exposure().runtime_matches_context());
+        }
+    }
     let reencoded_original = serde_json::to_vec_pretty(&ReleaseRecordDto::from(&observed_release))?;
     let (_, reencoded_release) = ReleaseRecordDto::decode(&reencoded_original)?;
     assert_eq!(
@@ -460,6 +489,46 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
     )?;
     drop(supporting);
     let selected_receipts = deployed_fixture.receipts.clone();
+    if benchmark_runtime {
+        deployed_fixture
+            .receipts
+            .retain(|binding, _| !matches!(binding.object, VerificationObject::Runtime(_)));
+        assert!(deployed_fixture.receipts.len() < selected_receipts.len());
+        let unverified_supporting = deployed_fixture.supporting(deployed);
+        let unverified_runtime = deployed_fixture
+            .with_inputs(
+                &prepared,
+                &identities,
+                verifier,
+                &BTreeSet::new(),
+                &unverified_supporting,
+                |inputs| {
+                    phase.evaluate_consumed_deployment(&prepared, inputs, &readiness, &consumption)
+                },
+            )?
+            .ok_or("decision with unverified runtime input")?;
+        let exposure = unverified_runtime.conformance().exposure();
+        assert_eq!(exposure.status(), ReleaseCheck::Unknown);
+        assert!(!exposure.runtime_matches_context());
+        assert!(
+            exposure
+                .findings()
+                .iter()
+                .any(|finding| { finding.reason == ReleaseExposureReason::UnverifiedObservation })
+        );
+        drop(unverified_supporting);
+        deployed_fixture.receipts = selected_receipts.clone();
+        println!(
+            "eqm_deployed_benchmark {}",
+            json!({
+                "verified_runtime_samples_us": runtime_samples,
+                "decision_bytes": result.decision().bytes().len(),
+                "supporting_originals": raw.len(),
+                "verified_runtime_exposure": "mismatch",
+                "unverified_runtime_exposure": "unknown",
+            })
+        );
+    }
     deployed_fixture.receipts.retain(|binding, _| {
         binding.object != VerificationObject::Release(observed_release.record_digest())
     });

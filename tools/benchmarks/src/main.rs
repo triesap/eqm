@@ -1,11 +1,9 @@
 //! Deterministic performance checks for EQM's production paths.
 
-use eqm_application::PolicySelectionRequest;
-use eqm_application::session::{SessionRequest, prepare};
+use eqm_application::session::{PreparationLimits, SessionRequest, prepare};
 use eqm_domain::{TargetId, UnitId};
 use eqm_engine::{AffectedIndexes, ChangedFile, analyze_affected_set};
 use eqm_manifest::canonicalize_graph;
-use eqm_mcp::{McpResourceUri, PreparedMcpSession, read_resource};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -18,10 +16,26 @@ use std::time::{Duration, Instant};
 const UNITS: usize = 10_000;
 const SURFACES: usize = UNITS - 2;
 const REQUIREMENTS: usize = 100_000;
+const SCALE_TRAVERSAL_ENTRIES: usize = UNITS + 16;
 const COLD_VALIDATE_LIMIT_MS: u64 = 10_000;
-const WARM_CONTEXT_LIMIT_US: u64 = 250_000;
+const POPULATED_CONTEXT_LIMIT_US: u64 = 250_000;
 const AFFECTED_LIMIT_MS: u64 = 2_000;
 const PEAK_MEMORY_LIMIT_BYTES: u64 = 1_073_741_824;
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod populated;
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+)))]
+mod populated {
+    pub(super) fn measure() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        Err("the populated native benchmark requires a supported Unix host".into())
+    }
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -64,7 +78,17 @@ fn supervise_worker() -> Result<(), Box<dyn Error>> {
     }
     metrics["actual_peak_bytes"] = json!(peak_rss_bytes);
     require_below(&metrics, "cold_validate_ms", COLD_VALIDATE_LIMIT_MS)?;
-    require_below(&metrics, "warm_context_us", WARM_CONTEXT_LIMIT_US)?;
+    let contexts = metrics["populated"]["samples_us"]["populated_context"]
+        .as_array()
+        .filter(|samples| !samples.is_empty())
+        .ok_or("missing populated context samples")?;
+    if contexts.iter().any(|sample| {
+        sample
+            .as_u64()
+            .is_none_or(|elapsed| elapsed >= POPULATED_CONTEXT_LIMIT_US)
+    }) {
+        return Err("populated context samples exceeded the existing benchmark ceiling".into());
+    }
     require_below(&metrics, "affected_ms", AFFECTED_LIMIT_MS)?;
     if peak_rss_bytes >= PEAK_MEMORY_LIMIT_BYTES {
         return Err(format!(
@@ -106,8 +130,15 @@ fn require_below(metrics: &Value, name: &str, limit: u64) -> Result<(), Box<dyn 
 fn worker() -> Result<(), Box<dyn Error>> {
     let repository = materialize_scale_fixture()?;
     let evaluated_at = "2026-08-08T00:00:00Z".parse()?;
+    let mut limits = PreparationLimits::default();
+    // This controlled fixture adds discovery directories and workspace
+    // metadata to the declared 10,000 authority files.
+    limits.workspace.traversal.entries = SCALE_TRAVERSAL_ENTRIES;
     let cold_started = Instant::now();
-    let workspace = prepare(&SessionRequest::new(None, evaluated_at), repository.path())?;
+    let workspace = prepare(
+        &SessionRequest::new(None, evaluated_at).with_limits(limits),
+        repository.path(),
+    )?;
     let cold_validate_ms = duration_millis(cold_started.elapsed())?;
 
     let graph = workspace.finalized().graph();
@@ -129,17 +160,6 @@ fn worker() -> Result<(), Box<dyn Error>> {
         let canonical = canonicalize_graph(graph)?;
         (canonical.bytes().len(), duration_millis(started.elapsed())?)
     };
-    let selection = PolicySelectionRequest::development(None, Vec::new());
-    let session = PreparedMcpSession::new(&workspace, &selection);
-    let context_uri = McpResourceUri::Context(UnitId::new("bench.scale.flow.unit05000")?);
-    let _ = read_resource(&session, &context_uri)?;
-    let context_started = Instant::now();
-    let context = read_resource(&session, &context_uri)?;
-    let warm_context_us = duration_micros(context_started.elapsed())?;
-    if !context.text.contains("bench.scale.flow.unit05000") {
-        return Err("warm context did not return the requested production unit".into());
-    }
-
     let all_units = graph
         .surfaces()
         .keys()
@@ -163,20 +183,26 @@ fn worker() -> Result<(), Box<dyn Error>> {
     }
 
     let logical_cpus = std::thread::available_parallelism()?.get();
+    let fixture_digest = workspace.workspace_digest().to_string();
+    drop(workspace);
+    drop(indexes);
+    drop(affected);
+    let populated = populated::measure()?;
     println!(
         "{}",
         serde_json::to_string(&json!({
             "units": unit_count,
             "requirements": requirement_count,
             "authority_documents": UNITS,
+            "scale_traversal_entries": SCALE_TRAVERSAL_ENTRIES,
             "cold_validate_ms": cold_validate_ms,
-            "warm_context_us": warm_context_us,
             "affected_ms": affected_ms,
             "canonical_ms": canonical_ms,
             "canonical_bytes": canonical_bytes,
-            "fixture_digest": workspace.workspace_digest().to_string(),
+            "fixture_digest": fixture_digest,
             "logical_cpus": logical_cpus,
             "memory_measurement": "supervisor sampled child RSS with ps",
+            "populated": populated,
         }))?
     );
     thread::sleep(Duration::from_millis(250));
