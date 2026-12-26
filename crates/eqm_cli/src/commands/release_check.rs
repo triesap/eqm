@@ -10,6 +10,8 @@ use eqm_application::AuthorityError;
 #[cfg(test)]
 use eqm_application::evaluation::local_acquisition_profiles;
 use eqm_application::release::prepare_release_candidate;
+#[cfg(test)]
+use eqm_application::source::{repository_identity, source_commit};
 use eqm_domain::{
     Diagnostic, DiagnosticCode, ReleaseRecord, RepoPath, Severity, TargetId, UnitId, UtcInstant,
 };
@@ -485,82 +487,6 @@ fn limit_exposure_diagnostics<'a>(
         )?);
     }
     Ok(diagnostics)
-}
-
-#[cfg(test)]
-fn evidence_coordinate_matches(
-    session: &PreparedSession,
-    key: &eqm_engine::ObligationKey,
-    evidence: &EvidenceResultDto,
-    record: &ReleaseRecordDto,
-    profile_values: &[eqm_protocol::ProfileValueDto],
-) -> bool {
-    // RF79: an ordinary per-target evidence result can only satisfy the exact
-    // target coordinate it was produced for. Provider and TargetSet (scenario/
-    // end-to-end) scope requires complete exact subject, configuration,
-    // participant and dependency authority; until that representation is
-    // integrated by its owning later step these coordinates must fail closed
-    // rather than accept an unrestricted-provider or any-member-target-set
-    // shortcut. They stay visible as Missing/Unknown and can never produce
-    // Pass or Conditional.
-    let ScopeSubject::Target(target) = &key.subject else {
-        return false;
-    };
-    if evidence.target != target.as_str()
-        || evidence.unit != key.unit.as_str()
-        || !evidence.requirements.contains(key.requirement.as_str())
-        || !evidence.facets.contains(&key.facet.to_string())
-    {
-        return false;
-    }
-    let matching = session
-        .finalized()
-        .graph()
-        .bindings()
-        .values()
-        .filter(|binding| binding.target() == target && binding.unit().as_str() == evidence.unit)
-        .flat_map(|binding| {
-            binding
-                .evidence()
-                .values()
-                .filter(move |specification| {
-                    specification.requirements().contains(&key.requirement)
-                        && specification.facets().contains(&key.facet)
-                        && specification.kind().to_string() == evidence.kind
-                })
-                .map(move |specification| {
-                    Sha256Digest::hash_content(
-                        format!("{}:{}", binding.id(), specification.id()).as_bytes(),
-                    )
-                })
-        })
-        .collect::<Vec<_>>();
-    matching.len() == 1
-        && evidence.evidence_spec_digest == matching[0].to_string()
-        && evidence.binding_digest == matching[0].to_string()
-        && evidence.contract_digest == session.workspace_digest().to_string()
-        && evidence.policy_digest == session.workspace_digest().to_string()
-        && evidence.profile_values == profile_values
-        && evidence.release_record_digest.as_deref() == Some(record.record_digest.as_str())
-}
-
-#[cfg(test)]
-fn repository_identity(root: &Path) -> Result<String, Box<dyn Error>> {
-    Ok(eqm_application::source::repository_identity(root)?
-        .as_str()
-        .to_owned())
-}
-
-#[cfg(test)]
-fn git_output(root: &Path, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
-    let output = Command::new("git")
-        .args(arguments)
-        .current_dir(root)
-        .output()?;
-    if !output.status.success() {
-        return Err("Git identity acquisition failed".into());
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 fn gate(value: ReleaseGateStatus) -> &'static str {
@@ -2807,7 +2733,7 @@ key = "/signup"
         fs::write(inner.join("inner.txt"), "one\n")?;
         fixture_git(&inner, &["add", "inner.txt"])?;
         fixture_git(&inner, &["commit", "-qm", "inner"])?;
-        let head = git_output(&inner, &["rev-parse", "HEAD"])?;
+        let head = source_commit(&inner)?;
         std::os::unix::fs::symlink(external.path(), root.join("escape"))?;
         fixture_git(
             root,
@@ -2815,7 +2741,7 @@ key = "/signup"
                 "update-index",
                 "--add",
                 "--cacheinfo",
-                &format!("160000,{head},escape/sub"),
+                &format!("160000,{},escape/sub", head.as_str()),
             ],
         )?;
         let parsed = release_invocation("pass")?;
@@ -2921,8 +2847,8 @@ key = "/signup"
             evaluation::prepare_scope(&session, None, &["audience.default".to_owned()], &[])?;
         let profile_values = local_acquisition_profiles(scope.selection())?;
         let profiles = serde_json::to_value(&profile_values)?;
-        let commit = git_output(repository.path(), &["rev-parse", "HEAD"])?;
-        let repository_identity = repository_identity(repository.path())?;
+        let commit = source_commit(repository.path())?.as_str().to_owned();
+        let repository_identity = repository_identity(repository.path())?.as_str().to_owned();
         let repository_digest =
             Sha256Digest::hash_content(repository_identity.as_bytes()).to_string();
         let workspace_digest = session.workspace_digest().to_string();
@@ -2976,7 +2902,6 @@ key = "/signup"
         };
         let results = repository.path().join(".eqm/results");
         fs::create_dir_all(&results)?;
-        let mut evidence_dtos = Vec::new();
         for (coordinate, unit, requirements, facets) in [
             (
                 "binding.web.signup:identifier_behavior",
@@ -3053,6 +2978,7 @@ key = "/signup"
             }
             let evidence_digest = seal_evidence(&mut evidence)?;
             let evidence_bytes = serde_json::to_vec(&evidence)?;
+            EvidenceResultDto::decode(&evidence_bytes)?;
             fs::write(
                 results.join(format!(
                     "{}.json",
@@ -3060,17 +2986,6 @@ key = "/signup"
                 )),
                 &evidence_bytes,
             )?;
-            evidence_dtos.push(EvidenceResultDto::from_json(&evidence_bytes)?);
-        }
-        let record_dto: ReleaseRecordDto = serde_json::from_value(record)?;
-        for key in scope.derivation().obligations.keys().filter(
-            |key| matches!(&key.subject, ScopeSubject::Target(target) if target.as_str() == "web"),
-        ) {
-            if !evidence_dtos.iter().any(|evidence| {
-                evidence_coordinate_matches(&session, key, evidence, &record_dto, &profile_values)
-            }) {
-                return Err(format!("generated evidence did not match obligation {key:?}").into());
-            }
         }
         Ok(repository)
     }

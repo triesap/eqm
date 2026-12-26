@@ -215,6 +215,9 @@ discovery declines `--offline`. Use `eqm attest --decision DIGEST` to emit
 an unsigned in-toto statement for an exact decision retained in the
 workspace's archive. The digest includes its `sha256:` prefix. Selection
 of a recorded decision excludes evidence paths and evaluation overrides.
+The v1 evidence-only form records unsigned provenance and leaves conformance
+and equivalence unknown. Release and attestation verdicts come from evaluated
+decisions.
 Standalone `attest` refuses `--signer` while signer authority is unavailable.
 An operator-configured host can admit `--signer ID` with the approved
 `--decision DIGEST`. The default output delivers the DSSE envelope directly.

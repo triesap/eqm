@@ -4,23 +4,22 @@ use super::{CommandExecution, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest, prepare};
-use eqm_application::evaluation::local_acquisition_profiles;
+use eqm_application::legacy_attestation::attest_evidence;
+#[cfg(test)]
+use eqm_application::legacy_attestation::read_evidence_result;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 use eqm_application::trust::decision_signing::{AttestationSigningAuthority, sign_stored_decision};
-use eqm_domain::{RepoPath, Sha256Digest, ToolVersion, UtcInstant};
-use eqm_protocol::{
-    AttestResultDto, AttestationPredicateDto, AttestationSubjectDto, CommandIdentity,
-    EvaluationModeDto, EvidenceResultDto, EvidenceSubjectDto, InTotoStatementDto,
-    InvocationContextDto, ReportEnvelope, SubjectDigestDto,
-};
+use eqm_domain::{RepoPath, Sha256Digest};
+#[cfg(test)]
+use eqm_protocol::EvidenceResultDto;
+use eqm_protocol::{AttestResultDto, CommandIdentity, ReportEnvelope};
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Emits one unsigned statement without acquiring or reevaluating evidence.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -184,83 +183,8 @@ fn execute_legacy(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, B
     if paths.is_empty() {
         return Err("attestation requires at least one validated evidence result".into());
     }
-    let evidence = read_evidence_set(&session, &paths)?;
-    let evaluation_subject = common_subject(&evidence)?;
-    validate_subject_binding(&session, &evaluation_subject)?;
-    let evidence_digests = evidence
-        .iter()
-        .map(|value| value.result_digest.clone())
-        .collect::<BTreeSet<_>>();
-    let policy_digest = common_required(
-        evidence.iter().map(|value| value.policy_digest.as_str()),
-        "policy digest",
-    )?;
-    if policy_digest != session.workspace_digest().to_string() {
-        return Err("evidence policy digest does not bind the prepared workspace".into());
-    }
-    let runtime_facts_digest = common_optional(
-        evidence
-            .iter()
-            .map(|value| value.runtime_facts_digest.as_deref()),
-        "runtime facts digest",
-    )?;
-    let release_record_digest = common_optional(
-        evidence
-            .iter()
-            .map(|value| value.release_record_digest.as_deref()),
-        "release record digest",
-    )?;
-    let profile_values = local_acquisition_profiles(scope.selection())?;
-    if evidence
-        .iter()
-        .any(|value| value.profile_values != profile_values)
-    {
-        return Err("evidence profile values do not bind the prepared selection".into());
-    }
-    let release_status = if release_record_digest.is_some() {
-        "unknown"
-    } else {
-        "not_applicable"
-    };
-    let subject_coordinates = evidence
-        .iter()
-        .map(|value| {
-            let digest = value
-                .subject
-                .target_configuration_digest
-                .strip_prefix("sha256:")
-                .ok_or("target configuration digest")?;
-            Ok((format!("target:{}", value.target), digest.to_owned()))
-        })
-        .collect::<Result<BTreeSet<_>, Box<dyn Error>>>()?;
-    let subjects = subject_coordinates
-        .into_iter()
-        .map(|(name, sha256)| AttestationSubjectDto {
-            name,
-            digest: SubjectDigestDto { sha256 },
-        })
-        .collect();
-    let statement = InTotoStatementDto::new(
-        subjects,
-        AttestationPredicateDto {
-            tool_version: ToolVersion::CURRENT.as_str().to_owned(),
-            command: "attest".to_owned(),
-            workspace_digest: session.workspace_digest().to_string(),
-            policy_digest,
-            profile_values,
-            evaluation_subject,
-            evidence_digests,
-            runtime_facts_digest,
-            release_record_digest,
-            trust_config_digest: trust_config_digest(&session).to_string(),
-            evaluated_at: evaluated_at()?.to_string(),
-            // The unsigned path has no verifier that can establish either verdict.
-            conformance: "unknown".to_owned(),
-            equivalence: "unknown".to_owned(),
-            release_status: release_status.to_owned(),
-            waivers: BTreeSet::new(),
-        },
-    )?;
+    let at = eqm_application::host_evaluation_second()?;
+    let statement = attest_evidence(&session, &paths, &scope, at)?;
     let result = AttestResultDto {
         kind: CommandIdentity::Attest,
         statement,
@@ -271,7 +195,7 @@ fn execute_legacy(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, B
         ReportEnvelope::new(
             CommandIdentity::Attest,
             Some(session.workspace_digest()),
-            context(offline)?,
+            crate::session::inspection_context(offline, at)?,
             Some(result),
             evaluation::scope_diagnostics(scope.derivation())?
                 .iter()
@@ -359,129 +283,16 @@ pub(super) fn optional_input_paths(
     Ok(names.into_iter().map(|name| directory.join(name)).collect())
 }
 
+#[cfg(test)]
 pub(super) fn read_evidence_set(
     session: &PreparedSession,
     paths: &[PathBuf],
 ) -> Result<Vec<EvidenceResultDto>, Box<dyn Error>> {
-    Ok(read_evidence_originals(session, paths)?
-        .into_iter()
-        .map(|(record, _)| record)
-        .collect())
-}
-
-pub(super) type EvidenceOriginal = (EvidenceResultDto, Vec<u8>);
-
-pub(super) fn read_evidence_originals(
-    session: &PreparedSession,
-    paths: &[PathBuf],
-) -> Result<Vec<EvidenceOriginal>, Box<dyn Error>> {
     let mut remaining = eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES;
     paths
         .iter()
-        .map(|path| read_evidence(session, path, &mut remaining))
+        .map(|path| read_evidence_result(session.repository_root(), path, &mut remaining))
         .collect()
-}
-
-fn read_evidence(
-    session: &PreparedSession,
-    path: &Path,
-    remaining: &mut usize,
-) -> Result<EvidenceOriginal, Box<dyn Error>> {
-    use eqm_manifest::confined::{ConfinedFile, ConfinedReadError};
-
-    let root = session.repository_root();
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| "evidence escaped repository confinement")?;
-    let bounded_error = |error| -> Box<dyn Error> {
-        match error {
-            ConfinedReadError::Symlink
-            | ConfinedReadError::WrongType
-            | ConfinedReadError::TooLarge => "evidence must be a bounded regular file".into(),
-            _ => error.into(),
-        }
-    };
-    let file = ConfinedFile::open(root, relative).map_err(bounded_error)?;
-    if file.byte_len() > *remaining as u64 {
-        return Err("evidence batch exceeds the aggregate byte limit".into());
-    }
-    let bytes = file
-        .read(eqm_domain::MAX_RAW_EVIDENCE_BYTES, remaining)
-        .map_err(bounded_error)?;
-    Ok((EvidenceResultDto::decode(&bytes)?, bytes))
-}
-
-fn common_subject(evidence: &[EvidenceResultDto]) -> Result<EvidenceSubjectDto, Box<dyn Error>> {
-    let first = evidence.first().ok_or("evidence required")?.subject.clone();
-    if evidence.iter().any(|value| value.subject != first) {
-        return Err("evidence subjects do not match exactly".into());
-    }
-    Ok(first)
-}
-
-fn validate_subject_binding(
-    session: &PreparedSession,
-    subject: &EvidenceSubjectDto,
-) -> Result<(), Box<dyn Error>> {
-    let repository: eqm_domain::RepositoryIdentity = subject.repository.parse()?;
-    let current_repository = repository_identity(session.repository_root())?;
-    let current_commit = git_output(session.repository_root(), &["rev-parse", "HEAD"])?;
-    if Sha256Digest::hash_content(repository.as_str().as_bytes()).to_string()
-        != subject.repository_id_digest
-        || subject.target_configuration_digest != session.workspace_digest().to_string()
-        || repository.as_str() != current_repository
-        || subject.source_commit != current_commit
-    {
-        return Err("evidence subject does not bind the prepared workspace".into());
-    }
-    let _: eqm_domain::SourceCommit = subject.source_commit.parse()?;
-    let _: Sha256Digest = subject.target_configuration_digest.parse()?;
-    Ok(())
-}
-
-pub(super) fn repository_identity(root: &Path) -> Result<String, Box<dyn Error>> {
-    Ok(eqm_application::source::repository_identity(root)?
-        .as_str()
-        .to_owned())
-}
-
-pub(super) fn git_output(root: &Path, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
-    let output = Command::new("git")
-        .args(arguments)
-        .current_dir(root)
-        .output()?;
-    if !output.status.success() {
-        return Err("Git identity acquisition failed".into());
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-}
-
-fn common_required<'a>(
-    mut values: impl Iterator<Item = &'a str>,
-    name: &str,
-) -> Result<String, Box<dyn Error>> {
-    let first = values.next().ok_or("evidence required")?.to_owned();
-    if values.any(|value| value != first) {
-        return Err(format!("evidence {name} values differ").into());
-    }
-    Ok(first)
-}
-
-fn common_optional<'a>(
-    mut values: impl Iterator<Item = Option<&'a str>>,
-    name: &str,
-) -> Result<Option<String>, Box<dyn Error>> {
-    let first = values.next().ok_or("evidence required")?.map(str::to_owned);
-    if values.any(|value| value != first.as_deref()) {
-        return Err(format!("evidence {name} values differ").into());
-    }
-    Ok(first)
-}
-
-pub(super) fn trust_config_digest(session: &PreparedSession) -> Sha256Digest {
-    Sha256Digest::hash_content(
-        format!("eqm:v1:trust-config\0{}", session.workspace_digest()).as_bytes(),
-    )
 }
 
 fn option<'a>(parsed: &'a ParsedCli, name: &str) -> Option<&'a str> {
@@ -504,28 +315,16 @@ fn option_values(parsed: &ParsedCli, name: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn evaluated_at() -> Result<UtcInstant, Box<dyn Error>> {
-    Ok(eqm_application::host_evaluation_second()?)
-}
-
-fn context(offline: bool) -> Result<InvocationContextDto<(), ()>, Box<dyn Error>> {
-    Ok(InvocationContextDto::new(
-        EvaluationModeDto::Development,
-        Vec::new(),
-        None,
-        None,
-        offline,
-        evaluated_at()?,
-    )?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::{ParseOutcome, parse};
+    use eqm_application::evaluation::local_acquisition_profiles;
+    use eqm_application::source::{repository_identity, source_commit};
     use serde_json::Value;
     use serde_json::json;
     use std::fs;
+    use std::process::Command;
 
     #[test]
     fn archived_attestation_rejects_selection_overrides_before_workspace_access()
@@ -619,7 +418,7 @@ mod tests {
         let session = prepare(&request, session_root)?;
         let path = session.repository_root().join("result.json");
         fs::write(&path, b"{}")?;
-        let error = read_evidence(&session, &path, &mut 1)
+        let error = read_evidence_result(session.repository_root(), &path, &mut 1)
             .err()
             .ok_or("attestation read beyond the aggregate budget")?;
         assert_eq!(
@@ -695,15 +494,15 @@ mod tests {
         let (scope, _) = evaluation::prepare_scope(&session, None, &[], &[])?;
         let profiles = serde_json::to_value(local_acquisition_profiles(scope.selection())?)?;
         let repository = repository_identity(root)?;
-        let commit = git_output(root, &["rev-parse", "HEAD"])?;
+        let commit = source_commit(root)?;
         let digest = session.workspace_digest().to_string();
         let mut evidence = json!({
             "schema": eqm_protocol::EVIDENCE_RESULT_SCHEMA.to_string(),
             "subject": {
-                "repository": repository,
+                "repository": repository.as_str(),
                 "repository_id_digest": Sha256Digest::hash_content(b"https://github.com/example/project").to_string(),
                 "scope": {"kind":"target", "target":"android"},
-                "source_commit": commit,
+                "source_commit": commit.as_str(),
                 "build_id": null,
                 "artifact_digest": null,
                 "target_configuration_digest": digest,
@@ -731,10 +530,8 @@ mod tests {
         let sealed = seal(&mut evidence)?;
         let result_root = root.join(".eqm/results");
         fs::create_dir_all(&result_root)?;
-        fs::write(
-            result_root.join(format!("{}.json", sealed.trim_start_matches("sha256:"))),
-            serde_json::to_vec(&evidence)?,
-        )?;
+        let original = result_root.join(format!("{}.json", sealed.trim_start_matches("sha256:")));
+        fs::write(&original, serde_json::to_vec(&evidence)?)?;
         let ParseOutcome::Run(parsed) = parse(["attest", "--format", "json", "--no-progress"])?
         else {
             return Err("unexpected help".into());
@@ -754,6 +551,10 @@ mod tests {
             execution.payload.json["result"]["statement"]["predicate"]["waivers"],
             json!([])
         );
+        let predicate = &execution.payload.json["result"]["statement"]["predicate"];
+        assert_eq!(predicate["conformance"], "unknown");
+        assert_eq!(predicate["equivalence"], "unknown");
+        assert_eq!(predicate["release_status"], "unknown");
         let ParseOutcome::Run(parsed) = parse(["attest", "--decision", &sealed])? else {
             return Err("unexpected help".into());
         };
@@ -771,6 +572,38 @@ mod tests {
             failure.error.code,
             eqm_protocol::CommandFailureCode::UnavailableWorkspace
         );
+        let other_repository = crate::test_support::example_repository()?;
+        let other_policy = other_repository
+            .path()
+            .join("eqm/policies/consumer.critical_flow.toml");
+        let policy = fs::read_to_string(&other_policy)?;
+        let foreign_policy = policy.replace("Consumer critical flow policy", "Foreign policy");
+        assert_ne!(policy, foreign_policy);
+        fs::write(other_policy, foreign_policy)?;
+        let other_session = prepare(&request, other_repository.path())?;
+        let (other_scope, _) = evaluation::prepare_scope(&other_session, None, &[], &[])?;
+        let Err(error) = attest_evidence(
+            &session,
+            std::slice::from_ref(&original),
+            &other_scope,
+            session.evaluation_time(),
+        ) else {
+            return Err("foreign prepared scope emitted an evidence statement".into());
+        };
+        assert_eq!(
+            error.to_string(),
+            "evidence statement scope does not bind the prepared workspace"
+        );
+        evidence["observed_at"] = json!("2026-08-07T12:00:01Z");
+        fs::write(&original, serde_json::to_vec(&evidence)?)?;
+        let ParseOutcome::Run(tampered) = parse(["attest", "--format", "json", "--no-progress"])?
+        else {
+            return Err("unexpected help".into());
+        };
+        let Err(error) = execute(tampered, root) else {
+            return Err("changed original emitted an evidence statement".into());
+        };
+        assert_eq!(error.to_string(), "evidence result digest mismatch");
         Ok(())
     }
 

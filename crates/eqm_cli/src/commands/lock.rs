@@ -1,11 +1,12 @@
 //! Explicit local exact-pin acquisition and deterministic lock replacement.
 
-use super::{CommandExecution, attest};
+use super::CommandExecution;
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
+use eqm_application::source::{repository_identity, source_commit};
 use eqm_domain::{
-    AdapterId, FragmentId, RepoPath, Revision, SelectorText, Sha256Digest, SourceCommit, UtcInstant,
+    AdapterId, FragmentId, RepoPath, Revision, SelectorText, Sha256Digest, UtcInstant,
 };
 use eqm_manifest::{canonicalize_fragment, load_lockfile, select_workspace_config};
 use eqm_protocol::{
@@ -54,9 +55,12 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
         .transpose()?;
     let config = select_workspace_config(start, explicit.as_ref())?;
     let current = load_lockfile(&config)?;
-    let source = attest::repository_identity(session.repository_root())?;
-    let resolved = attest::git_output(session.repository_root(), &["rev-parse", "HEAD"])?;
-    let _: SourceCommit = resolved.parse()?;
+    let source = repository_identity(session.repository_root())?
+        .as_str()
+        .to_owned();
+    let resolved = source_commit(session.repository_root())?
+        .as_str()
+        .to_owned();
     let mut imports = current
         .imports()
         .values()

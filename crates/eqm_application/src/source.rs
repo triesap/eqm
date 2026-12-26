@@ -256,6 +256,13 @@ pub fn repository_identity(root: &Path) -> Result<RepositoryIdentity, SourceProv
     normalize_repository_identity(&remote)
 }
 
+/// Reads and validates the exact current commit of a repository.
+pub fn source_commit(root: &Path) -> Result<SourceCommit, SourceProvenanceError> {
+    git_stdout(root, &["rev-parse", "HEAD"])?
+        .parse()
+        .map_err(SourceProvenanceError::Commit)
+}
+
 fn git_bytes(
     root: &Path,
     arguments: &[&str],
@@ -515,8 +522,7 @@ fn inspect_repository(
 /// is present.
 pub fn inspect_source_provenance(root: &Path) -> Result<SourceProvenance, SourceProvenanceError> {
     let repository = repository_identity(root)?;
-    let commit = git_stdout(root, &["rev-parse", "HEAD"])?;
-    let source_commit: SourceCommit = commit.parse().map_err(SourceProvenanceError::Commit)?;
+    let source_commit = source_commit(root)?;
     let mut state = InspectionState::default();
     let dirty = inspect_repository(root, true, 0, &mut state)?;
     Ok(SourceProvenance {

@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S178",
+ "next_step": "S179",
  "implementation": "in_progress",
- "local_verification": "S177 completion is conditional on exact-tree macOS arm64 owning and standard gates, signed lifecycle and refusal controls, schema and package validation, and independent source and evidence review.",
+ "local_verification": "S178 and the EQM-P12 cycle exit are conditional on exact-tree macOS arm64 owning, standard and security gates, schema and package validation, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3205,7 +3205,7 @@
   {
    "id": "S177",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "3b2c7850bf66229fff35c737f832231b73cce226",
    "report": "implementation/reports/S177.md",
    "verification": ["the approved fixture runner yields the exact signed bytes admitted into the lifecycle", "independent detached signature verification over evidence, release and runtime originals feeds readiness, historical replay, issuance, promotion consumption and deployed conformance", "a signature over a different original rejects the signature dimension, withholds timing verification and prevents issuance", "subject, scope, waiver, peer, expiry and promotion controls remain non-authorizing", "acceptance requires exact-tree native owning and standard receipts, focused lifecycle controls, public golden, schema freshness, package validation and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3213,11 +3213,12 @@
   },
   {
    "id": "S178",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S178.md",
+   "verification": ["release and matrix present canonical app decisions and the former legacy release fixture matcher is removed", "stored and signed statements retain the exact canonical application projection", "unsigned v1 compatibility verifies bounded originals, subject, configuration, and exact evidence digests without producing a release or conformance conclusion", "EQM-P12 verifies positive and negative consumption, real test signatures and shadow default with native owning, standard, security, schema, package and independent exact-tree review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S179",
@@ -3940,11 +3941,10 @@
    "id": "EQM-P12",
    "first_step": "S165",
    "last_step": "S178",
-   "status": "in_progress",
-   "completed_steps": 13,
+   "status": "complete",
+   "completed_steps": 14,
    "total_steps": 14,
-   "accepted_steps": 13,
-   "next_step": "S178"
+   "accepted_steps": 14
   },
   {
    "id": "EQM-P13",
@@ -5293,7 +5293,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S178",
+ "first_unfinished_original_step": "S179",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",
