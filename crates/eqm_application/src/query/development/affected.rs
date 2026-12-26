@@ -1,12 +1,15 @@
 //! Read-only semantic and affected projections from prepared application graphs.
 
 use super::PreparedDevelopmentDecision;
+use crate::source::DevelopmentPathChanges;
 use crate::{
     PreparedObligationIdentities, PreparedObligations, PreparedSession, prepare_expected_selections,
 };
-use eqm_domain::{RepoPath, Revision, SchemaVersion, Sha256Digest};
+use eqm_domain::{
+    Diagnostic, DiagnosticCode, RepoPath, Revision, SchemaVersion, Severity, Sha256Digest,
+};
 use eqm_engine::{
-    ChangedFile, SemanticChange, SemanticChangeKind, SemanticCoordinate, SemanticFieldClass,
+    AffectedFallbackReason, ChangedFile, SemanticCoordinate, SemanticFieldClass,
     SemanticProjection, SemanticValue, analyze_affected_set, classify_diffs,
 };
 use eqm_manifest::{
@@ -22,6 +25,36 @@ use std::error::Error;
 
 mod indexes;
 
+/// An affected result with the reasons available to its presentation and plan consumers.
+pub struct AffectedAnalysis {
+    /// The standard, schema-stable affected result.
+    pub result: AffectedResultDto,
+    /// The reasons the result expanded beyond exact associations.
+    pub fallback_reasons: BTreeSet<AffectedFallbackReason>,
+}
+
+impl AffectedAnalysis {
+    /// Renders one path-safe, non-blocking report diagnostic per fallback reason.
+    pub fn diagnostics(&self) -> Result<Vec<Diagnostic>, Box<dyn Error>> {
+        self.fallback_reasons
+            .iter()
+            .map(|reason| {
+                Ok(Diagnostic::new(
+                    DiagnosticCode::from_number(504).ok_or("diagnostic code")?,
+                    Severity::Note,
+                    format!(
+                        "Affected selection expanded because {}.",
+                        reason.explanation()
+                    ),
+                    None,
+                    Vec::new(),
+                    None,
+                )?)
+            })
+            .collect()
+    }
+}
+
 impl PreparedDevelopmentDecision<'_> {
     /// Projects a supplied exact baseline and paths against the retained scope.
     pub fn affected_view(
@@ -29,12 +62,21 @@ impl PreparedDevelopmentDecision<'_> {
         baseline: &PreparedSession,
         paths: BTreeSet<String>,
     ) -> Result<AffectedResultDto, Box<dyn Error>> {
-        project_affected(
+        Ok(self.affected_analysis(baseline, paths.into())?.result)
+    }
+
+    /// Projects the retained scope with the available Git or explicit path history.
+    pub fn affected_analysis(
+        &self,
+        baseline: &PreparedSession,
+        changes: DevelopmentPathChanges,
+    ) -> Result<AffectedAnalysis, Box<dyn Error>> {
+        analyze_prepared_impact(
             self.workspace,
             baseline,
             &self.scope,
             &self.identities,
-            paths,
+            changes,
         )
     }
 }
@@ -47,6 +89,17 @@ pub fn project_affected(
     identities: &PreparedObligationIdentities,
     paths: BTreeSet<String>,
 ) -> Result<AffectedResultDto, Box<dyn Error>> {
+    Ok(analyze_prepared_impact(current, baseline, scope, identities, paths.into())?.result)
+}
+
+/// Computes affected work and fallback reasons from a prepared scope and path history.
+pub fn analyze_prepared_impact(
+    current: &PreparedSession,
+    baseline: &PreparedSession,
+    scope: &PreparedObligations<'_>,
+    identities: &PreparedObligationIdentities,
+    changes: DevelopmentPathChanges,
+) -> Result<AffectedAnalysis, Box<dyn Error>> {
     if !scope.universe().matches_graph(current.finalized())
         || !identities.universe().matches_graph(current.finalized())
         || !scope
@@ -69,7 +122,8 @@ pub fn project_affected(
         return Err("affected obligation identities do not bind the prepared scope".into());
     }
     let indexes = indexes::build(current, identities);
-    let changed_files = paths
+    let changed_files = changes
+        .paths
         .iter()
         .map(|path| {
             let path = RepoPath::new(path)?;
@@ -92,34 +146,29 @@ pub fn project_affected(
     }
     // The baseline session names authored graph authority. It does not carry
     // a checked evaluator receipt or trust grant for reuse in protected impact.
-    let mut semantic = classify_diffs(&impact_projection(baseline)?, &current_projection);
+    let semantic = classify_diffs(&impact_projection(baseline)?, &current_projection);
     let old = baseline.finalized().graph();
     let new = current.finalized().graph();
+    let mut affected = analyze_affected_set(&indexes, &changed_files, &semantic);
+    for reason in changes.fallback_reasons {
+        affected.include_all(&indexes, reason);
+    }
     if old.providers() != new.providers()
         || old.scenarios() != new.scenarios()
         || old.cohorts() != new.cohorts()
         || old.participation() != new.participation()
         || old.extensions() != new.extensions()
         || old.adapters() != new.adapters()
-        || rewired_dependencies(old, new)
     {
-        semantic.push(SemanticChange {
-            coordinate: coordinate(
-                SemanticFieldClass::Evidence,
-                "workspace",
-                "unclassified_authority",
-                None,
-            ),
-            kind: SemanticChangeKind::Evidence,
-            before: None,
-            after: None,
-        });
+        affected.include_all(&indexes, AffectedFallbackReason::UnmappedSemanticChange);
     }
-    let affected = analyze_affected_set(&indexes, &changed_files, &semantic);
+    if rewired_dependencies(old, new) {
+        affected.include_all(&indexes, AffectedFallbackReason::RemovedDependency);
+    }
     let result = AffectedResultDto {
         kind: CommandIdentity::Affected,
         baseline_digest: baseline.workspace_digest().to_string(),
-        changed_paths: paths,
+        changed_paths: changes.paths,
         units: affected.units.iter().map(ToString::to_string).collect(),
         obligations: affected
             .obligations
@@ -134,7 +183,10 @@ pub fn project_affected(
             .collect::<Result<_, Box<dyn Error>>>()?,
         conservative: affected.conservative,
     };
-    Ok(result)
+    Ok(AffectedAnalysis {
+        result,
+        fallback_reasons: affected.fallback_reasons,
+    })
 }
 
 fn rewired_dependencies(
@@ -155,7 +207,19 @@ fn rewired_dependencies(
             .is_none_or(|current| !component.dependencies().is_subset(current.dependencies()))
     }) || old.bindings().iter().any(|(id, binding)| {
         new.bindings().get(id).is_none_or(|current| {
-            binding.target() != current.target() || binding.unit() != current.unit()
+            binding.target() != current.target()
+                || binding.unit() != current.unit()
+                || binding.artifacts().values().iter().any(|(id, artifact)| {
+                    current
+                        .artifacts()
+                        .values()
+                        .get(id)
+                        .is_none_or(|retained| retained.path() != artifact.path())
+                })
+                || binding
+                    .evidence()
+                    .keys()
+                    .any(|id| !current.evidence().contains_key(id))
         })
     })
 }

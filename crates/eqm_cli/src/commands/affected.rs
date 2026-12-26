@@ -4,7 +4,8 @@ use super::{CommandExecution, diff, evaluation};
 use crate::cli::ParsedCli;
 use crate::renderer::OutputPayload;
 use crate::session::{SessionRequest, prepare};
-use eqm_application::query::project_affected;
+use eqm_application::query::analyze_prepared_impact;
+use eqm_application::source::DevelopmentPathChanges;
 use eqm_protocol::{CommandIdentity, EvaluationModeDto, InvocationContextDto, ReportEnvelope};
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -21,36 +22,45 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     let explicit = option_values(&parsed, "--path");
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let current = prepare(&request, start)?;
-    let baseline = diff::prepare_identity(
-        &baseline_identity,
-        &current,
-        request.global.config.as_deref(),
-    )?;
-    let paths = if explicit.is_empty() {
-        if !diff::is_full_object_id(&baseline_identity) {
-            return Err("Git-derived affected analysis requires a full commit object ID".into());
-        }
-        git_changed_paths(current.repository_root(), &baseline_identity)?
+    let config = request.global.config.as_deref();
+    let git_baseline = diff::is_full_object_id(&baseline_identity);
+    if explicit.is_empty() && !git_baseline {
+        return Err("Git-derived affected analysis requires a full commit object ID".into());
+    }
+    let baseline = if git_baseline {
+        diff::prepare_affected_commit(&baseline_identity, &current, config)?
     } else {
-        explicit
+        diff::prepare_identity(&baseline_identity, &current, config)?
+    };
+    let changes = if explicit.is_empty() {
+        git_changes(current.repository_root(), &baseline_identity)?
+    } else {
+        explicit.into()
     };
     let (scope, identities) =
         evaluation::prepare_scope(&current, policy.as_deref(), &profiles, &scenarios)?;
-    let result = project_affected(&current, &baseline, &scope, &identities, paths)?;
-    let unit_count = result.units.len();
+    let impact = analyze_prepared_impact(&current, &baseline, &scope, &identities, changes)?;
+    let fallback = impact.diagnostics()?;
+    let mut human = format!("{} affected units", impact.result.units.len());
+    for diagnostic in &fallback {
+        human.push('\n');
+        human.push_str(diagnostic.message());
+    }
+    let mut diagnostics = evaluation::scope_diagnostics(scope.derivation())?;
+    diagnostics.extend(fallback);
     let envelope = ReportEnvelope::new(
         CommandIdentity::Affected,
         Some(current.workspace_digest()),
         context(offline)?,
-        Some(result),
-        evaluation::scope_diagnostics(scope.derivation())?
+        Some(impact.result),
+        diagnostics
             .iter()
             .map(eqm_protocol::DiagnosticDto::from_domain)
             .collect(),
     )?;
     Ok(CommandExecution {
         payload: OutputPayload {
-            human: format!("{unit_count} affected units"),
+            human,
             json: serde_json::from_slice(&crate::renderer::result_bytes(
                 &envelope,
                 legacy_mcp_report,
@@ -63,13 +73,13 @@ pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<
     })
 }
 
-pub(super) fn git_changed_paths(
+pub(super) fn git_changes(
     repository: &Path,
     baseline: &str,
-) -> Result<BTreeSet<String>, Box<dyn Error>> {
+) -> Result<DevelopmentPathChanges, Box<dyn Error>> {
     let git = Path::new("/usr/bin/git").canonicalize()?;
     let baseline = baseline.parse()?;
-    Ok(eqm_application::source::read_development_affected_paths(
+    Ok(eqm_application::source::read_development_affected_changes(
         repository, &git, &baseline,
     )?)
 }
@@ -141,11 +151,15 @@ mod tests {
         fs::write(directory.path().join("tracked.txt"), "after\n")?;
         fs::write(directory.path().join("untracked.txt"), "new\n")?;
         assert_eq!(
-            git_changed_paths(directory.path(), &baseline)?,
-            BTreeSet::from(["tracked.txt".to_owned(), "untracked.txt".to_owned()])
+            git_changes(directory.path(), &baseline)?.paths(),
+            &BTreeSet::from(["tracked.txt".to_owned(), "untracked.txt".to_owned()])
         );
         fs::write(directory.path().join("later change.txt"), "later\n")?;
-        assert!(git_changed_paths(directory.path(), &baseline)?.contains("later change.txt"));
+        assert!(
+            git_changes(directory.path(), &baseline)?
+                .paths()
+                .contains("later change.txt")
+        );
         Ok(())
     }
 }

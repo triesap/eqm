@@ -2,7 +2,7 @@
 
 use crate::cli::{CommandName, GlobalOptions, ParsedCli};
 use crate::commands;
-use crate::commands::{affected::git_changed_paths, diff};
+use crate::commands::{affected::git_changes, diff};
 use crate::session::{PreparedSession, SessionRequest};
 use eqm_application::acquisition::{VerificationScope, prepare_verification_plan};
 use eqm_application::evaluation::local_acquisition_profiles;
@@ -10,6 +10,7 @@ use eqm_application::query::{
     CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE, DevelopmentContextRequest, parse_matrix_kind,
     scope_diagnostics,
 };
+use eqm_application::source::DevelopmentPathChanges;
 use eqm_domain::{Diagnostic, RepoPath, SchemaVersion};
 use eqm_mcp::{McpReadToolHandler, McpToolError, PreparedMcpSession, ReadTool};
 use eqm_protocol::{
@@ -34,7 +35,7 @@ pub struct CliReadToolHandler<'a, 'workspace> {
 
 struct PreparedAffectedBaseline {
     workspace: PreparedSession,
-    changed_paths: BTreeSet<String>,
+    changes: DevelopmentPathChanges,
 }
 
 fn prepare_affected_baseline(
@@ -48,16 +49,13 @@ fn prepare_affected_baseline(
         .filter(|identity| diff::is_full_object_id(identity))
         .ok_or_else(|| crate::cli::usage("affected baseline requires a full startup commit ID"))?;
     let repository = snapshot.repository_root();
-    let changed_paths = git_changed_paths(repository, commit)?;
-    let workspace = diff::prepare_commit(
+    let changes = git_changes(repository, commit)?;
+    let workspace = diff::prepare_affected_commit(
         commit,
         snapshot.workspace(),
         startup.global.config.as_deref(),
     )?;
-    Ok(PreparedAffectedBaseline {
-        workspace,
-        changed_paths,
-    })
+    Ok(PreparedAffectedBaseline { workspace, changes })
 }
 
 impl<'a, 'workspace> CliReadToolHandler<'a, 'workspace> {
@@ -129,14 +127,14 @@ impl<'a, 'workspace> CliReadToolHandler<'a, 'workspace> {
             .snapshot
             .decision()
             .map_err(|error| safe_failure(error.failure_code()))?;
-        let (baseline, paths) = if identity == self.snapshot.workspace_digest().to_string()
+        let (baseline, changes) = if identity == self.snapshot.workspace_digest().to_string()
             || Path::new(identity) == root
             || Path::new(identity) == self.start
         {
             if paths.is_empty() {
                 return Err(McpToolError::InvalidInput);
             }
-            (self.snapshot.workspace(), paths)
+            (self.snapshot.workspace(), paths.into())
         } else {
             let captured = self
                 .affected_baseline
@@ -144,21 +142,21 @@ impl<'a, 'workspace> CliReadToolHandler<'a, 'workspace> {
                 .ok_or_else(|| safe_failure(CommandFailureCode::InvalidAuthority))?
                 .as_ref()
                 .map_err(Clone::clone)?;
-            let paths = if paths.is_empty() {
-                captured.changed_paths.clone()
+            let changes = if paths.is_empty() {
+                captured.changes.clone()
             } else {
-                paths
+                paths.into()
             };
-            (&captured.workspace, paths)
+            (&captured.workspace, changes)
         };
         let failure = |error: Box<dyn Error>| query_failure(CommandName::Affected, error.as_ref());
-        let result = decision.affected_view(baseline, paths).map_err(failure)?;
-        self.report(
-            CommandIdentity::Affected,
-            Some(result),
-            &scope_diagnostics(decision.scope().derivation()).map_err(failure)?,
-        )
-        .map_err(failure)
+        let impact = decision
+            .affected_analysis(baseline, changes)
+            .map_err(failure)?;
+        let mut diagnostics = scope_diagnostics(decision.scope().derivation()).map_err(failure)?;
+        diagnostics.extend(impact.diagnostics().map_err(failure)?);
+        self.report(CommandIdentity::Affected, Some(impact.result), &diagnostics)
+            .map_err(failure)
     }
 }
 
@@ -695,11 +693,31 @@ target = "android"
             root.join("alternate.toml"),
             default_config.replace("framework = \"swiftui\"", "framework = \"sveltekit\""),
         )?;
+        fs::create_dir_all(root.join("apps/android"))?;
+        fs::write(root.join("apps/android/old test.kt"), b"rename source")?;
+        fs::write(
+            root.join("apps/android/removed test.kt"),
+            b"removed from source",
+        )?;
+        fs::write(
+            root.join("apps/android/removed:local.kt"),
+            b"removed nonportable name",
+        )?;
         git(&["init", "-q"])?;
         git(&["add", "."])?;
         commit("baseline")?;
         let baseline = git(&["rev-parse", "HEAD"])?;
-        fs::write(root.join("before startup.txt"), b"startup changed path")?;
+        git(&[
+            "mv",
+            "apps/android/old test.kt",
+            "apps/android/renamed test.kt",
+        ])?;
+        fs::remove_file(root.join("apps/android/removed test.kt"))?;
+        fs::remove_file(root.join("apps/android/removed:local.kt"))?;
+        fs::write(
+            root.join("apps/android/before startup.txt"),
+            b"startup changed path",
+        )?;
 
         let request = SessionRequest::at(
             GlobalOptions {
@@ -733,7 +751,12 @@ target = "android"
         let before = tool(&input)?;
         assert_eq!(
             before.structured_content["result"]["changed_paths"],
-            json!(["before startup.txt"])
+            json!([
+                "apps/android/before startup.txt",
+                "apps/android/old test.kt",
+                "apps/android/removed test.kt",
+                "apps/android/renamed test.kt"
+            ])
         );
         assert_eq!(
             before.structured_content["result"]["baseline_digest"],
@@ -751,16 +774,51 @@ target = "android"
             return Err("affected CLI fixture invocation".into());
         };
         cli.global.legacy_mcp_report = true;
+        let cli = commands::affected::execute(cli, root)?;
+        let result = &before.structured_content["result"];
+        assert_eq!(result, &cli.payload.json["result"]);
+        assert_eq!(result["conservative"], true);
         assert_eq!(
-            before.structured_content["result"],
-            commands::affected::execute(cli, root)?.payload.json["result"]
+            result["obligations"].as_array().ok_or("obligations")?.len(),
+            mcp.decision()
+                .map_err(|error| error.to_string())?
+                .scope()
+                .derivation()
+                .obligations
+                .len()
         );
+        let diagnostics = &before.structured_content["diagnostics"];
+        assert_eq!(diagnostics, &cli.payload.json["diagnostics"]);
+        assert!(
+            diagnostics
+                .as_array()
+                .ok_or("diagnostics")?
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic["code"] == "EQM-E0504"
+                        && diagnostic["message"].as_str().is_some_and(|message| {
+                            message.contains("Git reported a deletion or the old side of a rename")
+                        })
+                })
+        );
+        assert!(
+            cli.payload
+                .human
+                .contains("Git reported a deletion or the old side of a rename")
+        );
+        assert!(
+            cli.payload
+                .human
+                .contains("Git reported a path outside the portable path model")
+        );
+        assert!(!cli.payload.human.contains("removed:local.kt"));
+        assert!(!cli.payload.json.to_string().contains("removed:local.kt"));
         fs::write(
             root.join(".git/info/attributes"),
             "eqm/policies/consumer.critical_flow.toml export-ignore\n",
         )?;
         let changed_archive =
-            diff::prepare_commit(&baseline, &session, request.global.config.as_deref())
+            diff::prepare_affected_commit(&baseline, &session, request.global.config.as_deref())
                 .err()
                 .ok_or("archive omitted a pinned policy without failing")?;
         assert_eq!(

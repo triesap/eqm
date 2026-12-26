@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S180",
+ "next_step": "S181",
  "implementation": "in_progress",
- "local_verification": "S179 completion is conditional on exact-tree macOS arm64 owning and standard gates, shared source and authority controls, schema and package validation, and independent source and evidence review.",
+ "local_verification": "S180 completion is conditional on exact-tree macOS arm64 owning and standard gates, Git path history and conservative fallback controls, schema and package validation, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3223,7 +3223,7 @@
   {
    "id": "S179",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "7533572289e79a14bf20c4cd3434142b9fadeda1",
    "report": "implementation/reports/S179.md",
    "verification": ["declared shared roots, transitive target dependencies, checked scenario actors and provider dependency paths reach the current dependent obligations", "authored scope pins, contracts, bindings, profiles, runners, adapter locks and checked trust and evaluator context feed the reverse index", "partial indexes and removed dependency edges widen selection, and foreign context with equal keys is refused", "acceptance requires exact native owning and standard receipts, focused impact controls, schema freshness, package validation and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3231,11 +3231,12 @@
   },
   {
    "id": "S180",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S180.md",
+   "verification": ["bounded Git name-status ingestion retains portable additions, modifications and old deletion or rename paths, reports unclassifiable changes, and refuses malformed records", "the current scope widens for absent owners, removed baseline binding and artifact associations, and incomplete indexes", "CLI and MCP retain their affected result schema and explain conservative selection", "acceptance requires exact native owning and standard receipts, focused path and fallback controls, schema freshness, package validation and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S181",
@@ -3952,10 +3953,10 @@
    "first_step": "S179",
    "last_step": "S190",
    "status": "in_progress",
-   "completed_steps": 1,
+   "completed_steps": 2,
    "total_steps": 12,
-   "accepted_steps": 1,
-   "next_step": "S180"
+   "accepted_steps": 2,
+   "next_step": "S181"
   },
   {
    "id": "EQM-P14",
@@ -5296,7 +5297,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S180",
+ "first_unfinished_original_step": "S181",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

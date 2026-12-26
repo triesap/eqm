@@ -49,6 +49,64 @@ pub struct AffectedSet {
     pub obligations: BTreeSet<ObligationKey>,
     /// Whether a conservative fallback expanded the result.
     pub conservative: bool,
+    /// Every observed reason that required expanding the selection.
+    pub fallback_reasons: BTreeSet<AffectedFallbackReason>,
+}
+
+/// A dependency or source uncertainty that expanded affected selection.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum AffectedFallbackReason {
+    /// A known authority path lacked a complete association.
+    IncompleteAuthority,
+    /// A dependency was only classified at target level.
+    TargetOnly,
+    /// A change path had no known association.
+    UnmappedPath,
+    /// A graph change had no known association.
+    UnmappedSemanticChange,
+    /// The index did not provide the complete set of associated obligations.
+    IncompleteObligationIndex,
+    /// Baseline dependency authority was removed or reassigned.
+    RemovedDependency,
+    /// Git reported a deletion, including a possible rename source.
+    DeletedOrRenamedPath,
+    /// Git reported an uncertain change such as a path type change or conflict.
+    UnclassifiedGitChange,
+    /// A Git path could not be represented as a portable repository path.
+    UnrepresentableGitPath,
+}
+
+impl AffectedFallbackReason {
+    /// Returns the stable explanation, without including repository path text.
+    #[must_use]
+    pub const fn explanation(self) -> &'static str {
+        match self {
+            Self::IncompleteAuthority => "an authority dependency is only partially indexed",
+            Self::TargetOnly => "a changed path is only classified at target level",
+            Self::UnmappedPath => "a changed path has no known owner",
+            Self::UnmappedSemanticChange => "a semantic change has no known impact association",
+            Self::IncompleteObligationIndex => "the obligation index is incomplete or inconsistent",
+            Self::RemovedDependency => "a baseline dependency was removed or reassigned",
+            Self::DeletedOrRenamedPath => "Git reported a deletion or the old side of a rename",
+            Self::UnclassifiedGitChange => "Git reported an unclassified change",
+            Self::UnrepresentableGitPath => "Git reported a path outside the portable path model",
+        }
+    }
+}
+
+impl AffectedSet {
+    fn record_fallback(&mut self, reason: AffectedFallbackReason) {
+        self.conservative = true;
+        self.fallback_reasons.insert(reason);
+    }
+
+    /// Expands the selection to the complete indexed universe.
+    pub fn include_all(&mut self, indexes: &AffectedIndexes, reason: AffectedFallbackReason) {
+        self.record_fallback(reason);
+        self.units.extend(indexes.all_units.iter().cloned());
+        self.obligations
+            .extend(indexes.all_obligations.iter().cloned());
+    }
 }
 
 /// Computes affected units and obligations from changed files and semantic changes.
@@ -58,12 +116,14 @@ pub fn analyze_affected_set(
     changed_files: &BTreeSet<ChangedFile>,
     semantic_changes: &[SemanticChange],
 ) -> AffectedSet {
+    use AffectedFallbackReason as Fallback;
+
     let mut result = AffectedSet::default();
 
     for changed in changed_files {
         let path = changed.path.as_ref();
         if indexes.unclassified_authority_paths.contains(path) {
-            include_all(indexes, &mut result);
+            result.include_all(indexes, Fallback::IncompleteAuthority);
             continue;
         }
         let mut classified = false;
@@ -92,10 +152,10 @@ pub fn analyze_affected_set(
                 .and_then(|target| indexes.target_units.get(target))
                 .filter(|units| !units.is_empty())
             {
-                result.conservative = true;
+                result.record_fallback(Fallback::TargetOnly);
                 result.units.extend(units.iter().cloned());
             } else {
-                include_all(indexes, &mut result);
+                result.include_all(indexes, Fallback::UnmappedPath);
             }
         }
     }
@@ -141,7 +201,7 @@ pub fn analyze_affected_set(
             result.units.extend(units.iter().cloned());
         }
         if !classified {
-            include_all(indexes, &mut result);
+            result.include_all(indexes, Fallback::UnmappedSemanticChange);
         }
     }
 
@@ -154,9 +214,10 @@ pub fn analyze_affected_set(
                 .is_some_and(|indexed| indexed.contains(key))
     });
     if !complete_units {
-        let mut complete = AffectedSet::default();
-        include_all(indexes, &mut complete);
-        return complete;
+        result.units.clear();
+        result.obligations.clear();
+        result.include_all(indexes, Fallback::IncompleteObligationIndex);
+        return result;
     }
     for unit in &result.units {
         if let Some(obligations) = indexes.unit_obligations.get(unit) {
@@ -164,22 +225,15 @@ pub fn analyze_affected_set(
         }
     }
     if !result.obligations.is_subset(&indexes.all_obligations) {
-        let mut complete = AffectedSet::default();
-        include_all(indexes, &mut complete);
-        return complete;
+        result.units.clear();
+        result.obligations.clear();
+        result.include_all(indexes, Fallback::IncompleteObligationIndex);
+        return result;
     }
     result
         .units
         .extend(result.obligations.iter().map(|key| key.unit.clone()));
     result
-}
-
-fn include_all(indexes: &AffectedIndexes, result: &mut AffectedSet) {
-    result.conservative = true;
-    result.units.extend(indexes.all_units.iter().cloned());
-    result
-        .obligations
-        .extend(indexes.all_obligations.iter().cloned());
 }
 
 fn expand_dependents(indexes: &AffectedIndexes, units: &mut BTreeSet<UnitId>) {

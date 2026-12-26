@@ -37,14 +37,15 @@ mod assurance;
 pub use assurance::generate_comparison_matrix;
 mod development;
 pub use development::{
-    CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE, DevelopmentContextRequest,
+    AffectedAnalysis, CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE, DevelopmentContextRequest,
     DevelopmentDecisionError, DevelopmentExplanation, DevelopmentFindings, DevelopmentMatrixView,
-    DevelopmentQueryInputError, PreparedDevelopmentDecision, contributing_waiver,
-    evaluated_obligation_dto, evidence_diagnostic, facet_status, has_policy_coordinates,
-    is_blocking_facet_status, parse_matrix_kind, prepare_development_decision,
-    prepare_development_decision_with_observer, prepare_development_matrix, project_affected,
-    project_development_findings, project_development_matrix, scope_diagnostics,
-    semantic_projection, uses_development_evidence, validate_scope_filters,
+    DevelopmentQueryInputError, PreparedDevelopmentDecision, analyze_prepared_impact,
+    contributing_waiver, evaluated_obligation_dto, evidence_diagnostic, facet_status,
+    has_policy_coordinates, is_blocking_facet_status, parse_matrix_kind,
+    prepare_development_decision, prepare_development_decision_with_observer,
+    prepare_development_matrix, project_affected, project_development_findings,
+    project_development_matrix, scope_diagnostics, semantic_projection, uses_development_evidence,
+    validate_scope_filters,
 };
 
 #[cfg(any(

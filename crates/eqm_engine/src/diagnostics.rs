@@ -112,6 +112,14 @@ pub fn diagnostic_registry() -> Result<Vec<DiagnosticDescriptor>, DiagnosticBuil
             remediation: "Review the named exposure in the deployed artifact and its approved configuration.",
         },
         DiagnosticDescriptor {
+            code: code(504)?,
+            severity: Severity::Note,
+            title: "affected selection expanded conservatively",
+            authority: "docs/cli.md",
+            explanation: "EQM included additional obligations because the available path history or dependency index could not justify a narrower selection.",
+            remediation: "Review the reported reason and inspect the exact baseline and workspace ownership declarations.",
+        },
+        DiagnosticDescriptor {
             code: code(700)?,
             severity: Severity::Error,
             title: "adapter discovery failed",
@@ -152,7 +160,7 @@ mod tests {
         let registry = diagnostic_registry()?;
         validate_diagnostic_registry(&registry)?;
         let emitted = [
-            1, 100, 200, 300, 301, 302, 303, 304, 305, 500, 501, 502, 503, 700, 701,
+            1, 100, 200, 300, 301, 302, 303, 304, 305, 500, 501, 502, 503, 504, 700, 701,
         ]
         .into_iter()
         .map(|number| DiagnosticCode::from_number(number).ok_or("invalid emitted code"))

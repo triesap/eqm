@@ -6,7 +6,9 @@
 //! fixture is intentionally synthetic: it invents no real product build task and
 //! its intentional exclusions are not waivers.
 
-use eqm_application::query::{prepare_development_scope, project_affected};
+use eqm_application::query::{
+    analyze_prepared_impact, prepare_development_scope, project_affected,
+};
 use eqm_application::{
     ComparisonContextError, PolicySelectionRequest, PreparedSession, SessionRequest,
     evaluate_checked_comparison, match_cohort_subjects, prepare, resolve_cohort,
@@ -17,7 +19,7 @@ use eqm_domain::{
     ScenarioSubject, SchemaVersion, SelectedDimensionStateV2, SelectedProfileInputV2, Sha256Digest,
     SymbolicValueId, TargetId,
 };
-use eqm_engine::{AuthorityOrigin, ComparisonEligibility};
+use eqm_engine::{AffectedFallbackReason, AuthorityOrigin, ComparisonEligibility};
 use eqm_manifest::{canonicalize_provider_configuration_v2, canonicalize_target_configuration_v2};
 use eqm_protocol::schema_graph_v2::CheckedComparisonContextV2;
 use eqm_protocol::v2::CheckedSubjectManifestV2;
@@ -378,6 +380,42 @@ fn shared_source_and_authored_authority_select_their_dependent_obligations()
     let detached = project_affected(&candidate, &baseline, &scope, &identities, BTreeSet::new())?;
     assert_eq!(detached.obligations.len(), 3);
     assert!(detached.conservative);
+    Ok(())
+}
+
+#[test]
+fn removed_artifact_and_binding_preserve_complete_affected_scope() -> Result<(), Box<dyn Error>> {
+    let repository = example_fixture()?;
+    let root = repository.path();
+    let request = SessionRequest::new(None, evaluation_time()?);
+    let baseline = prepare(&request, root)?;
+    let selection = PolicySelectionRequest::new(AuthorityOrigin::CandidateLocal, None, Vec::new());
+    let binding = root.join("eqm/bindings/android.auth_signup.toml");
+    let content = fs::read_to_string(&binding)?;
+    let moved = content.replace("SignupScreen.kt", "MovedSignupScreen.kt");
+    assert_ne!(moved, content);
+    let check = || -> Result<(), Box<dyn Error>> {
+        let current = prepare(&request, root)?;
+        let (scope, identities) = prepare_development_scope(current.finalized(), &selection)?;
+        let impact =
+            analyze_prepared_impact(&current, &baseline, &scope, &identities, Default::default())?;
+        assert!(!identities.identities().is_empty());
+        assert!(impact.result.conservative);
+        assert_eq!(
+            impact.result.obligations.len(),
+            identities.identities().len()
+        );
+        assert!(
+            impact
+                .fallback_reasons
+                .contains(&AffectedFallbackReason::RemovedDependency)
+        );
+        Ok(())
+    };
+    fs::write(&binding, moved)?;
+    check()?;
+    fs::remove_file(&binding)?;
+    check()?;
     Ok(())
 }
 

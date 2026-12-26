@@ -21,8 +21,10 @@
 //! `eqm_application` layer, not in `eqm_domain` or `eqm_engine`.
 
 use eqm_domain::{EvidenceResultBuildError, RepoPath, RepositoryIdentity, SourceCommit};
+use eqm_engine::AffectedFallbackReason;
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt::{self, Display, Formatter};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -605,13 +607,60 @@ fn validate_development_git(git: &Path) -> Result<(), SourceProvenanceError> {
     Ok(())
 }
 
-/// Captures tracked and untracked changes since a pinned local commit.
-/// The read uses bounded local Git plumbing with fetch and optional writes disabled.
+/// Portable path coordinates and any uncertainty observed while reading changes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DevelopmentPathChanges {
+    pub(crate) paths: BTreeSet<String>,
+    pub(crate) fallback_reasons: BTreeSet<AffectedFallbackReason>,
+}
+
+impl From<BTreeSet<String>> for DevelopmentPathChanges {
+    fn from(paths: BTreeSet<String>) -> Self {
+        Self {
+            paths,
+            ..Self::default()
+        }
+    }
+}
+
+impl DevelopmentPathChanges {
+    /// Returns the portable paths, including the old and new names of a move.
+    #[must_use]
+    pub const fn paths(&self) -> &BTreeSet<String> {
+        &self.paths
+    }
+
+    /// Returns Git observations that require a conservative selection.
+    #[must_use]
+    pub const fn fallback_reasons(&self) -> &BTreeSet<AffectedFallbackReason> {
+        &self.fallback_reasons
+    }
+}
+
+/// Captures changed path names for callers that only need portable paths.
+/// Affected selection should use [read_development_affected_changes].
 pub fn read_development_affected_paths(
     root: &Path,
     git: &Path,
     baseline: &SourceCommit,
 ) -> Result<BTreeSet<String>, SourceProvenanceError> {
+    let changes = read_development_affected_changes(root, git, baseline)?;
+    if changes
+        .fallback_reasons
+        .contains(&AffectedFallbackReason::UnrepresentableGitPath)
+    {
+        return Err(SourceProvenanceError::GitFailed);
+    }
+    Ok(changes.paths)
+}
+
+/// Captures tracked and untracked changes since a pinned local commit.
+/// The read uses bounded local Git plumbing with fetch and optional writes disabled.
+pub fn read_development_affected_changes(
+    root: &Path,
+    git: &Path,
+    baseline: &SourceCommit,
+) -> Result<DevelopmentPathChanges, SourceProvenanceError> {
     validate_development_git(git)?;
     let head = || {
         development_git(
@@ -646,7 +695,9 @@ pub fn read_development_affected_paths(
         &[
             "--no-replace-objects",
             "diff",
-            "--name-only",
+            "--name-status",
+            // Separate deletions and additions preserve both sides of moves,
+            // without relying on Git's similarity threshold or rename limit.
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
@@ -673,19 +724,96 @@ pub fn read_development_affected_paths(
         return Err(SourceProvenanceError::ExecutionSourceChanged);
     }
     check_index()?;
-    [tracked, untracked]
-        .iter()
-        .try_fold(BTreeSet::new(), |mut paths, bytes| {
-            if !bytes.is_empty() && !bytes.ends_with(&[0]) {
-                return Err(SourceProvenanceError::GitFailed);
+    classify_development_worktree_paths(root, &tracked, &untracked)
+}
+
+fn classify_development_worktree_paths(
+    root: &Path,
+    tracked: &[u8],
+    untracked: &[u8],
+) -> Result<DevelopmentPathChanges, SourceProvenanceError> {
+    let worktree = root
+        .canonicalize()
+        .map_err(|_| SourceProvenanceError::GitFailed)?;
+    classify_development_paths(tracked, untracked, |path| {
+        eqm_manifest::confined::ConfinedFile::open(&worktree, Path::new(path.as_str())).is_ok()
+    })
+}
+
+fn classify_development_paths(
+    tracked: &[u8],
+    untracked: &[u8],
+    is_regular_file: impl Fn(&RepoPath) -> bool,
+) -> Result<DevelopmentPathChanges, SourceProvenanceError> {
+    use AffectedFallbackReason as Fallback;
+    use SourceProvenanceError::GitFailed;
+
+    let mut changes = DevelopmentPathChanges::default();
+    let mut entries = development_path_fields(tracked)?;
+    while let Some(status) = entries.next() {
+        match status {
+            b"A" | b"M" => {}
+            b"D" => {
+                changes
+                    .fallback_reasons
+                    .insert(Fallback::DeletedOrRenamedPath);
             }
-            let text = std::str::from_utf8(bytes).map_err(|_| SourceProvenanceError::GitFailed)?;
-            for name in text.split_terminator('\0') {
-                let path = RepoPath::new(name).map_err(|_| SourceProvenanceError::GitFailed)?;
-                paths.insert(path.to_string());
+            b"T" | b"U" | b"X" | b"B" => {
+                changes
+                    .fallback_reasons
+                    .insert(Fallback::UnclassifiedGitChange);
             }
-            Ok(paths)
-        })
+            _ => return Err(GitFailed),
+        }
+        let path = entries.next().ok_or(GitFailed)?;
+        record_development_path(&mut changes, path, |path| {
+            !matches!(status, b"A" | b"M") || is_regular_file(path)
+        })?;
+    }
+    for path in development_path_fields(untracked)? {
+        record_development_path(&mut changes, path, &is_regular_file)?;
+    }
+    Ok(changes)
+}
+
+fn development_path_fields(
+    bytes: &[u8],
+) -> Result<impl Iterator<Item = &[u8]>, SourceProvenanceError> {
+    if !bytes.is_empty() && !bytes.ends_with(&[0]) {
+        return Err(SourceProvenanceError::GitFailed);
+    }
+    Ok(bytes
+        .split_inclusive(|byte| *byte == 0)
+        .map(|field| &field[..field.len() - 1]))
+}
+
+fn record_development_path(
+    changes: &mut DevelopmentPathChanges,
+    path: &[u8],
+    is_classified: impl FnOnce(&RepoPath) -> bool,
+) -> Result<(), SourceProvenanceError> {
+    if path.is_empty() {
+        return Err(SourceProvenanceError::GitFailed);
+    }
+    match std::str::from_utf8(path)
+        .ok()
+        .and_then(|path| RepoPath::new(path).ok())
+    {
+        Some(path) => {
+            if !is_classified(&path) {
+                changes
+                    .fallback_reasons
+                    .insert(AffectedFallbackReason::UnclassifiedGitChange);
+            }
+            changes.paths.insert(path.to_string());
+        }
+        None => {
+            changes
+                .fallback_reasons
+                .insert(AffectedFallbackReason::UnrepresentableGitPath);
+        }
+    }
+    Ok(())
 }
 
 /// Writes a bounded local commit archive and returns the exact tree to verify after extraction.
@@ -694,6 +822,26 @@ pub fn write_development_commit_archive(
     git: &Path,
     commit: &SourceCommit,
     archive: &Path,
+) -> Result<DevelopmentCommitTree, SourceProvenanceError> {
+    write_development_archive(root, git, commit, archive, false)
+}
+
+/// Writes the exact baseline for affected analysis, including safely confined local names.
+pub fn write_development_affected_commit_archive(
+    root: &Path,
+    git: &Path,
+    commit: &SourceCommit,
+    archive: &Path,
+) -> Result<DevelopmentCommitTree, SourceProvenanceError> {
+    write_development_archive(root, git, commit, archive, true)
+}
+
+fn write_development_archive(
+    root: &Path,
+    git: &Path,
+    commit: &SourceCommit,
+    archive: &Path,
+    allow_local_names: bool,
 ) -> Result<DevelopmentCommitTree, SourceProvenanceError> {
     if !archive.is_absolute() {
         return Err(SourceProvenanceError::GitFailed);
@@ -704,6 +852,7 @@ pub fn write_development_commit_archive(
         commit,
         eqm_manifest::confined::MAX_INGRESS_ENTRIES,
         eqm_manifest::confined::MAX_INGRESS_BATCH_BYTES,
+        allow_local_names,
     )?;
     std::fs::OpenOptions::new()
         .create_new(true)
@@ -720,7 +869,7 @@ pub struct DevelopmentCommitTree(Vec<CommitTreeEntry>);
 struct CommitTreeEntry {
     mode: Box<str>,
     object: Box<str>,
-    path: RepoPath,
+    path: PathBuf,
 }
 
 impl DevelopmentCommitTree {
@@ -736,7 +885,7 @@ impl DevelopmentCommitTree {
         self.verify_staging_paths(staging)?;
         let mut files = Vec::new();
         for entry in &self.0 {
-            let path = staging.join(entry.path.as_str());
+            let path = staging.join(&entry.path);
             let kind = std::fs::symlink_metadata(&path)
                 .map_err(|_| GitArchiveMismatch)?
                 .file_type();
@@ -760,9 +909,11 @@ impl DevelopmentCommitTree {
             }
         }
         for batch in files.chunks(32) {
-            let mut arguments = vec!["--no-replace-objects", "hash-object", "--no-filters", "--"];
+            let mut arguments = ["--no-replace-objects", "hash-object", "--no-filters", "--"]
+                .map(OsStr::new)
+                .to_vec();
             for (_, path) in batch {
-                arguments.push(path.to_str().ok_or(GitArchiveMismatch)?);
+                arguments.push(path.as_os_str());
             }
             let measured = development_git(git, root, &arguments, batch.len() * 65)?;
             let measured = std::str::from_utf8(&measured).map_err(|_| GitArchiveMismatch)?;
@@ -778,17 +929,16 @@ impl DevelopmentCommitTree {
 
     fn verify_staging_paths(&self, staging: &Path) -> Result<(), SourceProvenanceError> {
         use SourceProvenanceError::GitArchiveMismatch;
-        let mut remaining: BTreeSet<_> = self.0.iter().map(|entry| entry.path.as_str()).collect();
+        let mut remaining: BTreeSet<_> = self.0.iter().map(|entry| entry.path.as_path()).collect();
+        if remaining.len() != self.0.len() {
+            return Err(GitArchiveMismatch);
+        }
         let mut directories = vec![staging.to_path_buf()];
         while let Some(directory) = directories.pop() {
             for entry in std::fs::read_dir(directory).map_err(|_| GitArchiveMismatch)? {
                 let entry = entry.map_err(|_| GitArchiveMismatch)?;
                 let path = entry.path();
-                let relative = path
-                    .strip_prefix(staging)
-                    .map_err(|_| GitArchiveMismatch)?
-                    .to_str()
-                    .ok_or(GitArchiveMismatch)?;
+                let relative = path.strip_prefix(staging).map_err(|_| GitArchiveMismatch)?;
                 if !remaining.remove(relative) {
                     return Err(GitArchiveMismatch);
                 }
@@ -810,6 +960,7 @@ fn read_development_commit_archive(
     commit: &SourceCommit,
     maximum_entries: usize,
     maximum_archive_bytes: usize,
+    allow_local_names: bool,
 ) -> Result<(Vec<u8>, DevelopmentCommitTree), SourceProvenanceError> {
     validate_development_git(git)?;
     let reference = format!("{}^{{commit}}", commit.as_str());
@@ -836,15 +987,17 @@ fn read_development_commit_archive(
     if entries.iter().filter(|byte| **byte == 0).count() > maximum_entries {
         return Err(SourceProvenanceError::GitOutputLimit);
     }
-    let entries = std::str::from_utf8(&entries).map_err(|_| SourceProvenanceError::GitFailed)?;
-    let tree = entries
-        .split_terminator('\0')
+    let tree = development_path_fields(&entries)?
         .map(|entry| {
             use SourceProvenanceError::GitFailed;
-            let (object_info, path) = entry.split_once('\t').ok_or(GitFailed)?;
+            let separator = entry
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .ok_or(GitFailed)?;
+            let object_info = std::str::from_utf8(&entry[..separator]).map_err(|_| GitFailed)?;
             let (mode, type_and_object) = object_info.split_once(' ').ok_or(GitFailed)?;
             let (_, object) = type_and_object.split_once(' ').ok_or(GitFailed)?;
-            let path = RepoPath::new(path).map_err(|_| GitFailed)?;
+            let path = commit_staging_path(&entry[separator + 1..], allow_local_names)?;
             Ok(CommitTreeEntry {
                 mode: mode.into(),
                 object: object.into(),
@@ -866,10 +1019,38 @@ fn read_development_commit_archive(
     Ok((bytes, DevelopmentCommitTree(tree)))
 }
 
+fn commit_staging_path(
+    raw: &[u8],
+    allow_local_names: bool,
+) -> Result<PathBuf, SourceProvenanceError> {
+    use SourceProvenanceError::GitFailed;
+    if raw.contains(&0)
+        || raw.contains(&b'\\')
+        || raw.split(|byte| *byte == b'/').any(|segment| {
+            matches!(segment, b"" | b"." | b"..") || segment.eq_ignore_ascii_case(b".git")
+        })
+    {
+        return Err(GitFailed);
+    }
+    if let Ok(text) = std::str::from_utf8(raw)
+        && let Ok(path) = RepoPath::new(text)
+    {
+        return Ok(PathBuf::from(path.as_str()));
+    }
+    #[cfg(unix)]
+    if allow_local_names {
+        use std::os::unix::ffi::OsStrExt as _;
+        return Ok(PathBuf::from(OsStr::from_bytes(raw)));
+    }
+    #[cfg(not(unix))]
+    let _ = allow_local_names;
+    Err(GitFailed)
+}
+
 fn development_git(
     git: &Path,
     root: &Path,
-    arguments: &[&str],
+    arguments: &[impl AsRef<OsStr>],
     limit: usize,
 ) -> Result<Vec<u8>, SourceProvenanceError> {
     let mut command = Command::new(git);
@@ -964,9 +1145,138 @@ mod tests {
         fs::write(checkout.join("tracked.txt"), "changed nested source\n")?;
         git(&checkout, &["add", "tracked.txt"])?;
         git(&checkout, &["commit", "-qm", "update nested input"])?;
-        assert!(read_development_affected_paths(root, &executable, &baseline)?.contains("sub"));
+        let changes = read_development_affected_changes(root, &executable, &baseline)?;
+        assert!(changes.paths().contains("sub"));
+        assert_eq!(
+            changes.fallback_reasons(),
+            &BTreeSet::from([AffectedFallbackReason::UnclassifiedGitChange])
+        );
         git(root, &["add", "--force", "sub"])?;
         assert!(read_development_affected_paths(root, &executable, &baseline)?.contains("sub"));
+        Ok(())
+    }
+
+    #[test]
+    fn affected_change_records_keep_old_names_and_report_unclassifiable_paths()
+    -> Result<(), Box<dyn Error>> {
+        use AffectedFallbackReason as Fallback;
+        let changes = classify_development_paths(
+            b"D\0shared/kmp/old.kt\0A\0shared/kmp/new.kt\0T\0apps/android/src\0",
+            b"shared/kmp/extra.kt\0unportable\tname\0\xff\0",
+            |_| true,
+        )?;
+        assert_eq!(
+            changes.paths(),
+            &BTreeSet::from([
+                "apps/android/src".to_owned(),
+                "shared/kmp/extra.kt".to_owned(),
+                "shared/kmp/new.kt".to_owned(),
+                "shared/kmp/old.kt".to_owned(),
+            ])
+        );
+        assert_eq!(
+            changes.fallback_reasons(),
+            &BTreeSet::from([
+                Fallback::DeletedOrRenamedPath,
+                Fallback::UnclassifiedGitChange,
+                Fallback::UnrepresentableGitPath,
+            ])
+        );
+        for (tracked, untracked) in [
+            (b"D\0".as_slice(), b"".as_slice()),
+            (b"M\0filename".as_slice(), b"".as_slice()),
+            (b"M\0\0".as_slice(), b"".as_slice()),
+            (b"R100\0old\0new\0".as_slice(), b"".as_slice()),
+            (b"".as_slice(), b"unframed".as_slice()),
+        ] {
+            assert!(matches!(
+                classify_development_paths(tracked, untracked, |_| true),
+                Err(SourceProvenanceError::GitFailed)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn added_modified_and_untracked_symlinks_are_unclassified() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::symlink;
+
+        let repository = repository()?;
+        let root = repository.path();
+        let executable = Path::new("/usr/bin/git").canonicalize()?;
+        fs::create_dir(root.join("src"))?;
+        symlink("../tracked.txt", root.join("src/modified"))?;
+        git(root, &["add", "src/modified"])?;
+        git(root, &["commit", "-qm", "track a link under src"])?;
+        let (_, baseline) = inspect_development_identity(root, &executable)?;
+
+        let check = |path: &str| -> Result<(), Box<dyn Error>> {
+            let changes = read_development_affected_changes(root, &executable, &baseline)?;
+            assert_eq!(changes.paths(), &BTreeSet::from([path.to_owned()]));
+            assert_eq!(
+                changes.fallback_reasons(),
+                &BTreeSet::from([AffectedFallbackReason::UnclassifiedGitChange])
+            );
+            Ok(())
+        };
+        fs::remove_file(root.join("src/modified"))?;
+        symlink("../.gitignore", root.join("src/modified"))?;
+        check("src/modified")?;
+        fs::remove_file(root.join("src/modified"))?;
+        symlink("../tracked.txt", root.join("src/modified"))?;
+
+        symlink("../tracked.txt", root.join("src/untracked"))?;
+        check("src/untracked")?;
+        fs::remove_file(root.join("src/untracked"))?;
+
+        symlink("../tracked.txt", root.join("src/added"))?;
+        git(root, &["add", "src/added"])?;
+        check("src/added")?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn captured_path_under_symlink_ancestor_cannot_classify_precisely() -> Result<(), Box<dyn Error>>
+    {
+        let repository = repository()?;
+        let root = repository.path();
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/leaf"), "ordinary file\n")?;
+        std::os::unix::fs::symlink("src", root.join("alias"))?;
+        assert!(root.join("alias/leaf").is_file());
+        let changes = classify_development_worktree_paths(root, b"M\0alias/leaf\0", b"")?;
+        assert_eq!(changes.paths(), &BTreeSet::from(["alias/leaf".to_owned()]));
+        assert_eq!(
+            changes.fallback_reasons(),
+            &BTreeSet::from([AffectedFallbackReason::UnclassifiedGitChange])
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn affected_staging_retains_local_names_but_requires_confined_paths()
+    -> Result<(), Box<dyn Error>> {
+        for name in [b"src/removed:local.kt".as_slice(), b"src/\xff".as_slice()] {
+            assert!(commit_staging_path(name, false).is_err());
+            assert_eq!(
+                commit_staging_path(name, true)?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                name
+            );
+        }
+        for name in [
+            b"/abs".as_slice(),
+            b"src/../elsewhere",
+            b"src/./local",
+            b"src/\\omitted",
+            b"src/.GiT/config",
+        ] {
+            assert!(commit_staging_path(name, true).is_err());
+        }
         Ok(())
     }
 
@@ -977,14 +1287,15 @@ mod tests {
         let executable = Path::new("/usr/bin/git").canonicalize()?;
         let (_, commit) = inspect_development_identity(root, &executable)?;
         assert!(matches!(
-            read_development_commit_archive(root, &executable, &commit, 1, 65_536),
+            read_development_commit_archive(root, &executable, &commit, 1, 65_536, false),
             Err(SourceProvenanceError::GitOutputLimit)
         ));
         assert!(matches!(
-            read_development_commit_archive(root, &executable, &commit, 2, 512),
+            read_development_commit_archive(root, &executable, &commit, 2, 512, false),
             Err(SourceProvenanceError::GitOutputLimit)
         ));
-        let (bytes, _) = read_development_commit_archive(root, &executable, &commit, 2, 65_536)?;
+        let (bytes, _) =
+            read_development_commit_archive(root, &executable, &commit, 2, 65_536, false)?;
         assert!(bytes.len() > 512);
         Ok(())
     }
@@ -995,7 +1306,8 @@ mod tests {
         let root = repository.path();
         let executable = Path::new("/usr/bin/git").canonicalize()?;
         let (_, commit) = inspect_development_identity(root, &executable)?;
-        let (_, tree) = read_development_commit_archive(root, &executable, &commit, 2, 65_536)?;
+        let (_, tree) =
+            read_development_commit_archive(root, &executable, &commit, 2, 65_536, false)?;
         let staging = tempfile::tempdir()?;
         let destination = staging.path();
         fs::copy(root.join(".gitignore"), destination.join(".gitignore"))?;

@@ -122,8 +122,11 @@ Required records retain their complete typed canonical coordinate and prepared
 reference, including exact provider/scenario dependencies and repeated actors.
 These records and digest references confer no verification or release authority.
 
-`--baseline` accepts exact authority, not a floating branch. An unmapped changed
-path causes conservative expansion rather than a falsely narrow result.
+`affected --baseline` with explicit paths accepts an exact prepared workspace or
+local commit. Git-derived changes require a full local commit ID and report
+portable additions and deletions as separate paths. A deletion may be the old
+side of a move. Deletions and unclassified changes expand selection to the
+complete scope. Human and structured reports explain each observed fallback.
 
 ## Observation and execution
 

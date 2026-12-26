@@ -24,7 +24,9 @@ mod findings;
 mod matrix;
 mod projection;
 
-pub use affected::{project_affected, semantic_projection};
+pub use affected::{
+    AffectedAnalysis, analyze_prepared_impact, project_affected, semantic_projection,
+};
 pub use context::{CONTEXT_BYTE_BUDGET_RANGE, CONTEXT_DEPTH_RANGE, DevelopmentContextRequest};
 pub use findings::{DevelopmentFindings, has_policy_coordinates, project_development_findings};
 pub use matrix::{

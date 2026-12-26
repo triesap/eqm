@@ -32,7 +32,9 @@ mod selection;
 mod structure;
 mod waivers;
 
-pub use affected::{AffectedIndexes, AffectedSet, ChangedFile, analyze_affected_set};
+pub use affected::{
+    AffectedFallbackReason, AffectedIndexes, AffectedSet, ChangedFile, analyze_affected_set,
+};
 pub use applicability::{
     ApplicabilityContext, ApplicabilityError, TruthValue, evaluate_applicability,
     evaluate_participation,

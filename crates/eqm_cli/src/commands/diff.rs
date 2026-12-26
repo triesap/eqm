@@ -109,6 +109,23 @@ pub(super) fn prepare_commit(
     current: &PreparedSession,
     config: Option<&Path>,
 ) -> Result<PreparedSession, Box<dyn Error>> {
+    prepare_local_commit(identity, current, config, false)
+}
+
+pub(super) fn prepare_affected_commit(
+    identity: &str,
+    current: &PreparedSession,
+    config: Option<&Path>,
+) -> Result<PreparedSession, Box<dyn Error>> {
+    prepare_local_commit(identity, current, config, true)
+}
+
+fn prepare_local_commit(
+    identity: &str,
+    current: &PreparedSession,
+    config: Option<&Path>,
+    allow_local_names: bool,
+) -> Result<PreparedSession, Box<dyn Error>> {
     if !is_full_object_id(identity) {
         return Err("baseline commit requires a full object ID".into());
     }
@@ -119,9 +136,12 @@ pub(super) fn prepare_commit(
     fs::create_dir(&checkout)?;
     let git = Path::new("/usr/bin/git").canonicalize()?;
     let commit = identity.parse()?;
-    let tree = eqm_application::source::write_development_commit_archive(
-        repository, &git, &commit, &archive,
-    )?;
+    let write_archive = if allow_local_names {
+        eqm_application::source::write_development_affected_commit_archive
+    } else {
+        eqm_application::source::write_development_commit_archive
+    };
+    let tree = write_archive(repository, &git, &commit, &archive)?;
     let extracted = Command::new("/usr/bin/tar")
         .args(["-xf"])
         .arg(&archive)
