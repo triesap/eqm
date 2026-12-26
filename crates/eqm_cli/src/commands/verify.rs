@@ -1,13 +1,13 @@
 //! Verification plan presentation and authorized application dispatch.
 
-use super::{CommandExecution, evaluation};
+use super::{CommandExecution, diff, evaluation};
 use crate::cli::{GlobalOptions, ParsedCli};
 use crate::renderer::OutputPayload;
 use crate::session::{PreparedSession, SessionRequest};
 use eqm_application::acquisition::{
     LocalPlanApproval, PreparedVerificationPlan, VerificationExecution,
     VerificationExecutionRequest, VerificationScope, execute_verification_plan,
-    prepare_verification_plan,
+    prepare_affected_verification_plan, prepare_verification_plan,
 };
 use eqm_application::host_execution::{HostSecretProvider, LocalHostPolicy};
 use eqm_domain::{AttemptAggregate, Diagnostic, DiagnosticCode, Severity, UtcInstant};
@@ -91,30 +91,42 @@ fn execute_authorized_with_report(
     let target = option(&parsed, "--target").map(str::to_owned);
     let dry_run = parsed.command.options.contains_key("--dry-run");
     let affected = parsed.command.options.contains_key("--affected");
-    if dry_run && affected {
-        return Err("verify --dry-run --affected requires non-executing affected selection".into());
-    }
-    if affected {
-        return Err("verify --affected requires a resolved acquisition selection".into());
-    }
+    let affected_baseline = if affected {
+        Some(
+            parsed
+                .global
+                .baseline
+                .as_deref()
+                .filter(|baseline| diff::is_full_object_id(baseline))
+                .ok_or_else(|| {
+                    crate::cli::usage("verify --affected requires a full local baseline commit ID")
+                })?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
     let selection =
         evaluation::selection_request_with_scopes(policy.as_deref(), &profiles, &scenarios)?;
     let request = SessionRequest::new(parsed.global, parsed.command.name);
     let preparation = request.application()?;
     let session = eqm_application::session::prepare(&preparation, start)?;
-    let plan = prepare_verification_plan(
-        &session,
-        &VerificationScope {
-            selection: &selection,
-            unit: unit.as_deref(),
-            target: target.as_deref(),
-            offline,
-        },
-    )?;
+    let scope = VerificationScope {
+        selection: &selection,
+        unit: unit.as_deref(),
+        target: target.as_deref(),
+        offline,
+    };
+    let plan = if let Some(identity) = affected_baseline {
+        prepare_affected_verification_plan(&session, &scope, &preparation, &identity.parse()?)?
+    } else {
+        prepare_verification_plan(&session, &scope)?
+    };
     if dry_run {
         return render_preview(&session, &plan, &request.global, cancellation);
     }
-    let diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
+    let mut diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
+    diagnostics.extend_from_slice(plan.impact_diagnostics());
     let acquired = execute_verification_plan(
         &plan,
         &VerificationExecutionRequest {
@@ -145,7 +157,8 @@ pub(super) fn render_preview(
     options: &GlobalOptions,
     cancellation: &CancellationToken,
 ) -> Result<CommandExecution, Box<dyn Error>> {
-    let diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
+    let mut diagnostics = evaluation::scope_diagnostics(plan.obligations())?;
+    diagnostics.extend_from_slice(plan.impact_diagnostics());
     let preview = plan.preview_cancellable(cancellation)?;
     let exit_code = u8::from(!preview.unresolved.is_empty());
     let heading = if preview.invocations.is_empty() && preview.unresolved.is_empty() {
@@ -584,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_distinguishes_empty_selections_and_refuses_commit_materialization()
+    fn dry_run_distinguishes_empty_selections_and_requires_an_affected_baseline()
     -> Result<(), Box<dyn Error>> {
         let repository = crate::test_support::example_repository()?;
         for (option, message) in [
@@ -646,26 +659,455 @@ mod tests {
             Some(&AcquisitionError::EmptySelection)
         );
 
-        let ParseOutcome::Run(affected) = parse([
-            "--baseline",
-            "0123456789abcdef0123456789abcdef01234567",
-            "verify",
-            "--dry-run",
-            "--affected",
-        ])?
-        else {
+        let ParseOutcome::Run(affected) = parse(["verify", "--dry-run", "--affected"])? else {
             return Err("unexpected help".into());
         };
         assert_eq!(
             execute(affected, &repository.path().join("unavailable"))
                 .err()
                 .map(|error| error.to_string()),
-            Some(
-                "verify --dry-run --affected requires non-executing affected selection".to_owned()
-            )
+            Some("verify --affected requires a full local baseline commit ID".to_owned())
         );
         assert!(!repository.path().join(".eqm").exists());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn affected_verification_narrows_invocations_and_binds_commit_and_fallback()
+    -> Result<(), Box<dyn Error>> {
+        use eqm_domain::{EnvironmentName, RunnerId, SecretProviderRef};
+
+        let repository = crate::test_support::example_repository()?;
+        let root = repository.path();
+        write_fixture_verification_programs(root)?;
+        let secret_name = EnvironmentName::new("EQM_S181_FIXTURE")?;
+        let secret_reference = SecretProviderRef::new("secret://fixture/affected_plan")?;
+        let runner_path = root.join("eqm/runners/runner.android.toml");
+        let runner = fs::read_to_string(&runner_path)?;
+        fs::write(
+            &runner_path,
+            format!(
+                "{runner}\n[[secrets]]\nname = \"{}\"\nprovider = \"{}\"\n",
+                secret_name.as_str(),
+                secret_reference.as_str(),
+            ),
+        )?;
+        fs::write(root.join("apps/android/old.kt"), b"tracked source")?;
+        initialize_fixture_git(root)?;
+        fs::write(root.join(".git/info/exclude"), "/apps/android/ignored.kt\n")?;
+        let baseline = fixture_git_head(root)?;
+        let preview = |baseline: &str| -> Result<CommandExecution, Box<dyn Error>> {
+            let ParseOutcome::Run(parsed) = parse([
+                "verify",
+                "--affected",
+                "--dry-run",
+                "--baseline",
+                baseline,
+                "--format",
+                "json",
+            ])?
+            else {
+                return Err("unexpected help".into());
+            };
+            execute(parsed, root)
+        };
+        let unchanged = preview(&baseline)?;
+        assert_eq!(unchanged.exit_code, 0);
+        assert_eq!(
+            unchanged.payload.json["result"]["plan"]["invocations"],
+            serde_json::json!([])
+        );
+        let ignored = root.join("apps/android/ignored.kt");
+        fs::write(&ignored, b"ignored product input")?;
+        let ignored_preview = preview(&baseline)?;
+        assert_eq!(
+            ignored_preview.payload.json["result"]["selection"],
+            serde_json::json!(["binding.android.auth_signup:identifier_behavior"])
+        );
+        fs::remove_file(&ignored)?;
+
+        fs::write(root.join("apps/android/Changed.kt"), b"known source change")?;
+        let narrow = preview(&baseline)?;
+        assert_eq!(narrow.exit_code, 0);
+        let plan = &narrow.payload.json["result"]["plan"];
+        let invocations = plan["invocations"]
+            .as_array()
+            .ok_or("affected invocations")?;
+        assert_eq!(invocations.len(), 1, "{plan}");
+        assert_eq!(
+            invocations[0]["selection"],
+            "binding.android.auth_signup:identifier_behavior"
+        );
+        let digest = plan["plan_digest"]
+            .as_str()
+            .ok_or("affected approval digest")?;
+
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "second exact baseline",
+            ],
+        )?;
+        let other = fixture_git_head(root)?;
+        assert_ne!(other, baseline);
+        let second = preview(&other)?;
+        assert_eq!(
+            second.payload.json["result"]["selection"],
+            narrow.payload.json["result"]["selection"]
+        );
+        assert_ne!(second.payload.json["result"]["plan"]["plan_digest"], digest);
+
+        fs::write(root.join("unmapped-source.txt"), b"unknown owner")?;
+        let fallback = preview(&baseline)?;
+        assert_eq!(fallback.exit_code, 0);
+        let full = &fallback.payload.json["result"]["plan"];
+        assert_eq!(
+            full["invocations"]
+                .as_array()
+                .ok_or("fallback invocations")?
+                .len(),
+            2
+        );
+        assert_ne!(full["plan_digest"], digest);
+        let diagnostics = fallback.payload.json["diagnostics"]
+            .as_array()
+            .ok_or("diagnostics")?;
+        assert!(diagnostics.iter().any(|value| value["code"] == "EQM-E0504"));
+        assert!(diagnostics.iter().any(|value| value["code"] == "EQM-E0505"));
+        fs::remove_file(root.join("unmapped-source.txt"))?;
+        fs::remove_file(root.join("apps/android/old.kt"))?;
+        let deleted = preview(&baseline)?;
+        assert_eq!(
+            deleted.payload.json["result"]["plan"]["invocations"]
+                .as_array()
+                .ok_or("deletion fallback invocations")?
+                .len(),
+            2
+        );
+        assert!(
+            deleted.payload.json["diagnostics"]
+                .to_string()
+                .contains("Git reported a deletion")
+        );
+        fs::write(root.join("apps/android/old.kt"), b"tracked source")?;
+
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        assert!(preview(absent).is_err());
+        git(
+            root,
+            &["update-ref", &format!("refs/tags/{absent}"), &baseline],
+        )?;
+        assert!(preview(absent).is_err());
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "tag",
+                "-am",
+                "fixture tag",
+                "annotated-baseline",
+                &baseline,
+            ],
+        )?;
+        assert!(preview(&fixture_git_object(root, "refs/tags/annotated-baseline")?).is_err());
+        assert!(!root.join(".eqm").exists());
+        assert!(!root.join("apps/android/launched").exists());
+        assert!(!root.join("apps/ios/launched").exists());
+
+        let mut host = fixture_host(
+            root,
+            "apps/android",
+            "runner.android",
+            "apps/android/gradlew",
+            &fs::read(root.join("apps/android/gradlew"))?,
+        )?;
+        host.secret_references.insert(
+            RunnerId::new("runner.android")?,
+            BTreeMap::from([(secret_name, secret_reference.clone())]),
+        );
+        let approval = fixture_approval(
+            ["verify", "--affected", "--baseline", &baseline],
+            root,
+            &host,
+        )?;
+        let run = |commit: &str| -> Result<CommandExecution, Box<dyn Error>> {
+            let ParseOutcome::Run(parsed) = parse(["verify", "--affected", "--baseline", commit])?
+            else {
+                return Err("unexpected help".into());
+            };
+            execute_with_host(parsed, root, Some(&host), Some(&approval), None)
+        };
+        let rejected = run(&other)
+            .err()
+            .ok_or("another baseline accepted the old approval")?;
+        assert_eq!(
+            rejected.downcast_ref::<AcquisitionError>(),
+            Some(&AcquisitionError::Unauthorized)
+        );
+        let preparation =
+            SessionRequest::new(GlobalOptions::default(), crate::cli::CommandName::Verify)
+                .application()?;
+        let session = eqm_application::session::prepare(&preparation, root)?;
+        let selection = evaluation::selection_request_with_scopes(None, &[], &[])?;
+        let prepared = prepare_affected_verification_plan(
+            &session,
+            &VerificationScope {
+                selection: &selection,
+                unit: None,
+                target: None,
+                offline: false,
+            },
+            &preparation,
+            &baseline.parse()?,
+        )?;
+        approval.verify(&host, &prepared.preview()?)?;
+        fs::write(&ignored, b"ignored product input")?;
+        let rejected = run(&baseline)
+            .err()
+            .ok_or("ignored input accepted the old approval")?;
+        assert_eq!(
+            rejected.downcast_ref::<AcquisitionError>(),
+            Some(&AcquisitionError::Unauthorized)
+        );
+        fs::remove_file(&ignored)?;
+        git(root, &["add", "apps/android/Changed.kt"])?;
+        let staged = preview(&baseline)?;
+        assert_eq!(
+            staged.payload.json["result"]["selection"],
+            narrow.payload.json["result"]["selection"]
+        );
+        let rejected = run(&baseline)
+            .err()
+            .ok_or("changed Git history accepted the old approval")?;
+        assert_eq!(
+            rejected.downcast_ref::<AcquisitionError>(),
+            Some(&AcquisitionError::Unauthorized)
+        );
+        struct TrackingSecrets {
+            reference: SecretProviderRef,
+            calls: std::cell::Cell<u32>,
+        }
+        impl HostSecretProvider for TrackingSecrets {
+            fn resolve(&self, reference: &SecretProviderRef) -> Option<Box<str>> {
+                assert_eq!(reference, &self.reference);
+                self.calls.set(self.calls.get() + 1);
+                Some("synthetic-fixture-value".into())
+            }
+        }
+        let secrets = TrackingSecrets {
+            reference: secret_reference,
+            calls: std::cell::Cell::new(0),
+        };
+        let stale = execute_verification_plan(
+            &prepared,
+            &VerificationExecutionRequest {
+                preparation: &preparation,
+                start: root,
+                host: Some(&host),
+                approval: Some(&approval),
+                secret_provider: Some(&secrets),
+                cancellation: &CancellationToken::default(),
+            },
+        );
+        let rejected = stale
+            .err()
+            .ok_or("prepared plan accepted changed Git history")?;
+        assert_eq!(
+            rejected.downcast_ref::<AcquisitionError>(),
+            Some(&AcquisitionError::Unauthorized)
+        );
+        assert_eq!(secrets.calls.get(), 0);
+        assert!(!root.join("apps/android/launched").exists());
+        assert!(!root.join(".eqm").exists());
+        let approval = fixture_approval(
+            ["verify", "--affected", "--baseline", &baseline],
+            root,
+            &host,
+        )?;
+        let ParseOutcome::Run(parsed) = parse(["verify", "--affected", "--baseline", &baseline])?
+        else {
+            return Err("unexpected help".into());
+        };
+        let worker = execute_with_host(parsed, root, Some(&host), Some(&approval), Some(&secrets))
+            .err()
+            .ok_or("fixture worker unexpectedly succeeded")?;
+        assert_eq!(
+            worker
+                .downcast_ref::<eqm_application::acquisition::VerificationWorkerError>()
+                .map(eqm_application::acquisition::VerificationWorkerError::outcome),
+            Some(eqm_runner::ExecutionOutcome::Failed(Some(99)))
+        );
+        assert_eq!(secrets.calls.get(), 1);
+        assert!(root.join("apps/android/launched").is_file());
+        assert!(!root.join("apps/ios/launched").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn affected_verification_preserves_grouped_and_unresolved_work() -> Result<(), Box<dyn Error>> {
+        for scope in ["end_to_end", "shared_provider"] {
+            let repository = crate::test_support::example_repository()?;
+            let root = repository.path();
+            write_fixture_verification_programs(root)?;
+
+            let config = root.join("eqm.toml");
+            let with_provider = fs::read_to_string(&config)?
+                .replace(
+                    "[targets.android]\n",
+                    "[targets.android]\nproviders = [\"provider.fixture\"]\n",
+                )
+                .replace(
+                    "[targets.ios]\n",
+                    "[targets.ios]\nproviders = [\"provider.fixture\"]\n",
+                );
+            fs::write(config, with_provider)?;
+            fs::write(
+                root.join("eqm/contracts/provider.fixture.toml"),
+                r#"schema = "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/manifest/provider.schema.json"
+id = "provider.fixture"
+configuration_digest = "sha256:071ca2227754705837aa3ef9748ed59e9f8a015fd765c42f391a4cbc271c6d5e"
+owners = ["owner://team/providers"]
+"#,
+            )?;
+            let identifier = root.join("eqm/contracts/auth.signup.identifier.toml");
+            let mut contract = fs::read_to_string(&identifier)?
+                .replace("scope = \"each_target\"", &format!("scope = \"{scope}\""));
+            if scope == "shared_provider" {
+                contract.push_str("\nprovider = \"provider.fixture\"\n");
+            }
+            fs::write(identifier, contract)?;
+            if scope == "end_to_end" {
+                fs::write(
+                    root.join("eqm/contracts/scenario.fixture.toml"),
+                    r#"schema = "https://raw.githubusercontent.com/triesap/eqm/master/schemas/v2/manifest/scenario.schema.json"
+id = "signup.fixture"
+revision = 1
+
+[[participants]]
+id = "android"
+role = "edge"
+[participants.subject]
+target = "android"
+
+[[participants]]
+id = "ios"
+role = "edge"
+[participants.subject]
+target = "ios"
+
+[[participants]]
+id = "mailer"
+role = "provider"
+[participants.subject]
+provider = "provider.fixture"
+"#,
+                )?;
+            }
+            initialize_fixture_git(root)?;
+            let commit = fixture_git_head(root)?.parse()?;
+            fs::write(root.join("apps/android/Changed.kt"), b"known source change")?;
+            let request =
+                SessionRequest::new(GlobalOptions::default(), crate::cli::CommandName::Verify)
+                    .application()?;
+            let current = eqm_application::session::prepare(&request, root)?;
+            let selections = if scope == "end_to_end" {
+                vec!["account.create.signup.identifier#email_default=signup.fixture@1".to_owned()]
+            } else {
+                Vec::new()
+            };
+            let check =
+                |scenarios: &[String], reason_expected: bool| -> Result<(), Box<dyn Error>> {
+                    let selection =
+                        evaluation::selection_request_with_scopes(None, &[], scenarios)?;
+                    let options = VerificationScope {
+                        selection: &selection,
+                        unit: None,
+                        target: None,
+                        offline: false,
+                    };
+                    let ordinary = prepare_verification_plan(&current, &options)?;
+                    let affected =
+                        prepare_affected_verification_plan(&current, &options, &request, &commit)?;
+                    assert_eq!(affected.obligations(), ordinary.obligations());
+                    assert_eq!(affected.selections(), ordinary.selections());
+                    assert_eq!(affected.selections().len(), 2);
+                    let fallback = affected.impact_diagnostics().iter().any(|diagnostic| {
+                        diagnostic
+                            .message()
+                            .contains("required coordinate is unresolved")
+                    });
+                    assert_eq!(fallback, reason_expected);
+                    if !reason_expected {
+                        use eqm_engine::ScopeSubject;
+                        assert!(affected.obligations().obligations.keys().any(|key| {
+                            key.requirement.as_str()
+                                == "account.create.signup.identifier#email_default"
+                                && matches!(
+                                    (scope, &key.subject),
+                                    ("end_to_end", ScopeSubject::Scenario(_))
+                                        | ("shared_provider", ScopeSubject::CheckedProvider(_))
+                                )
+                        }));
+                        assert!(
+                            affected
+                                .impact_diagnostics()
+                                .iter()
+                                .all(|diagnostic| { diagnostic.code().number() != 504 })
+                        );
+                    }
+                    assert!(affected.impact_diagnostics().iter().any(|diagnostic| {
+                        diagnostic.message().contains("selected 2 invocations")
+                    }));
+                    Ok(())
+                };
+            check(&selections, false)?;
+            if scope == "end_to_end" {
+                check(&[], true)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn write_fixture_verification_programs(root: &Path) -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        for path in ["apps/android/gradlew", "apps/ios/bin/run-xctest"] {
+            let executable = root.join(path);
+            fs::create_dir_all(executable.parent().ok_or("fixture program parent")?)?;
+            fs::write(
+                &executable,
+                b"#!/bin/sh\n/usr/bin/touch launched\nexit 99\n",
+            )?;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn fixture_git_head(root: &Path) -> Result<String, Box<dyn Error>> {
+        fixture_git_object(root, "HEAD")
+    }
+
+    #[cfg(unix)]
+    fn fixture_git_object(root: &Path, reference: &str) -> Result<String, Box<dyn Error>> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--verify", reference])
+            .current_dir(root)
+            .output()?;
+        assert!(output.status.success());
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
 
     #[cfg(unix)]

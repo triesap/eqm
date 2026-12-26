@@ -155,8 +155,12 @@ empty selection returns an error before any worker activity.
 An application integration can supply the exact approval and host execution
 policy. The standalone CLI supports preview and returns exit 5 for a
 verification execution request.
-`--affected` is rejected for verification. Use `affected` to inspect
-change impact and pass an exact unit or target into the verification command.
+`verify --affected --baseline COMMIT --dry-run` previews invocations selected
+against an exact local Git commit. Unit and target filters also apply.
+Uncertain impact keeps the ordinary invocation scope and explains the
+fallback. An affected plan's approval fingerprint binds the baseline, the
+affected scope, and the invocations. Conformance still covers the complete
+selected policy.
 
 Executing `verify` reports the exact invocation selection and the committed
 evidence digests under `schemas/v2/protocol/verification-result.schema.json`.

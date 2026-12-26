@@ -20,7 +20,10 @@
 //! The module is effectful (it invokes `git`) and therefore lives in the shared
 //! `eqm_application` layer, not in `eqm_domain` or `eqm_engine`.
 
-use eqm_domain::{EvidenceResultBuildError, RepoPath, RepositoryIdentity, SourceCommit};
+use crate::session::{PreparedSession, SessionRequest, prepare};
+use eqm_domain::{
+    EvidenceResultBuildError, RepoPath, RepositoryIdentity, Sha256Digest, SourceCommit,
+};
 use eqm_engine::AffectedFallbackReason;
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -612,6 +615,7 @@ fn validate_development_git(git: &Path) -> Result<(), SourceProvenanceError> {
 pub struct DevelopmentPathChanges {
     pub(crate) paths: BTreeSet<String>,
     pub(crate) fallback_reasons: BTreeSet<AffectedFallbackReason>,
+    pub(crate) observation_digest: Option<Sha256Digest>,
 }
 
 impl From<BTreeSet<String>> for DevelopmentPathChanges {
@@ -662,6 +666,7 @@ pub fn read_development_affected_changes(
     baseline: &SourceCommit,
 ) -> Result<DevelopmentPathChanges, SourceProvenanceError> {
     validate_development_git(git)?;
+    verify_exact_development_commit(root, git, baseline)?;
     let head = || {
         development_git(
             git,
@@ -715,7 +720,9 @@ pub fn read_development_affected_changes(
             "--no-replace-objects",
             "ls-files",
             "--others",
-            "--exclude-standard",
+            // Ignored local files can still be product inputs. Only the
+            // workspace's reserved generated namespace is excluded.
+            "--exclude=/.eqm",
             "-z",
         ],
         eqm_protocol::MAX_REPORT_JSON_BYTES.saturating_sub(tracked.len()),
@@ -724,7 +731,20 @@ pub fn read_development_affected_changes(
         return Err(SourceProvenanceError::ExecutionSourceChanged);
     }
     check_index()?;
-    classify_development_worktree_paths(root, &tracked, &untracked)
+    let mut changes = classify_development_worktree_paths(root, &tracked, &untracked)?;
+    let mut snapshot = b"eqm:development-affected-git-observation:v1\0".to_vec();
+    snapshot.extend_from_slice(&(head_before.len() as u64).to_be_bytes());
+    snapshot.extend_from_slice(&head_before);
+    snapshot.extend_from_slice(&(tracked.len() as u64).to_be_bytes());
+    snapshot.extend_from_slice(&tracked);
+    for path in development_path_fields(&untracked)? {
+        if !is_reserved_output_path(path) {
+            snapshot.extend_from_slice(path);
+            snapshot.push(0);
+        }
+    }
+    changes.observation_digest = Some(Sha256Digest::hash_content(&snapshot));
+    Ok(changes)
 }
 
 fn classify_development_worktree_paths(
@@ -771,6 +791,9 @@ fn classify_development_paths(
         })?;
     }
     for path in development_path_fields(untracked)? {
+        if is_reserved_output_path(path) {
+            continue;
+        }
         record_development_path(&mut changes, path, &is_regular_file)?;
     }
     Ok(changes)
@@ -861,6 +884,45 @@ fn write_development_archive(
         .and_then(|mut stream| stream.write_all(&contents))
         .map_err(|_| SourceProvenanceError::GitFailed)?;
     Ok(tree)
+}
+
+/// Loads a session from the exact verified bytes of a pinned local commit.
+///
+/// Affected queries can opt into confined local filenames when reading history.
+pub fn prepare_development_commit_baseline(
+    current: &PreparedSession,
+    request: &SessionRequest,
+    commit: &SourceCommit,
+    allow_local_names: bool,
+) -> Result<PreparedSession, Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let archive = temporary.path().join("repository.tar");
+    let checkout = temporary.path().join("checkout");
+    std::fs::create_dir(&checkout)?;
+    let repository = current.repository_root();
+    let git = Path::new("/usr/bin/git").canonicalize()?;
+    let write_archive = if allow_local_names {
+        write_development_affected_commit_archive
+    } else {
+        write_development_commit_archive
+    };
+    let tree = write_archive(repository, &git, commit, &archive)?;
+    let extracted = Command::new("/usr/bin/tar")
+        .arg("-xf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&checkout)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !extracted.success() {
+        return Err("commit archive extraction failed".into());
+    }
+    tree.verify_staging(repository, &git, &checkout)?;
+    std::fs::create_dir(checkout.join(".git"))?;
+    Ok(prepare(request, &checkout)?)
 }
 
 /// The pinned paths and object IDs that a baseline staging tree must match.
@@ -963,13 +1025,7 @@ fn read_development_commit_archive(
     allow_local_names: bool,
 ) -> Result<(Vec<u8>, DevelopmentCommitTree), SourceProvenanceError> {
     validate_development_git(git)?;
-    let reference = format!("{}^{{commit}}", commit.as_str());
-    development_git(
-        git,
-        root,
-        &["--no-replace-objects", "cat-file", "-e", &reference],
-        0,
-    )?;
+    verify_exact_development_commit(root, git, commit)?;
     let entries = development_git(
         git,
         root,
@@ -1017,6 +1073,30 @@ fn read_development_commit_archive(
         maximum_archive_bytes,
     )?;
     Ok((bytes, DevelopmentCommitTree(tree)))
+}
+
+fn verify_exact_development_commit(
+    root: &Path,
+    git: &Path,
+    commit: &SourceCommit,
+) -> Result<(), SourceProvenanceError> {
+    let reference = format!("{}^{{commit}}", commit.as_str());
+    let resolved = development_git(
+        git,
+        root,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &reference,
+        ],
+        128,
+    )?;
+    if resolved.strip_suffix(b"\n") != Some(commit.as_str().as_bytes()) {
+        return Err(SourceProvenanceError::GitFailed);
+    }
+    Ok(())
 }
 
 fn commit_staging_path(

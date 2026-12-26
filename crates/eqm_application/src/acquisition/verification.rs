@@ -11,13 +11,17 @@ use crate::acquisition_preview::{
 use crate::evaluation::local_acquisition_profiles;
 use crate::host_execution::{HostExecutionError, HostSecretProvider, LocalHostPolicy};
 use crate::session::{PreparedSession, SessionRequest};
-use crate::source::{DevelopmentSource, inspect_development_source};
+use crate::source::{
+    DevelopmentPathChanges, DevelopmentSource, inspect_development_source,
+    prepare_development_commit_baseline, read_development_affected_changes,
+};
 use crate::{PolicySelectionRequest, PreparedObligations};
 use eqm_domain::{
-    AttemptAggregate, Binding, CampaignId, EvidenceKind, EvidenceSpecification, PlanId, RunId,
-    Sha256Digest, TrustLevel,
+    AttemptAggregate, Binding, CampaignId, Diagnostic, DiagnosticCode, EvidenceKind,
+    EvidenceSpecification, Facet, FullRequirementId, PlanId, RunId, Severity, Sha256Digest,
+    SourceCommit, TargetId, TrustLevel,
 };
-use eqm_engine::ObligationDerivation;
+use eqm_engine::{ObligationDerivation, ScopeSubject, UnresolvedReason};
 use eqm_manifest::confined::ConfinedFile;
 use eqm_protocol::{
     AcquisitionPreviewDto, AttachmentDto, EvidencePayloadDto, EvidenceResultDto,
@@ -47,6 +51,15 @@ pub struct VerificationScope<'a> {
 }
 
 type SelectedInvocation<'a> = (&'a Binding, &'a EvidenceSpecification);
+type AffectedCoordinate<'a> = (&'a FullRequirementId, Facet, Option<&'a TargetId>);
+
+struct VerificationImpact {
+    baseline: SourceCommit,
+    git: PathBuf,
+    changes: DevelopmentPathChanges,
+    digest: Sha256Digest,
+    diagnostics: Vec<Diagnostic>,
+}
 
 /// Canonical development selection shared by inspection and authorized execution.
 pub struct PreparedVerificationPlan<'a> {
@@ -57,12 +70,32 @@ pub struct PreparedVerificationPlan<'a> {
     approval_workspace: Sha256Digest,
     context_digest: Sha256Digest,
     offline: bool,
+    impact: Option<VerificationImpact>,
 }
 
 /// Prepares one selection without running a worker or resolving secret values.
 pub fn prepare_verification_plan<'a>(
     session: &'a PreparedSession,
     options: &VerificationScope<'_>,
+) -> Result<PreparedVerificationPlan<'a>, Box<dyn Error>> {
+    prepare_verification_selection(session, options, None)
+}
+
+/// Prepares verification work against the verified archive of an exact local commit.
+pub fn prepare_affected_verification_plan<'a>(
+    session: &'a PreparedSession,
+    options: &VerificationScope<'_>,
+    request: &SessionRequest,
+    commit: &SourceCommit,
+) -> Result<PreparedVerificationPlan<'a>, Box<dyn Error>> {
+    let baseline = prepare_development_commit_baseline(session, request, commit, true)?;
+    prepare_verification_selection(session, options, Some((&baseline, commit)))
+}
+
+fn prepare_verification_selection<'a>(
+    session: &'a PreparedSession,
+    options: &VerificationScope<'_>,
+    baseline: Option<(&PreparedSession, &SourceCommit)>,
 ) -> Result<PreparedVerificationPlan<'a>, Box<dyn Error>> {
     let graph = session.finalized().graph();
     if let Some(unit) = options.unit
@@ -75,8 +108,98 @@ pub fn prepare_verification_plan<'a>(
     {
         return Err(AcquisitionError::UnknownTarget.into());
     }
-    let (scope, _) = crate::prepare_development_scope(session.finalized(), options.selection)?;
+    let (scope, identities) =
+        crate::prepare_development_scope(session.finalized(), options.selection)?;
     let profiles = local_acquisition_profiles(scope.selection())?;
+    let (impact, affected) = if let Some((baseline, commit)) = baseline {
+        let git = Path::new("/usr/bin/git").canonicalize()?;
+        let changes = read_development_affected_changes(session.repository_root(), &git, commit)?;
+        let analysis = crate::query::analyze_prepared_impact(
+            session,
+            baseline,
+            &scope,
+            &identities,
+            changes.clone(),
+        )?;
+        let unresolved_requirements = scope
+            .derivation()
+            .unresolved
+            .iter()
+            .filter(|coordinate| {
+                matches!(
+                    coordinate.reason,
+                    UnresolvedReason::UnknownApplicability
+                        | UnresolvedReason::UnknownParticipation
+                        | UnresolvedReason::MissingScopeAuthority
+                )
+            })
+            .map(|coordinate| &coordinate.requirement)
+            .collect::<BTreeSet<_>>();
+        let unresolved = graph
+            .bindings()
+            .values()
+            .flat_map(|binding| binding.evidence().values())
+            .filter(|specification| specification.runner().is_some())
+            .any(|specification| {
+                specification
+                    .requirements()
+                    .iter()
+                    .any(|requirement| unresolved_requirements.contains(requirement))
+            });
+        let affected = (!analysis.result.conservative && !unresolved).then(|| {
+            identities
+                .identities()
+                .iter()
+                .filter(|(_, identity)| analysis.result.obligations.contains(&identity.reference()))
+                .map(|(key, _)| {
+                    let target = match &key.subject {
+                        ScopeSubject::Target(target) => Some(target),
+                        _ => None,
+                    };
+                    (&key.requirement, key.facet, target)
+                })
+                .collect::<BTreeSet<AffectedCoordinate<'_>>>()
+        });
+        let reasons: Vec<_> = analysis
+            .fallback_reasons
+            .iter()
+            .map(|reason| reason.explanation())
+            .collect();
+        let observation = changes
+            .observation_digest
+            .ok_or("missing affected Git observation")?;
+        let digest = Sha256Digest::hash_content(&serde_json::to_vec(&(
+            "eqm:verification-impact:v1",
+            commit.as_str(),
+            &analysis.result,
+            reasons,
+            unresolved,
+            observation.to_string(),
+        ))?);
+        let mut diagnostics = analysis.diagnostics()?;
+        if unresolved {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticCode::from_number(504).ok_or("diagnostic code")?,
+                Severity::Note,
+                "Affected verification retained the ordinary invocation scope because a required coordinate is unresolved.",
+                None,
+                Vec::new(),
+                None,
+            )?);
+        }
+        (
+            Some(VerificationImpact {
+                baseline: commit.clone(),
+                git,
+                changes,
+                digest,
+                diagnostics,
+            }),
+            affected,
+        )
+    } else {
+        (None, None)
+    };
     let mut selected = Vec::new();
     for binding in graph.bindings().values().filter(|binding| {
         options
@@ -86,11 +209,17 @@ pub fn prepare_verification_plan<'a>(
                 .target
                 .is_none_or(|value| binding.target().as_str() == value)
     }) {
-        for specification in binding
-            .evidence()
-            .values()
-            .filter(|value| value.runner().is_some())
-        {
+        for specification in binding.evidence().values().filter(|value| {
+            value.runner().is_some()
+                && affected.as_ref().is_none_or(|affected| {
+                    value.requirements().iter().any(|requirement| {
+                        value.facets().iter().any(|facet| {
+                            affected.contains(&(requirement, *facet, Some(binding.target())))
+                                || affected.contains(&(requirement, *facet, None))
+                        })
+                    })
+                })
+        }) {
             if selected.len() == MAX_PREVIEW_INVOCATIONS {
                 return Err("acquisition preview exceeds the invocation limit".into());
             }
@@ -100,6 +229,21 @@ pub fn prepare_verification_plan<'a>(
     selected.sort_by_cached_key(|(binding, specification)| {
         format!("{}:{}", binding.id(), specification.id())
     });
+    let mut impact = impact;
+    if let Some(impact) = &mut impact {
+        impact.diagnostics.push(Diagnostic::new(
+            DiagnosticCode::from_number(505).ok_or("diagnostic code")?,
+            Severity::Note,
+            format!(
+                "Affected verification selected {} invocations against Git baseline {}.",
+                selected.len(),
+                impact.baseline.as_str(),
+            ),
+            None,
+            Vec::new(),
+            None,
+        )?);
+    }
     let policy = options.selection.policy().map(|policy| {
         policy.revision().map_or_else(
             || policy.id().to_string(),
@@ -126,6 +270,15 @@ pub fn prepare_verification_plan<'a>(
         options.target,
         options.offline,
     ))?);
+    let context_digest = if let Some(impact) = &impact {
+        Sha256Digest::hash_content(&serde_json::to_vec(&(
+            "eqm:affected-acquisition-context:v1",
+            context_digest.to_string(),
+            impact.digest.to_string(),
+        ))?)
+    } else {
+        context_digest
+    };
     Ok(PreparedVerificationPlan {
         session,
         scope,
@@ -134,10 +287,32 @@ pub fn prepare_verification_plan<'a>(
         approval_workspace,
         context_digest,
         offline: options.offline,
+        impact,
     })
 }
 
 impl PreparedVerificationPlan<'_> {
+    /// Reports the affected baseline, selected scope, and conservative fallback reasons.
+    #[must_use]
+    pub fn impact_diagnostics(&self) -> &[Diagnostic] {
+        self.impact
+            .as_ref()
+            .map_or(&[], |impact| impact.diagnostics.as_slice())
+    }
+
+    fn recheck_impact(&self) -> Result<(), Box<dyn Error>> {
+        if let Some(impact) = &self.impact
+            && read_development_affected_changes(
+                self.session.repository_root(),
+                &impact.git,
+                &impact.baseline,
+            )? != impact.changes
+        {
+            return Err(AcquisitionError::Unauthorized.into());
+        }
+        Ok(())
+    }
+
     /// Complete pre-evidence obligations, before display or acquisition filtering.
     #[must_use]
     pub const fn obligations(&self) -> &ObligationDerivation {
@@ -412,6 +587,7 @@ pub fn execute_verification_plan(
     let approval = approval.ok_or(AcquisitionError::Unauthorized)?;
     approval.verify(host, &candidate)?;
     recheck_workspace(session, preparation, start, approval_workspace)?;
+    prepared.recheck_impact()?;
     let reviewed = candidate
         .invocations
         .iter()
@@ -490,6 +666,7 @@ pub fn execute_verification_plan(
             let (resolved, target_root) =
                 host.resolve(session.repository_root(), target, definition)?;
             let current = recheck_workspace(session, preparation, start, approval_workspace)?;
+            prepared.recheck_impact()?;
             let selection = format!("{}:{}", binding.id(), specification.id());
             let approved = reviewed
                 .get(selection.as_str())

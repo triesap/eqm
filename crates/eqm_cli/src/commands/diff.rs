@@ -12,9 +12,9 @@ use eqm_protocol::{
 };
 use serde_json::Value;
 use std::error::Error;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 /// Compares exact prepared semantic graphs without evaluating or executing product code.
 pub fn execute(parsed: ParsedCli, start: &Path) -> Result<CommandExecution, Box<dyn Error>> {
@@ -129,35 +129,13 @@ fn prepare_local_commit(
     if !is_full_object_id(identity) {
         return Err("baseline commit requires a full object ID".into());
     }
-    let temporary = tempfile::tempdir()?;
-    let repository = current.repository_root();
-    let archive = temporary.path().join("repository.tar");
-    let checkout = temporary.path().join("checkout");
-    fs::create_dir(&checkout)?;
-    let git = Path::new("/usr/bin/git").canonicalize()?;
     let commit = identity.parse()?;
-    let write_archive = if allow_local_names {
-        eqm_application::source::write_development_affected_commit_archive
-    } else {
-        eqm_application::source::write_development_commit_archive
-    };
-    let tree = write_archive(repository, &git, &commit, &archive)?;
-    let extracted = Command::new("/usr/bin/tar")
-        .args(["-xf"])
-        .arg(&archive)
-        .args(["-C"])
-        .arg(&checkout)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !extracted.success() {
-        return Err("commit archive extraction failed".into());
-    }
-    tree.verify_staging(repository, &git, &checkout)?;
-    fs::create_dir(checkout.join(".git"))?;
-    Ok(prepare(&baseline_request(current, config), &checkout)?)
+    eqm_application::source::prepare_development_commit_baseline(
+        current,
+        &baseline_request(current, config).application()?,
+        &commit,
+        allow_local_names,
+    )
 }
 
 fn baseline_request(current: &PreparedSession, config: Option<&Path>) -> SessionRequest {

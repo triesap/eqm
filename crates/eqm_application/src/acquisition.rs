@@ -33,7 +33,7 @@ pub use verification::{
     PreparedVerificationPlan, VerificationBatchError, VerificationExecution,
     VerificationExecutionRequest, VerificationPublication, VerificationReceiptPending,
     VerificationScope, VerificationWorkerError, execute_verification_plan,
-    prepare_verification_plan,
+    prepare_affected_verification_plan, prepare_verification_plan,
 };
 
 /// Operator-selected time and cancellation limits for material acquisition.
