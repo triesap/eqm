@@ -17,12 +17,14 @@ use eqm_engine::{
 };
 use eqm_manifest::{
     CanonicalizationError, LoadError, WorkspaceLoadLimits, approval_graph_digest_v1,
-    canonicalize_fragment, canonicalize_graph, canonicalize_graph_v2, load_workspace_with_limits,
+    canonicalize_fragment, canonicalize_graph, canonicalize_graph_v2,
+    load_workspace_with_source_identity,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 mod generated;
 pub use generated::{DevelopmentStateInspection, inspect_development_state};
@@ -247,9 +249,23 @@ impl Error for SessionError {
 
 /// Prepares one immutable session without execution or workspace writes.
 pub fn prepare(request: &SessionRequest, start: &Path) -> Result<PreparedSession, SessionError> {
+    prepare_with_projection_cache(request, start, &WORKSPACE_PROJECTIONS)
+}
+
+const MAX_RETAINED_PROJECTIONS: usize = 64;
+type ProjectionKey = (SchemaVersion, Sha256Digest);
+type ProjectionCache = Mutex<VecDeque<(ProjectionKey, Sha256Digest)>>;
+static WORKSPACE_PROJECTIONS: ProjectionCache = Mutex::new(VecDeque::new());
+
+fn prepare_with_projection_cache(
+    request: &SessionRequest,
+    start: &Path,
+    cache: &ProjectionCache,
+) -> Result<PreparedSession, SessionError> {
     let limits = request.limits.unwrap_or_default();
-    let loaded = load_workspace_with_limits(start, request.config(), limits.workspace)
-        .map_err(SessionError::Load)?;
+    let (loaded, source_identity) =
+        load_workspace_with_source_identity(start, request.config(), limits.workspace)
+            .map_err(SessionError::Load)?;
     let repository_root = loaded.repository_root().to_path_buf();
     let source_map = loaded.source_map().clone();
     let graph_version = loaded.authored_version();
@@ -269,15 +285,8 @@ pub fn prepare(request: &SessionRequest, start: &Path) -> Result<PreparedSession
     // version. A v2 workspace is never projected as v1 and a v1 graph carrying
     // v2-only metadata is rejected by `canonicalize_graph` rather than lossily
     // omitted.
-    let workspace_digest = match graph_version {
-        SchemaVersion::V1 => canonicalize_graph(finalized.graph())
-            .map_err(SessionError::Canonicalize)?
-            .digest(),
-        SchemaVersion::V2 => canonicalize_graph_v2(finalized.graph())
-            .map_err(SessionError::Canonicalize)?
-            .digest()
-            .as_digest(),
-    };
+    let workspace_digest =
+        project_workspace_digest(finalized.graph(), graph_version, source_identity, cache)?;
     Ok(PreparedSession {
         repository_root,
         finalized,
@@ -286,6 +295,48 @@ pub fn prepare(request: &SessionRequest, start: &Path) -> Result<PreparedSession
         graph_version,
         evaluation_time: request.evaluation_time(),
     })
+}
+
+fn project_workspace_digest(
+    graph: &WorkspaceGraph,
+    schema: SchemaVersion,
+    source_identity: Sha256Digest,
+    cache: &ProjectionCache,
+) -> Result<Sha256Digest, SessionError> {
+    cached_projection(cache, (schema, source_identity), || {
+        match schema {
+            SchemaVersion::V1 => canonicalize_graph(graph).map(|result| result.digest()),
+            SchemaVersion::V2 => {
+                canonicalize_graph_v2(graph).map(|result| result.digest().as_digest())
+            }
+        }
+        .map_err(SessionError::Canonicalize)
+    })
+}
+
+fn cached_projection(
+    cache: &ProjectionCache,
+    key: ProjectionKey,
+    project: impl FnOnce() -> Result<Sha256Digest, SessionError>,
+) -> Result<Sha256Digest, SessionError> {
+    if let Some(digest) = cache.lock().ok().and_then(|entries| {
+        entries
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, digest)| *digest)
+    }) {
+        return Ok(digest);
+    }
+    let digest = project()?;
+    if let Ok(mut entries) = cache.lock()
+        && !entries.iter().any(|(candidate, _)| *candidate == key)
+    {
+        if entries.len() >= MAX_RETAINED_PROJECTIONS {
+            entries.pop_front();
+        }
+        entries.push_back((key, digest));
+    }
+    Ok(digest)
 }
 
 fn prepare_expansion(
@@ -421,6 +472,83 @@ mod tests {
                 fs::copy(entry.path(), target)?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn projection_cache_reuses_only_the_exact_schema_and_source_and_is_bounded()
+    -> Result<(), Box<dyn Error>> {
+        let cache = Mutex::new(VecDeque::new());
+        let input = Sha256Digest::hash_content(b"captured sources");
+        let changed = Sha256Digest::hash_content(b"changed sources");
+        let digest = Sha256Digest::hash_content(b"first projection");
+        let updated = Sha256Digest::hash_content(b"another projection");
+        let key = (SchemaVersion::V1, input);
+        assert_eq!(cached_projection(&cache, key, || Ok(digest))?, digest);
+        assert_eq!(cached_projection(&cache, key, || Ok(updated))?, digest);
+        for key in [(SchemaVersion::V2, input), (SchemaVersion::V1, changed)] {
+            assert_eq!(cached_projection(&cache, key, || Ok(updated))?, updated);
+        }
+        for entry in 0..MAX_RETAINED_PROJECTIONS {
+            let identity = Sha256Digest::hash_content(&entry.to_be_bytes());
+            cached_projection(&cache, (SchemaVersion::V1, identity), || Ok(updated))?;
+        }
+        assert_eq!(
+            cache.lock().map_err(|_| "cache lock")?.len(),
+            MAX_RETAINED_PROJECTIONS
+        );
+        assert_eq!(cached_projection(&cache, key, || Ok(updated))?, updated);
+        Ok(())
+    }
+
+    #[test]
+    fn projection_cache_tracks_authored_bytes_and_preserves_ingress_limits()
+    -> Result<(), Box<dyn Error>> {
+        let repository = example()?;
+        let root = repository.path();
+        let cache = Mutex::new(VecDeque::new());
+        let request = SessionRequest::new(
+            Some(RepoPath::new("eqm.toml")?),
+            "2026-01-02T03:04:05Z".parse()?,
+        );
+        let first = prepare_with_projection_cache(&request, root, &cache)?;
+        let warm = prepare_with_projection_cache(&request, root, &cache)?;
+        assert_eq!(first, warm);
+        assert_eq!(cache.lock().map_err(|_| "cache lock")?.len(), 1);
+        assert_eq!(
+            warm.workspace_digest(),
+            canonicalize_graph_v2(warm.finalized().graph())?
+                .digest()
+                .as_digest()
+        );
+        let defaults = PreparationLimits::default();
+        let restricted = request.clone().with_limits(PreparationLimits {
+            workspace: WorkspaceLoadLimits {
+                bytes: 1,
+                ..defaults.workspace
+            },
+            ..defaults
+        });
+        assert!(matches!(
+            prepare_with_projection_cache(&restricted, root, &cache),
+            Err(SessionError::Load(LoadError::Config(
+                eqm_manifest::ConfigError::TotalBytesExceeded
+            )))
+        ));
+        for name in [
+            "eqm.toml",
+            "eqm.lock",
+            "eqm/contracts/auth.signup.identifier.toml",
+        ] {
+            let path = root.join(name);
+            let original = fs::read_to_string(&path)?;
+            fs::write(path, format!("{original}\n# A distinct authored source\n"))?;
+            assert_eq!(
+                prepare_with_projection_cache(&request, root, &cache)?.workspace_digest(),
+                first.workspace_digest()
+            );
+        }
+        assert_eq!(cache.lock().map_err(|_| "cache lock")?.len(), 4);
         Ok(())
     }
 

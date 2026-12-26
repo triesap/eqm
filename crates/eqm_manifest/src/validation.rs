@@ -5,10 +5,10 @@ use crate::dto::{
     BindingDto, CapabilityDto, FragmentDto, JourneyDto, PolicyDto, ProfileDto, RunnerDto,
     SurfaceDto, WaiverDto,
 };
-use crate::{DiscoveredSource, SourceClass, parse_toml};
+use crate::{DiscoveredSource, ParsedToml, SourceClass, parse_toml};
 use eqm_domain::{
     ExtensionKey, ExtensionNamespace, ExtensionValue, Extensions, RepoPath, SchemaKind, SchemaUri,
-    SchemaVersion, SourceName,
+    SchemaVersion, Sha256Digest, SourceName,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -102,14 +102,19 @@ pub fn decode_sources(
     sources: &[DiscoveredSource],
 ) -> Result<Vec<ValidatedDocument>, ValidationError> {
     let mut remaining = crate::confined::MAX_INGRESS_BATCH_BYTES;
-    decode_sources_bounded(repository_root, sources, &mut remaining)
+    decode_sources_bounded(repository_root, sources, &mut remaining).map(|documents| {
+        documents
+            .into_iter()
+            .map(|(document, _)| document)
+            .collect()
+    })
 }
 
 pub(crate) fn decode_sources_bounded(
     repository_root: &Path,
     sources: &[DiscoveredSource],
     remaining_bytes: &mut usize,
-) -> Result<Vec<ValidatedDocument>, ValidationError> {
+) -> Result<Vec<(ValidatedDocument, Sha256Digest)>, ValidationError> {
     if sources.len() > crate::confined::MAX_INGRESS_ENTRIES {
         return Err(ValidationError::new(
             ValidationErrorKind::TooManyDocuments,
@@ -156,7 +161,7 @@ pub(crate) fn decode_sources_bounded(
             .map_err(|kind| ValidationError::at(kind, source.path()))?;
         validate_extensions(parsed.root())
             .map_err(|kind| ValidationError::at(kind, source.path()))?;
-        let document = dispatch(parsed.text(), source.class())
+        let document = dispatch(&parsed, source.class())
             .map_err(|kind| ValidationError::at(kind, source.path()))?;
         if !authorities.insert(document.authority_key()) {
             return Err(ValidationError::at(
@@ -164,14 +169,17 @@ pub(crate) fn decode_sources_bounded(
                 source.path(),
             ));
         }
-        documents.push(ValidatedDocument::new(source.path().clone(), document));
+        documents.push((
+            ValidatedDocument::new(source.path().clone(), document),
+            parsed.content_digest(),
+        ));
     }
     Ok(documents)
 }
 
-fn dispatch(text: &str, class: SourceClass) -> Result<DocumentDto, ValidationErrorKind> {
-    let table: toml::Table = toml::from_str(text).map_err(|_| ValidationErrorKind::InvalidToml)?;
-    let schema = table
+fn dispatch(parsed: &ParsedToml, class: SourceClass) -> Result<DocumentDto, ValidationErrorKind> {
+    let schema = parsed
+        .root()
         .get("schema")
         .and_then(toml::Value::as_str)
         .ok_or(ValidationErrorKind::MissingSchema)?;
@@ -220,7 +228,7 @@ fn dispatch(text: &str, class: SourceClass) -> Result<DocumentDto, ValidationErr
     }
     macro_rules! decode {
         ($type:ty, $variant:ident) => {
-            toml::from_str::<$type>(text)
+            toml::from_str::<$type>(parsed.text())
                 .map(DocumentDto::$variant)
                 .map_err(|_| ValidationErrorKind::InvalidFields)
         };

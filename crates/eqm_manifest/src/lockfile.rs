@@ -75,13 +75,13 @@ impl WorkspaceLock {
 /// Loads the configured lockfile without any network access.
 pub fn load_lockfile(config: &WorkspaceConfig) -> Result<WorkspaceLock, LockError> {
     let mut remaining = crate::confined::MAX_INGRESS_BATCH_BYTES;
-    load_lockfile_bounded(config, &mut remaining)
+    load_lockfile_bounded(config, &mut remaining).map(|(lock, _)| lock)
 }
 
 pub(crate) fn load_lockfile_bounded(
     config: &WorkspaceConfig,
     remaining_bytes: &mut usize,
-) -> Result<WorkspaceLock, LockError> {
+) -> Result<(WorkspaceLock, Sha256Digest), LockError> {
     let relative = RepoPath::new(config.dto().lockfile.as_deref().unwrap_or("eqm.lock"))
         .map_err(|_| LockError::InvalidPath)?;
     let map_read_error = |error| match error {
@@ -174,7 +174,7 @@ pub(crate) fn load_lockfile_bounded(
             return Err(LockError::DuplicateAdapter);
         }
     }
-    Ok(WorkspaceLock { imports, adapters })
+    Ok((WorkspaceLock { imports, adapters }, parsed.content_digest()))
 }
 
 fn optional_text(

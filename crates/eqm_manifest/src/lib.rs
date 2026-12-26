@@ -57,6 +57,7 @@ pub use formatter::{
 };
 pub use loader::{
     LoadError, LoadedWorkspace, WorkspaceLoadLimits, load_workspace, load_workspace_with_limits,
+    load_workspace_with_source_identity,
 };
 pub use lockfile::{AdapterLock, ImportLock, LockError, WorkspaceLock, load_lockfile};
 pub use parse::{ParseError, ParsedToml, TomlSyntaxError, parse_toml};

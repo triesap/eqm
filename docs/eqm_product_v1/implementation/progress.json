@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S182",
+ "next_step": "S183",
  "implementation": "in_progress",
- "local_verification": "S181 acceptance is conditional on exact-tree macOS arm64 focused, owning and standard receipts, compatibility checks, and independent source and evidence review.",
+ "local_verification": "S182 acceptance is conditional on exact-tree macOS arm64 cache controls, owning and standard receipts, compatibility checks, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3241,7 +3241,7 @@
   {
    "id": "S181",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "a3e3e1365a302f9da70a541dca15189823067ec9",
    "report": "implementation/reports/S181.md",
    "verification": ["an exact local baseline selects the affected native invocations while the full selected policy remains the evaluation denominator", "deleted or unmapped paths and unresolved acquisition scope retain ordinary invocation coverage and report effective scope", "local approval binds the baseline and observed Git history; a stale prepared plan is refused before secret resolution, journaling, or execution", "acceptance requires exact native focused, owning and standard receipts, strict lint, public compatibility, package checks and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3249,11 +3249,12 @@
   },
   {
    "id": "S182",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S182.md",
+   "verification": ["successful parses reuse exact input bytes under bounded retention with caller-specific source spans", "the canonical workspace digest is cached by exact confined source identity and authored schema after the full validation and preparation boundary", "warm and reference results match; source and schema invalidation, eviction and unchanged ingress limits are covered", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S183",
@@ -3954,10 +3955,10 @@
    "first_step": "S179",
    "last_step": "S190",
    "status": "in_progress",
-   "completed_steps": 3,
+   "completed_steps": 4,
    "total_steps": 12,
-   "accepted_steps": 3,
-   "next_step": "S182"
+   "accepted_steps": 4,
+   "next_step": "S183"
   },
   {
    "id": "EQM-P14",
@@ -5298,7 +5299,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S182",
+ "first_unfinished_original_step": "S183",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

@@ -14,7 +14,8 @@ use crate::{
 };
 use eqm_domain::{
     AdapterLockIdentity, ImportLockIdentity, OwnerRef, ProviderId, RepoPath, RoleId, SchemaVersion,
-    SourceComponent, SourceComponentId, Target, TargetId, TrustLevel, WorkspaceGraphInput,
+    Sha256Digest, SourceComponent, SourceComponentId, Target, TargetId, TrustLevel,
+    WorkspaceGraphInput,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -91,14 +92,28 @@ pub fn load_workspace_with_limits(
     explicit: Option<&RepoPath>,
     limits: WorkspaceLoadLimits,
 ) -> Result<LoadedWorkspace, LoadError> {
+    load_workspace_with_source_identity(start, explicit, limits).map(|(workspace, _)| workspace)
+}
+
+/// Loads and validates the workspace and returns the identity of the exact authored reads.
+///
+/// Every call repeats discovery, confined reads, and input budget checks before
+/// the identity can be used to reuse a pure projection.
+pub fn load_workspace_with_source_identity(
+    start: &Path,
+    explicit: Option<&RepoPath>,
+    limits: WorkspaceLoadLimits,
+) -> Result<(LoadedWorkspace, Sha256Digest), LoadError> {
     let mut remaining = limits.bytes;
-    let config = select_workspace_config_bounded(start, explicit, limits.traversal, &mut remaining)
-        .map_err(LoadError::Config)?;
+    let (config, config_digest) =
+        select_workspace_config_bounded(start, explicit, limits.traversal, &mut remaining)
+            .map_err(LoadError::Config)?;
     let sources =
         discover_sources_bounded(&config, limits.traversal).map_err(LoadError::Discovery)?;
     let documents = decode_sources_bounded(config.repository_root(), &sources, &mut remaining)
         .map_err(LoadError::Validation)?;
-    let lock = load_lockfile_bounded(&config, &mut remaining).map_err(LoadError::Lock)?;
+    let (lock, lock_digest) =
+        load_lockfile_bounded(&config, &mut remaining).map_err(LoadError::Lock)?;
 
     let mut input = WorkspaceGraphInput {
         extensions: extensions(&config.dto().extensions, "eqm.toml")
@@ -113,6 +128,20 @@ pub fn load_workspace_with_limits(
         .ok_or(LoadError::Config(ConfigError::OutsideRepository))?;
     let lock_source = RepoPath::new(config.dto().lockfile.as_deref().unwrap_or("eqm.lock"))
         .map_err(|_| LoadError::Lock(LockError::InvalidPath))?;
+    let mut source_material = b"eqm:authored-workspace-inputs:v1\0".to_vec();
+    for (path, digest) in [(&config_source, config_digest), (&lock_source, lock_digest)]
+        .into_iter()
+        .chain(
+            documents
+                .iter()
+                .map(|(document, digest)| (document.source(), *digest)),
+        )
+    {
+        source_material.extend_from_slice(path.as_str().as_bytes());
+        source_material.push(0);
+        source_material.extend_from_slice(digest.as_bytes());
+    }
+    let source_identity = Sha256Digest::hash_content(&source_material);
     let mut source_map = BTreeMap::new();
     let mut portable_roots = BTreeSet::new();
     for (id, target) in &config.dto().targets {
@@ -304,7 +333,7 @@ pub fn load_workspace_with_limits(
         binding_roots.insert(target.id().clone(), roots);
     }
 
-    for document in &documents {
+    for (document, _) in &documents {
         match document.document() {
             DocumentDto::Capability(_)
             | DocumentDto::Journey(_)
@@ -434,12 +463,15 @@ pub fn load_workspace_with_limits(
     } else {
         SchemaVersion::V1
     };
-    Ok(LoadedWorkspace {
-        repository_root: config.repository_root().to_path_buf(),
-        graph_input: input,
-        source_map,
-        version,
-    })
+    Ok((
+        LoadedWorkspace {
+            repository_root: config.repository_root().to_path_buf(),
+            graph_input: input,
+            source_map,
+            version,
+        },
+        source_identity,
+    ))
 }
 
 fn apply_lock(input: &mut WorkspaceGraphInput, lock: WorkspaceLock) {

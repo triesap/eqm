@@ -4,7 +4,7 @@ use crate::confined::{
     ConfinedReadError, WorkspaceEntryKind, WorkspaceWalkLimits, workspace_entries,
 };
 use crate::{ParseError, dto::WorkspaceDto, dto::v2::WorkspaceV2Dto, parse_toml};
-use eqm_domain::{RepoPath, SchemaKind, SchemaUri, SchemaVersion, SourceName};
+use eqm_domain::{RepoPath, SchemaKind, SchemaUri, SchemaVersion, Sha256Digest, SourceName};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -57,6 +57,7 @@ pub fn select_workspace_config(
         WorkspaceWalkLimits::default(),
         &mut remaining,
     )
+    .map(|(config, _)| config)
 }
 
 pub(crate) fn select_workspace_config_bounded(
@@ -64,7 +65,7 @@ pub(crate) fn select_workspace_config_bounded(
     explicit: Option<&RepoPath>,
     limits: WorkspaceWalkLimits,
     remaining_bytes: &mut usize,
-) -> Result<WorkspaceConfig, ConfigError> {
+) -> Result<(WorkspaceConfig, Sha256Digest), ConfigError> {
     let start = fs::canonicalize(start).map_err(|_| ConfigError::StartUnavailable)?;
     let start_dir = if start.is_file() {
         start.parent().ok_or(ConfigError::StartUnavailable)?
@@ -171,12 +172,15 @@ pub(crate) fn select_workspace_config_bounded(
         }
     };
     validate_declarations(&dto)?;
-    Ok(WorkspaceConfig {
-        repository_root,
-        config_path,
-        dto,
-        v2,
-    })
+    Ok((
+        WorkspaceConfig {
+            repository_root,
+            config_path,
+            dto,
+            v2,
+        },
+        parsed.content_digest(),
+    ))
 }
 
 #[derive(Deserialize)]
