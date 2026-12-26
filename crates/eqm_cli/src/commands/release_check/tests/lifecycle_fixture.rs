@@ -291,6 +291,8 @@ fn application_release_phases_bind_readiness_and_verified_deployment() -> Result
             &issued_authorization,
             &observed_release,
             observed_release_raw,
+            &historical_evaluator,
+            authority.configuration.baseline().policy_selection,
         )?;
     transformation_fixture::assert_transformed_promotion(&issued_authorization, &observed_release)?;
     // Preserve the readiness originals and evaluate the deployed evidence in a

@@ -382,7 +382,7 @@ fn release_execution(
     )?;
     Ok(CommandExecution {
         payload: OutputPayload {
-            human: format!("release gate: {}", gate(status)),
+            human: format!("release gate: {} (shadow assessment)", gate(status)),
             json: serde_json::from_slice(
                 &envelope.to_public_json(eqm_protocol::MAX_REPORT_JSON_BYTES)?,
             )?,
@@ -1750,6 +1750,10 @@ id = "otp_behavior""#,
         let passed = execute(&authority)?;
         assert_eq!(passed.exit_code, 0, "{}", passed.payload.json);
         assert_eq!(passed.payload.json["result"]["status"], "pass");
+        assert_eq!(
+            passed.payload.human,
+            "release gate: pass (shadow assessment)"
+        );
         authority
             .snapshot
             .as_mut()

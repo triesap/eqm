@@ -15,11 +15,20 @@ pub use authorization::{
     PreparedReleaseAuthorization, ProtectedReleaseAuthorizationPin,
     ReleaseAuthorizationAdmissionError, ReleaseAuthorizationConsumptionError,
     ReleaseAuthorizationIssueError, ReleasePromotionFacts, ReleaseTransformationError,
-    ReleaseTransformationPolicy, ReleaseTransformationProofReference, ValidatedReleasePromotion,
+    ReleaseTransformationPolicy, ReleaseTransformationPolicyIdentity,
+    ReleaseTransformationProofReference, ValidatedReleasePromotion,
     ValidatedTransformedReleasePromotion, consume_release_authorization,
     consume_transformed_release_authorization, issue_release_authorization,
     prepare_release_authorization, validate_release_promotion,
     validate_transformed_release_promotion,
+};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+pub use authorization::{
+    EnforcedReleasePromotion, PromotionValidation, ReleaseEnforcement, ReleaseEnforcementApproval,
+    ReleaseEnforcementConfiguration, ReleaseEnforcementError,
 };
 
 #[cfg(any(

@@ -1,14 +1,17 @@
 //! Synthetic controls for the deployment side of the release lifecycle.
 
 use super::seal_field;
+use eqm_application::authority::{AuthorityProgram, ProtectedEvaluatorReceipt};
 use eqm_application::release::{
-    ConsumedReleaseAuthorization, IssuedReleaseAuthorization, ObservedReleasePromotion,
-    ReleaseAuthorizationConsumptionError, ReleasePromotionFacts, ValidatedReleasePromotion,
+    ConsumedReleaseAuthorization, EnforcedReleasePromotion, IssuedReleaseAuthorization,
+    ObservedReleasePromotion, PromotionValidation, ReleaseAuthorizationConsumptionError,
+    ReleaseEnforcement, ReleaseEnforcementApproval, ReleaseEnforcementConfiguration,
+    ReleaseEnforcementError, ReleasePromotionFacts, ValidatedReleasePromotion,
     consume_release_authorization, validate_release_promotion,
 };
 use eqm_domain::{
-    RawObjectDigest, ReleaseChannel, ReleasePromotionArtifact, ReleaseRecord, SelectorText,
-    Sha256Digest,
+    PolicySelectionDigest, RawObjectDigest, ReleaseChannel, ReleasePromotionArtifact,
+    ReleaseRecord, SelectorText, Sha256Digest,
 };
 use eqm_protocol::{CheckedReleasePromotionReceiptV2, ReleaseRecordDto};
 use serde_json::json;
@@ -58,6 +61,8 @@ pub(super) fn assert_promotion_consumption<'a>(
     issued: &'a IssuedReleaseAuthorization,
     deployed: &ReleaseRecord,
     release_record_original: RawObjectDigest,
+    evaluator: &ProtectedEvaluatorReceipt,
+    policy_selection: PolicySelectionDigest,
 ) -> Result<(ValidatedReleasePromotion<'a>, ConsumedReleaseAuthorization), Box<dyn Error>> {
     use ReleaseAuthorizationConsumptionError::{Artifacts, Channel, Destination, Promotion, Time};
 
@@ -68,8 +73,32 @@ pub(super) fn assert_promotion_consumption<'a>(
     assert!(record.issued_at() < terms.valid_from);
     assert_eq!(planned.promoted_at, terms.valid_from);
     assert_eq!(planned.facts.channel, ReleaseChannel::Production);
+    let configuration = ReleaseEnforcementConfiguration {
+        environment: SelectorText::new("fixture.isolated")?,
+        deployment: AuthorityProgram {
+            identity: "producer://release/fixture/deployment".parse()?,
+            artifact: Sha256Digest::hash_content(b"synthetic deployment integration"),
+        },
+        evaluator: evaluator.identity().clone(),
+        authority: evaluator.authority().as_digest(),
+        policy_selection: policy_selection.as_digest(),
+        trust_configuration: evaluator.trust_configuration().as_digest(),
+        destination: SelectorText::new("fixture.destination-1")?,
+        channel: ReleaseChannel::Production,
+        transformation_policy: None,
+    };
+    let approval = ReleaseEnforcementApproval::from_operator(
+        configuration.clone(),
+        Sha256Digest::hash_content(b"independent synthetic deployment approval"),
+    );
     let calls = Cell::new(0);
-    let complete = || {
+    let complete = |admission: EnforcedReleasePromotion<'_>| {
+        assert_eq!(
+            admission.authorization(),
+            authorization.digest().as_digest()
+        );
+        assert_eq!(admission.facts().artifacts, planned.facts.artifacts);
+        assert_eq!(admission.admitted_at(), planned.promoted_at);
         calls.set(calls.get() + 1);
         observed_promotion(deployed, release_record_original)
     };
@@ -145,8 +174,7 @@ pub(super) fn assert_promotion_consumption<'a>(
         denied.push((control, altered, expected));
     }
     for (control, altered, expected) in &denied {
-        let attempted = validate_release_promotion(issued, &altered.facts, altered.promoted_at)
-            .map(|_| complete());
+        let attempted = validate_release_promotion(issued, &altered.facts, altered.promoted_at);
         let Err(error) = attempted else {
             return Err(format!("unexpected promotion preflight for {control:?}").into());
         };
@@ -155,7 +183,28 @@ pub(super) fn assert_promotion_consumption<'a>(
     assert_eq!(calls.get(), 0);
 
     let permit = validate_release_promotion(issued, &planned.facts, planned.promoted_at)?;
-    let actual = complete()?;
+    let mut enforcement = ReleaseEnforcement::default();
+    let commit = |gate: &ReleaseEnforcement| {
+        gate.admit_promotion(
+            &configuration,
+            PromotionValidation::Exact(&permit),
+            &planned.facts,
+            planned.promoted_at,
+        )
+        .map(complete)
+    };
+    assert!(matches!(
+        commit(&enforcement),
+        Err(ReleaseEnforcementError::Shadow)
+    ));
+    assert_eq!(calls.get(), 0);
+    enforcement.activate(&configuration, approval.clone())?;
+    let actual = commit(&enforcement)??;
+    enforcement.revert(&approval)?;
+    assert!(matches!(
+        commit(&enforcement),
+        Err(ReleaseEnforcementError::Shadow)
+    ));
     let consumed = consume_release_authorization(&permit, &actual)?;
     let receipt = consumed.receipt();
     let exact = receipt.receipt();

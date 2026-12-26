@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S176",
+ "next_step": "S177",
  "implementation": "in_progress",
- "local_verification": "S175 completion is conditional on the exact-tree macOS arm64 owning and standard gates, verified transformation controls, schema and package validation, and independent source and evidence review.",
+ "local_verification": "S176 completion is conditional on exact-tree macOS arm64 owning and standard gates, schema and package validation, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3187,7 +3187,7 @@
   {
    "id": "S175",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "7421a28520cd4df114feadda60321ceed3c96285",
    "report": "implementation/reports/S175.md",
    "verification": ["the protected permit requires a canonical signed assertion for each changed occurrence, binding authorized input, output, transformer, pinned recipe and packaging time", "independent signature verification uses the operator-configured key and separates raw signed-envelope references from authorization", "same-commit output without proof is refused before promotion; the verified output is recorded after its independent completion and substitution refuses", "mixed and multiple changes exercise exact proof coverage, and a valid signature cannot admit wrong claims or noncanonical bytes", "acceptance requires exact-tree native owning and standard receipts, schema freshness, package validation and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3195,11 +3195,12 @@
   },
   {
    "id": "S176",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S176.md",
+   "verification": ["CLI release check reports its actual outcome in shadow and preserves JSON and exit semantics", "unconfigured and reverted enforcement deny the synthetic deployment effect and exact protected activation admits one effect with separately checked completion", "live config, issued authority, time, artifact set and transformation policy are checked at commitment", "acceptance requires exact-tree native owning and standard receipts, public golden, schema freshness, package validation and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S177",
@@ -3939,10 +3940,10 @@
    "first_step": "S165",
    "last_step": "S178",
    "status": "in_progress",
-   "completed_steps": 11,
+   "completed_steps": 12,
    "total_steps": 14,
-   "accepted_steps": 11,
-   "next_step": "S176"
+   "accepted_steps": 12,
+   "next_step": "S177"
   },
   {
    "id": "EQM-P13",
@@ -5291,7 +5292,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S176",
+ "first_unfinished_original_step": "S177",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

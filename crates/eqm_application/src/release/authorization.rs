@@ -4,14 +4,19 @@ mod consumption;
 pub use consumption::{
     ConsumedReleaseAuthorization, ConsumedTransformedReleaseAuthorization,
     ObservedReleasePromotion, ReleaseAuthorizationConsumptionError, ReleasePromotionFacts,
-    ReleaseTransformationError, ReleaseTransformationPolicy, ReleaseTransformationProofReference,
-    ValidatedReleasePromotion, ValidatedTransformedReleasePromotion, consume_release_authorization,
+    ReleaseTransformationError, ReleaseTransformationPolicy, ReleaseTransformationPolicyIdentity,
+    ReleaseTransformationProofReference, ValidatedReleasePromotion,
+    ValidatedTransformedReleasePromotion, consume_release_authorization,
     consume_transformed_release_authorization, validate_release_promotion,
     validate_transformed_release_promotion,
 };
+pub use consumption::{
+    EnforcedReleasePromotion, PromotionValidation, ReleaseEnforcement, ReleaseEnforcementApproval,
+    ReleaseEnforcementConfiguration, ReleaseEnforcementError,
+};
 
 use super::{CandidateReadiness, ReleaseEvaluation};
-use crate::authority::{ProtectedEvaluatorReceipt, ProtectedWaiverApproval};
+use crate::authority::{EvaluatorIdentity, ProtectedEvaluatorReceipt, ProtectedWaiverApproval};
 use crate::evaluation::{
     CurrentAcceptanceReason, CurrentAcceptanceStatus, ReleaseAuthorizationDeviations,
     evaluate_release_phase_acceptance,
@@ -101,8 +106,8 @@ pub struct PreparedReleaseAuthorization<'a> {
 ///
 /// ```compile_fail
 /// use eqm_application::release::IssuedReleaseAuthorization;
-/// fn bypass(record: eqm_protocol::CheckedReleaseAuthorizationRecordV2, readiness_at: eqm_domain::UtcInstantV2) -> IssuedReleaseAuthorization {
-///     IssuedReleaseAuthorization { record, readiness_at }
+/// fn bypass(record: eqm_protocol::CheckedReleaseAuthorizationRecordV2, readiness_at: eqm_domain::UtcInstantV2, evaluator: eqm_application::authority::EvaluatorIdentity) -> IssuedReleaseAuthorization {
+///     IssuedReleaseAuthorization { record, readiness_at, evaluator }
 /// }
 /// ```
 ///
@@ -116,6 +121,7 @@ pub struct PreparedReleaseAuthorization<'a> {
 pub struct IssuedReleaseAuthorization {
     record: CheckedReleaseAuthorizationRecordV2,
     readiness_at: UtcInstantV2,
+    evaluator: EvaluatorIdentity,
 }
 
 impl IssuedReleaseAuthorization {
@@ -248,6 +254,7 @@ pub fn issue_release_authorization(
     Ok(IssuedReleaseAuthorization {
         record,
         readiness_at: prepared.evaluated_at,
+        evaluator: authority.identity().clone(),
     })
 }
 

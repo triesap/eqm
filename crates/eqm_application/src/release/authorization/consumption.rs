@@ -1,11 +1,16 @@
 //! Validation of an exact promotion and receipt of the completed operation.
 
+mod enforcement;
 mod transformation;
+pub use enforcement::{
+    EnforcedReleasePromotion, PromotionValidation, ReleaseEnforcement, ReleaseEnforcementApproval,
+    ReleaseEnforcementConfiguration, ReleaseEnforcementError,
+};
 pub use transformation::{
     ConsumedTransformedReleaseAuthorization, ReleaseTransformationError,
-    ReleaseTransformationPolicy, ReleaseTransformationProofReference,
-    ValidatedTransformedReleasePromotion, consume_transformed_release_authorization,
-    validate_transformed_release_promotion,
+    ReleaseTransformationPolicy, ReleaseTransformationPolicyIdentity,
+    ReleaseTransformationProofReference, ValidatedTransformedReleasePromotion,
+    consume_transformed_release_authorization, validate_transformed_release_promotion,
 };
 
 use super::IssuedReleaseAuthorization;
@@ -328,6 +333,34 @@ mod tests {
         Ok(IssuedReleaseAuthorization {
             record: CheckedReleaseAuthorizationRecordV2::from_record(&record)?,
             readiness_at: "2026-12-22T00:00:00Z".parse()?,
+            evaluator: crate::authority::EvaluatorIdentity {
+                program: crate::authority::AuthorityProgram {
+                    identity: "producer://release/fixture/evaluator".parse()?,
+                    artifact: identity,
+                },
+                version: SelectorText::new("fixture-version")?,
+                configuration: identity,
+            },
+        })
+    }
+
+    fn enforcement_configuration(
+        issued: &IssuedReleaseAuthorization,
+    ) -> Result<ReleaseEnforcementConfiguration, Box<dyn Error>> {
+        let terms = issued.record().record().terms();
+        Ok(ReleaseEnforcementConfiguration {
+            environment: SelectorText::new("fixture-environment")?,
+            deployment: crate::authority::AuthorityProgram {
+                identity: "producer://release/fixture/deployment".parse()?,
+                artifact: Sha256Digest::hash_content(b"fixture deployment"),
+            },
+            evaluator: issued.evaluator.clone(),
+            authority: terms.authority,
+            policy_selection: terms.policy_selection,
+            trust_configuration: terms.trust_configuration,
+            destination: terms.destination.clone(),
+            channel: terms.channel,
+            transformation_policy: None,
         })
     }
 
@@ -346,6 +379,120 @@ mod tests {
             promoted_at: "2026-12-22T00:00:03Z".parse()?,
             release_record_original: RawObjectDigest::hash_content(b"independent release original"),
         })
+    }
+
+    #[test]
+    fn promotion_requires_exact_protected_activation_and_returns_to_shadow()
+    -> Result<(), Box<dyn Error>> {
+        use ReleaseEnforcementError::{Approval, Authorization, Configuration, Promotion, Shadow};
+
+        let issued = issued("2026-12-22T00:00:03Z")?;
+        let configuration = enforcement_configuration(&issued)?;
+        let approved_identity = Sha256Digest::hash_content(b"independent fixture approval");
+        let approval =
+            ReleaseEnforcementApproval::from_operator(configuration.clone(), approved_identity);
+        let actual = observed()?;
+        let at = actual.promoted_at;
+        let proof = validate_release_promotion(&issued, &actual.facts, at)?;
+        let validation = PromotionValidation::Exact(&proof);
+        let mut gate = ReleaseEnforcement::default();
+        assert_eq!(
+            gate.admit_promotion(&configuration, validation, &actual.facts, at)
+                .err(),
+            Some(Shadow)
+        );
+        let wrong_environment = ReleaseEnforcementConfiguration {
+            environment: SelectorText::new("different-environment")?,
+            ..configuration.clone()
+        };
+        assert_eq!(
+            gate.activate(&wrong_environment, approval.clone()),
+            Err(Configuration)
+        );
+        assert_eq!(
+            gate.admit_promotion(&configuration, validation, &actual.facts, at)
+                .err(),
+            Some(Shadow)
+        );
+        gate.activate(&configuration, approval.clone())?;
+        let admission = gate.admit_promotion(&configuration, validation, &actual.facts, at)?;
+        assert_eq!(admission.approval(), approved_identity);
+        assert_eq!(
+            admission.authorization(),
+            issued.record().digest().as_digest()
+        );
+        assert_eq!(admission.facts().promotion, actual.facts.promotion);
+        assert_eq!(admission.admitted_at(), at);
+        assert_eq!(
+            gate.admit_promotion(&wrong_environment, validation, &actual.facts, at)
+                .err(),
+            Some(Configuration)
+        );
+        let mut changed = facts()?;
+        changed.artifacts[0].artifact = Sha256Digest::hash_content(b"unexpected output");
+        assert_eq!(
+            gate.admit_promotion(&configuration, validation, &changed, at)
+                .err(),
+            Some(Promotion(ReleaseAuthorizationConsumptionError::Artifacts))
+        );
+        assert_eq!(
+            gate.admit_promotion(
+                &configuration,
+                validation,
+                &actual.facts,
+                "2026-12-22T00:00:04Z".parse()?,
+            )
+            .err(),
+            Some(Promotion(ReleaseAuthorizationConsumptionError::Time))
+        );
+        let other_approval = ReleaseEnforcementApproval::from_operator(
+            configuration.clone(),
+            Sha256Digest::hash_content(b"another approval"),
+        );
+        assert_eq!(gate.revert(&other_approval), Err(Approval));
+        assert_eq!(gate.activate(&configuration, other_approval), Err(Approval));
+        assert!(
+            gate.admit_promotion(&configuration, validation, &actual.facts, at)
+                .is_ok()
+        );
+        gate.revert(&approval)?;
+        assert_eq!(
+            gate.admit_promotion(&configuration, validation, &actual.facts, at)
+                .err(),
+            Some(Shadow)
+        );
+
+        let foreign_evaluator = crate::authority::EvaluatorIdentity {
+            configuration: Sha256Digest::hash_content(b"other evaluator configuration"),
+            ..configuration.evaluator.clone()
+        };
+        for foreign in [
+            ReleaseEnforcementConfiguration {
+                evaluator: foreign_evaluator,
+                ..configuration.clone()
+            },
+            ReleaseEnforcementConfiguration {
+                trust_configuration: Sha256Digest::hash_content(b"other trust configuration"),
+                ..configuration.clone()
+            },
+            ReleaseEnforcementConfiguration {
+                destination: SelectorText::new("foreign")?,
+                ..configuration.clone()
+            },
+        ] {
+            let foreign_approval = ReleaseEnforcementApproval::from_operator(
+                foreign.clone(),
+                Sha256Digest::hash_content(b"foreign independently approved deployment"),
+            );
+            gate.activate(&foreign, foreign_approval.clone())?;
+            assert_eq!(
+                gate.admit_promotion(&foreign, validation, &actual.facts, at)
+                    .err(),
+                Some(Authorization)
+            );
+            gate.revert(&foreign_approval)?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -511,36 +658,90 @@ mod tests {
         )?;
         let input = artifact("first")?.artifact;
         let output = Sha256Digest::hash_content(b"packaged artifact");
-        let claim = |occurrence, output_artifact| -> Result<Vec<u8>, Box<dyn Error>> {
-            let checked = CheckedArtifactTransformationV2::from_transformation(
-                ArtifactTransformationInput {
-                    authorization: issued.record().digest().as_digest(),
-                    occurrence: OccurrenceId::new(occurrence)?,
-                    input_artifact: input,
-                    output_artifact,
-                    transformer: transformer.clone(),
-                    recipe_digest,
-                    transformed_at: "2026-12-22T00:00:01Z".parse()?,
-                },
-            )?;
-            let payload = checked.payload_bytes();
-            let content_type = ARTIFACT_TRANSFORMATION_DSSE_PAYLOAD_TYPE;
-            let signature = key.sign(&pae(content_type, payload))?;
-            let envelope = DsseEnvelope::new(
-                content_type,
-                PayloadBytes::from_bytes(payload),
-                DsseSignature::new(signature, KeyId::new("fixture-key")),
-            );
-            Ok(serde_json::to_vec(&envelope)?)
-        };
-        let first = claim("first", output)?;
-        let unchanged = claim("second", input)?;
+        let claim =
+            |key: &KeyPair, occurrence, output_artifact| -> Result<Vec<u8>, Box<dyn Error>> {
+                let checked = CheckedArtifactTransformationV2::from_transformation(
+                    ArtifactTransformationInput {
+                        authorization: issued.record().digest().as_digest(),
+                        occurrence: OccurrenceId::new(occurrence)?,
+                        input_artifact: input,
+                        output_artifact,
+                        transformer: transformer.clone(),
+                        recipe_digest,
+                        transformed_at: "2026-12-22T00:00:01Z".parse()?,
+                    },
+                )?;
+                let payload = checked.payload_bytes();
+                let content_type = ARTIFACT_TRANSFORMATION_DSSE_PAYLOAD_TYPE;
+                let signature = key.sign(&pae(content_type, payload))?;
+                let envelope = DsseEnvelope::new(
+                    content_type,
+                    PayloadBytes::from_bytes(payload),
+                    DsseSignature::new(signature, KeyId::new("fixture-key")),
+                );
+                Ok(serde_json::to_vec(&envelope)?)
+            };
+        let first = claim(&key, "first", output)?;
+        let unchanged = claim(&key, "second", input)?;
         let now = actual.promoted_at;
         actual.facts.artifacts[1].artifact = output;
         let admit = |facts: &ReleasePromotionFacts, envelopes: &[&[u8]]| {
             validate_transformed_release_promotion(&issued, facts, now, &policy, envelopes)
         };
         let permit = admit(&actual.facts, &[&first])?;
+        let configuration = ReleaseEnforcementConfiguration {
+            transformation_policy: Some(policy.identity().clone()),
+            ..enforcement_configuration(&issued)?
+        };
+        let mut gate = ReleaseEnforcement::default();
+        let validation = PromotionValidation::Transformed(&permit);
+        assert_eq!(
+            gate.admit_promotion(&configuration, validation, &actual.facts, now)
+                .err(),
+            Some(ReleaseEnforcementError::Shadow)
+        );
+        gate.activate(
+            &configuration,
+            ReleaseEnforcementApproval::from_operator(
+                configuration.clone(),
+                Sha256Digest::hash_content(b"transformation fixture approval"),
+            ),
+        )?;
+        assert!(
+            gate.admit_promotion(&configuration, validation, &actual.facts, now)
+                .is_ok()
+        );
+        assert_eq!(
+            gate.admit_promotion(&configuration, validation, &facts()?, now)
+                .err(),
+            Some(ReleaseEnforcementError::Promotion(
+                ReleaseAuthorizationConsumptionError::Artifacts
+            ))
+        );
+        let other_key = KeyPair::generate_ecdsa_p256()?;
+        let other_policy = ReleaseTransformationPolicy::from_operator(
+            transformer.clone(),
+            recipe_digest,
+            VerificationKey::from_spki(&other_key.public_key_der()?)?,
+        )?;
+        let other_proof = claim(&other_key, "first", output)?;
+        let other_permit = validate_transformed_release_promotion(
+            &issued,
+            &actual.facts,
+            now,
+            &other_policy,
+            &[&other_proof],
+        )?;
+        assert_eq!(
+            gate.admit_promotion(
+                &configuration,
+                PromotionValidation::Transformed(&other_permit),
+                &actual.facts,
+                now,
+            )
+            .err(),
+            Some(ReleaseEnforcementError::TransformationPolicy)
+        );
         let consumed = consume_transformed_release_authorization(&permit, &actual)?;
         let [reference] = consumed.proof_references() else {
             return Err("expected exactly one verified transformation reference".into());
@@ -554,7 +755,7 @@ mod tests {
             Some(ReleaseTransformationError::ProofSet)
         );
         let second_output = Sha256Digest::hash_content(b"second packaged artifact");
-        let second = claim("second", second_output)?;
+        let second = claim(&key, "second", second_output)?;
         actual.facts.artifacts[0].artifact = second_output;
         let permit = admit(&actual.facts, &[&second, &first])?;
         let consumed = consume_transformed_release_authorization(&permit, &actual)?;

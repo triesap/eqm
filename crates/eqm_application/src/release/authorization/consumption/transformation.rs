@@ -14,7 +14,7 @@ use eqm_protocol::{
     CheckedReleasePromotionReceiptV2, MAX_JSON_BYTES, parse_strict_limited,
 };
 use serde_json::Value;
-use sigstore_verify::crypto::{VerificationKey, validate_raw_public_key};
+use sigstore_verify::crypto::{SigningScheme, VerificationKey, validate_raw_public_key};
 use sigstore_verify::types::DsseEnvelope;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -26,9 +26,17 @@ const MAX_ENVELOPE_BYTES: usize = 32 * 1024;
 /// Independently supplied authority for one exact transformation recipe.
 /// The deployment host supplies this capability from protected configuration.
 pub struct ReleaseTransformationPolicy {
+    identity: ReleaseTransformationPolicyIdentity,
+    verification_key: VerificationKey,
+}
+
+/// Exact transformer, recipe and verification key used to admit a transformation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReleaseTransformationPolicyIdentity {
     transformer: SelectorText,
     recipe_digest: Sha256Digest,
-    verification_key: VerificationKey,
+    verification_scheme: SigningScheme,
+    verification_key: Sha256Digest,
 }
 
 impl ReleaseTransformationPolicy {
@@ -46,10 +54,20 @@ impl ReleaseTransformationPolicy {
             return Err(ReleaseTransformationError::InvalidKey);
         }
         Ok(Self {
-            transformer,
-            recipe_digest,
+            identity: ReleaseTransformationPolicyIdentity {
+                transformer,
+                recipe_digest,
+                verification_scheme: verification_key.scheme(),
+                verification_key: Sha256Digest::hash_content(key),
+            },
             verification_key,
         })
+    }
+
+    /// Returns the policy identity to bind in protected activation.
+    #[must_use]
+    pub const fn identity(&self) -> &ReleaseTransformationPolicyIdentity {
+        &self.identity
     }
 }
 
@@ -79,9 +97,10 @@ pub struct ReleaseTransformationProofReference {
 /// ```
 #[derive(Debug)]
 pub struct ValidatedTransformedReleasePromotion<'a> {
-    issued: &'a IssuedReleaseAuthorization,
-    validated_at: UtcInstantV2,
-    outputs: Vec<ReleasePromotionArtifact>,
+    pub(super) issued: &'a IssuedReleaseAuthorization,
+    pub(super) validated_at: UtcInstantV2,
+    pub(super) outputs: Vec<ReleasePromotionArtifact>,
+    pub(super) policy: ReleaseTransformationPolicyIdentity,
     proofs: Vec<ReleaseTransformationProofReference>,
 }
 
@@ -193,8 +212,8 @@ pub fn validate_transformed_release_promotion<'a>(
         let assertion = checked.transformation();
         let (input, output) = changes.remove(&assertion.occurrence).ok_or(ProofSet)?;
         if assertion.authorization != authorization.digest().as_digest()
-            || assertion.transformer != policy.transformer
-            || assertion.recipe_digest != policy.recipe_digest
+            || assertion.transformer != policy.identity.transformer
+            || assertion.recipe_digest != policy.identity.recipe_digest
             || assertion.input_artifact != input
             || assertion.output_artifact != output
         {
@@ -208,7 +227,7 @@ pub fn validate_transformed_release_promotion<'a>(
             input,
             output,
             envelope: RawObjectDigest::hash_content(envelope),
-            recipe_digest: policy.recipe_digest,
+            recipe_digest: policy.identity.recipe_digest,
         });
     }
     proofs.sort_unstable_by(|left, right| left.occurrence.cmp(&right.occurrence));
@@ -216,6 +235,7 @@ pub fn validate_transformed_release_promotion<'a>(
         issued,
         validated_at: now,
         outputs,
+        policy: policy.identity.clone(),
         proofs,
     })
 }
