@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S179",
+ "next_step": "S180",
  "implementation": "in_progress",
- "local_verification": "S178 and the EQM-P12 cycle exit are conditional on exact-tree macOS arm64 owning, standard and security gates, schema and package validation, and independent source and evidence review.",
+ "local_verification": "S179 completion is conditional on exact-tree macOS arm64 owning and standard gates, shared source and authority controls, schema and package validation, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3214,7 +3214,7 @@
   {
    "id": "S178",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "4d8a2e30ae00eefb68f10a8f7d8de11c5d52507b",
    "report": "implementation/reports/S178.md",
    "verification": ["release and matrix present canonical app decisions and the former legacy release fixture matcher is removed", "stored and signed statements retain the exact canonical application projection", "unsigned v1 compatibility verifies bounded originals, subject, configuration, and exact evidence digests without producing a release or conformance conclusion", "EQM-P12 verifies positive and negative consumption, real test signatures and shadow default with native owning, standard, security, schema, package and independent exact-tree review"],
    "baseline_exceptions": [],
@@ -3222,11 +3222,12 @@
   },
   {
    "id": "S179",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S179.md",
+   "verification": ["declared shared roots, transitive target dependencies, checked scenario actors and provider dependency paths reach the current dependent obligations", "authored scope pins, contracts, bindings, profiles, runners, adapter locks and checked trust and evaluator context feed the reverse index", "partial indexes and removed dependency edges widen selection, and foreign context with equal keys is refused", "acceptance requires exact native owning and standard receipts, focused impact controls, schema freshness, package validation and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S180",
@@ -3950,9 +3951,11 @@
    "id": "EQM-P13",
    "first_step": "S179",
    "last_step": "S190",
-   "status": "pending",
-   "completed_steps": 0,
-   "total_steps": 12
+   "status": "in_progress",
+   "completed_steps": 1,
+   "total_steps": 12,
+   "accepted_steps": 1,
+   "next_step": "S180"
   },
   {
    "id": "EQM-P14",
@@ -5293,7 +5296,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S179",
+ "first_unfinished_original_step": "S180",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

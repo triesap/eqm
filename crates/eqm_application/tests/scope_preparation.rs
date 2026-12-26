@@ -182,6 +182,53 @@ fn development_consumes_explicit_exact_scope_without_inferred_defaults()
 }
 
 #[test]
+fn an_actor_outside_the_policy_cohort_remains_a_scenario_input() -> Result<(), Box<dyn Error>> {
+    use eqm_application::query::{prepare_development_scope, project_affected};
+    use eqm_domain::TargetId;
+    use std::collections::BTreeSet;
+
+    let (root, original) = fixture()?;
+    let policy = root.path().join("eqm/policies/consumer.critical_flow.toml");
+    let text = fs::read_to_string(&policy)?;
+    let selected = text.replace(
+        "required_targets = [\"android\", \"ios\"]",
+        "required_targets = [\"android\"]",
+    );
+    assert_ne!(text, selected);
+    fs::write(policy, selected)?;
+    let session = prepare(
+        &SessionRequest::new(None, original.evaluation_time()),
+        root.path(),
+    )?;
+    let request = input()?.with_scope_bindings(map(REQUIREMENT, 1)?);
+    let (scope, identities) = prepare_development_scope(session.finalized(), &request)?;
+    let ios = TargetId::new("ios")?;
+    let (scenario, identity) = identities
+        .identities()
+        .iter()
+        .find_map(|(key, identity)| match &key.subject {
+            ScopeSubject::Scenario(scope) => Some((scope, identity)),
+            _ => None,
+        })
+        .ok_or("scenario obligation")?;
+    assert!(!scenario.selected_targets().contains(&ios));
+    let affected = project_affected(
+        &session,
+        &session,
+        &scope,
+        &identities,
+        BTreeSet::from(["apps/ios/Signup/Sources/SignupView.swift".to_owned()]),
+    )?;
+    assert!(affected.obligations.contains(&identity.reference()));
+    assert!(
+        affected.obligations.len() > 1,
+        "the exact artifact also has an ordinary binding"
+    );
+    assert!(!affected.conservative);
+    Ok(())
+}
+
+#[test]
 fn protected_map_is_loaded_once_and_candidate_omission_never_substitutes_scope()
 -> Result<(), Box<dyn Error>> {
     let (_root, session) = fixture()?;

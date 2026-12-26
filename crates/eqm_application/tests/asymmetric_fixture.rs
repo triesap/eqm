@@ -6,21 +6,23 @@
 //! fixture is intentionally synthetic: it invents no real product build task and
 //! its intentional exclusions are not waivers.
 
+use eqm_application::query::{prepare_development_scope, project_affected};
 use eqm_application::{
-    ComparisonContextError, PreparedSession, SessionRequest, evaluate_checked_comparison,
-    match_cohort_subjects, prepare, resolve_cohort, shared_comparison_context,
+    ComparisonContextError, PolicySelectionRequest, PreparedSession, SessionRequest,
+    evaluate_checked_comparison, match_cohort_subjects, prepare, resolve_cohort,
+    shared_comparison_context,
 };
 use eqm_domain::{
     ComparisonContextInputV2, DigestDomain, DimensionId, PolicySelectionInputV2, ScenarioId,
     ScenarioSubject, SchemaVersion, SelectedDimensionStateV2, SelectedProfileInputV2, Sha256Digest,
     SymbolicValueId, TargetId,
 };
-use eqm_engine::ComparisonEligibility;
+use eqm_engine::{AuthorityOrigin, ComparisonEligibility};
 use eqm_manifest::{canonicalize_provider_configuration_v2, canonicalize_target_configuration_v2};
 use eqm_protocol::schema_graph_v2::CheckedComparisonContextV2;
 use eqm_protocol::v2::CheckedSubjectManifestV2;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -262,6 +264,149 @@ fn asymmetric_fixture_loads_resolves_projects_and_matches_cohorts() -> Result<()
     // combinations are distinct.
     assert!(match_cohort_subjects(&candidate_n, &resolved_n1).is_err());
     assert!(match_cohort_subjects(&candidate_n1, &resolved_n).is_err());
+    Ok(())
+}
+
+#[test]
+fn shared_source_and_authored_authority_select_their_dependent_obligations()
+-> Result<(), Box<dyn Error>> {
+    let repository = fixture()?;
+    let root = repository.path();
+    let config = root.join("eqm.toml");
+    let config_text = fs::read_to_string(&config)?.replacen(
+        "source_components = [\"shared.kmp\"]",
+        "source_components = [\"shared.kmp\"]\ndepends_on = [\"cli\"]",
+        1,
+    );
+    fs::write(&config, &config_text)?;
+    let policy = root.join("eqm/policies/policy.default.toml");
+    let policy_text = fs::read_to_string(&policy)?;
+    fs::write(
+        &policy,
+        policy_text
+            .replace(
+                "units = [\"account.create\"]",
+                "units = [\"account.create.signup.identifier\"]",
+            )
+            .replace(
+                "required_targets = [\"mobile\"]",
+                "required_targets = [\"cli\", \"desktop\", \"mobile\"]",
+            ),
+    )?;
+    let participation = root.join("eqm/contracts/participation.toml");
+    let participation_text = fs::read_to_string(&participation)?;
+    fs::write(
+        participation,
+        participation_text.replace(
+            "targets = [\"mobile\"]",
+            "targets = [\"cli\", \"desktop\", \"mobile\"]",
+        ),
+    )?;
+    let request = SessionRequest::new(None, evaluation_time()?);
+    let baseline = prepare(&request, root)?;
+    let selection = PolicySelectionRequest::new(AuthorityOrigin::CandidateLocal, None, Vec::new());
+    let (scope, identities) = prepare_development_scope(baseline.finalized(), &selection)?;
+    assert_eq!(identities.identities().len(), 3);
+    let affected = |paths: BTreeSet<String>| {
+        project_affected(&baseline, &baseline, &scope, &identities, paths)
+    };
+    let expected_kmp = identities
+        .identities()
+        .iter()
+        .filter(|(key, _)| {
+            key.subject
+                .targets()
+                .into_iter()
+                .any(|target| ["desktop", "mobile"].contains(&target.as_str()))
+        })
+        .map(|(_, identity)| identity.reference())
+        .collect();
+    let kmp = affected(BTreeSet::from([
+        "shared/kmp/src/commonMain/Feature.kt".to_owned()
+    ]))?;
+    assert_eq!(kmp.obligations, expected_kmp);
+    assert_eq!(kmp.obligations.len(), 2);
+    assert!(!kmp.conservative);
+
+    let core = affected(BTreeSet::from(["shared/core/lib.rs".to_owned()]))?;
+    assert_eq!(
+        core.obligations.len(),
+        3,
+        "core is a transitive dependency of both KMP targets"
+    );
+    assert!(!core.conservative);
+    let profile = affected(BTreeSet::from([
+        "eqm/profiles/audience.default.toml".to_owned()
+    ]))?;
+    assert_eq!(profile.obligations, core.obligations);
+    assert!(!profile.conservative);
+    let contract = affected(BTreeSet::from(["eqm/contracts/surface.toml".to_owned()]))?;
+    assert_eq!(contract.obligations, core.obligations);
+    assert!(!contract.conservative);
+    let cli = affected(BTreeSet::from(["apps/cli/main.rs".to_owned()]))?;
+    let mobile = TargetId::new("mobile")?;
+    let expected_cli = identities
+        .identities()
+        .iter()
+        .filter(|(key, _)| !key.subject.participates(&mobile))
+        .map(|(_, identity)| identity.reference())
+        .collect();
+    assert_eq!(cli.obligations, expected_cli);
+    assert_eq!(
+        cli.obligations.len(),
+        2,
+        "desktop has an explicit dependency on CLI"
+    );
+    assert!(!cli.conservative);
+    let foreign = affected(BTreeSet::from(["shared/kmp-other/Feature.kt".to_owned()]))?;
+    assert_eq!(foreign.obligations, core.obligations);
+    assert!(foreign.conservative);
+    fs::write(
+        &config,
+        config_text.replace("roots = [\"shared/kmp\"]", "roots = [\"shared/kotlin\"]"),
+    )?;
+    let candidate = prepare(&request, root)?;
+    let (scope, identities) = prepare_development_scope(candidate.finalized(), &selection)?;
+    let config_change =
+        project_affected(&candidate, &baseline, &scope, &identities, BTreeSet::new())?;
+    assert_eq!(config_change.obligations.len(), 2);
+    assert!(!config_change.conservative);
+
+    fs::write(&config, config_text.replace("depends_on = [\"cli\"]\n", ""))?;
+    let candidate = prepare(&request, root)?;
+    let (scope, identities) = prepare_development_scope(candidate.finalized(), &selection)?;
+    let detached = project_affected(&candidate, &baseline, &scope, &identities, BTreeSet::new())?;
+    assert_eq!(detached.obligations.len(), 3);
+    assert!(detached.conservative);
+    Ok(())
+}
+
+#[test]
+fn changed_runner_authority_selects_only_its_bound_obligations() -> Result<(), Box<dyn Error>> {
+    let repository = example_fixture()?;
+    let root = repository.path();
+    let request = SessionRequest::new(None, evaluation_time()?);
+    let baseline = prepare(&request, root)?;
+    let path = root.join("eqm/runners/runner.android.toml");
+    let original = fs::read_to_string(&path)?;
+    let changed = original.replace("timeout_ms = 60000", "timeout_ms = 61000");
+    assert_ne!(original, changed);
+    fs::write(&path, changed)?;
+    let candidate = prepare(&request, root)?;
+    let selection = PolicySelectionRequest::new(AuthorityOrigin::CandidateLocal, None, Vec::new());
+    let (scope, identities) = prepare_development_scope(candidate.finalized(), &selection)?;
+    let affected = project_affected(&candidate, &baseline, &scope, &identities, BTreeSet::new())?;
+    let android = TargetId::new("android")?;
+    let allowed: BTreeSet<_> = identities
+        .identities()
+        .iter()
+        .filter(|(key, _)| key.subject.participates(&android))
+        .map(|(_, identity)| identity.reference())
+        .collect();
+    assert!(!affected.obligations.is_empty());
+    assert!(affected.obligations.is_subset(&allowed));
+    assert!(affected.obligations.len() < identities.identities().len());
+    assert!(!affected.conservative);
     Ok(())
 }
 

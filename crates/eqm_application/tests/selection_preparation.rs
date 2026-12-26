@@ -497,6 +497,89 @@ fn identical_candidate_cannot_replace_the_measured_evaluator_or_reuse_its_receip
     check_receipt_contexts(graph, &preparation, &changed, time)
 }
 
+#[test]
+fn affected_projection_rejects_equal_keys_from_a_different_checked_context()
+-> Result<(), Box<dyn Error>> {
+    use eqm_application::authority::{BaselineMaterial, EvaluatorObservation};
+    use eqm_application::query::project_affected;
+    use eqm_application::{prepare_expected_selections, prepare_obligation_identities};
+    use eqm_domain::{RequirementScenarioBindings, Sha256Digest, TrustConfigurationDigest};
+    use std::collections::BTreeSet;
+
+    let repository = example()?;
+    let session = prepare(
+        &SessionRequest::new(None, evaluation_time()?),
+        repository.path(),
+    )?;
+    let graph = session.finalized();
+    let input = exact_selection()?;
+    let scopes = RequirementScenarioBindings::new(vec![])?;
+    let material = BaselineMaterial {
+        graph,
+        scope_bindings: &scopes,
+        selection: input.clone(),
+        expected_selections: Default::default(),
+    };
+    let release = Sha256Digest::hash_content(b"affected test release");
+    let request =
+        AuthorityRequest::new(EvaluationMode::Release).with_release_context(Some(release));
+    let measured = configured_baseline::evaluator_identity()?;
+    let provider = |trust| -> Result<MeasuredProvider<'_>, AuthorityError> {
+        Ok(MeasuredProvider {
+            configuration: configured_baseline::configuration_with_pins(
+                request,
+                &material,
+                measured.clone(),
+                TrustConfigurationDigest::hash_content(trust),
+            )?,
+            material: material.clone(),
+            observation: Some(EvaluatorObservation::from_operator(
+                request,
+                measured.clone(),
+            )),
+            verifier: None,
+        })
+    };
+    let first = provider(b"fixture trust A")?;
+    let second = provider(b"fixture trust B")?;
+    let scope =
+        prepare_protected_obligations(graph, request.mode, &input, Some(&first), Some(release))?;
+    let foreign =
+        prepare_protected_obligations(graph, request.mode, &input, Some(&second), Some(release))?;
+    let identities =
+        prepare_obligation_identities(graph, &prepare_expected_selections(graph, &scope, None)?)?;
+    let foreign_identities =
+        prepare_obligation_identities(graph, &prepare_expected_selections(graph, &foreign, None)?)?;
+    assert!(!identities.identities().is_empty());
+    assert!(
+        identities
+            .identities()
+            .keys()
+            .eq(foreign_identities.identities().keys())
+    );
+    assert_ne!(
+        identities.evaluator_receipt(),
+        foreign_identities.evaluator_receipt()
+    );
+    let Err(error) = project_affected(
+        &session,
+        &session,
+        &scope,
+        &foreign_identities,
+        BTreeSet::new(),
+    ) else {
+        return Err("foreign protected context selected affected obligations".into());
+    };
+    assert_eq!(
+        error.to_string(),
+        "affected obligation identities do not bind the prepared scope"
+    );
+
+    let valid = project_affected(&session, &session, &scope, &identities, BTreeSet::new())?;
+    assert_eq!(valid.obligations.len(), identities.identities().len());
+    Ok(())
+}
+
 fn check_receipt_contexts(
     graph: &eqm_engine::FinalizedWorkspaceGraph,
     first: &eqm_application::PreparedObligations<'_>,

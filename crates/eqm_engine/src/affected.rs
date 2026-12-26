@@ -28,6 +28,12 @@ pub struct AffectedIndexes {
     pub target_units: BTreeMap<TargetId, BTreeSet<UnitId>>,
     /// Artifact paths mapped to their bound units.
     pub artifact_units: BTreeMap<Box<str>, BTreeSet<UnitId>>,
+    /// Source roots mapped to obligations for each consuming target.
+    pub source_root_obligations: BTreeMap<Box<str>, BTreeSet<ObligationKey>>,
+    /// Exact authored authority paths mapped to the obligations that use them.
+    pub authority_path_obligations: BTreeMap<Box<str>, BTreeSet<ObligationKey>>,
+    /// Known authority paths that lack a complete dependency classification.
+    pub unclassified_authority_paths: BTreeSet<Box<str>>,
     /// Exact semantic coordinates with additional affected units.
     pub semantic_units: BTreeMap<crate::SemanticCoordinate, BTreeSet<UnitId>>,
     /// Exact semantic coordinates with directly affected obligations.
@@ -55,19 +61,42 @@ pub fn analyze_affected_set(
     let mut result = AffectedSet::default();
 
     for changed in changed_files {
-        if let Some(units) = indexes.artifact_units.get(changed.path.as_ref()) {
+        let path = changed.path.as_ref();
+        if indexes.unclassified_authority_paths.contains(path) {
+            include_all(indexes, &mut result);
+            continue;
+        }
+        let mut classified = false;
+        if let Some(units) = indexes
+            .artifact_units
+            .get(path)
+            .filter(|units| !units.is_empty())
+        {
+            classified = true;
             result.units.extend(units.iter().cloned());
-        } else if let Some(target) = &changed.target {
-            result.conservative = true;
-            if let Some(units) = indexes.target_units.get(target) {
+        }
+        let roots = path.match_indices('/').map(|(end, _)| &path[..end]);
+        for obligations in roots
+            .chain(std::iter::once(path))
+            .filter_map(|root| indexes.source_root_obligations.get(root))
+            .chain(indexes.authority_path_obligations.get(path))
+            .filter(|obligations| !obligations.is_empty())
+        {
+            classified = true;
+            result.obligations.extend(obligations.iter().cloned());
+        }
+        if !classified {
+            if let Some(units) = changed
+                .target
+                .as_ref()
+                .and_then(|target| indexes.target_units.get(target))
+                .filter(|units| !units.is_empty())
+            {
+                result.conservative = true;
                 result.units.extend(units.iter().cloned());
+            } else {
+                include_all(indexes, &mut result);
             }
-        } else {
-            result.conservative = true;
-            result.units.extend(indexes.all_units.iter().cloned());
-            result
-                .obligations
-                .extend(indexes.all_obligations.iter().cloned());
         }
     }
 
@@ -76,40 +105,81 @@ pub fn analyze_affected_set(
             continue;
         }
         let mut classified = false;
-        if let Some(units) = indexes.semantic_units.get(&change.coordinate) {
+        if let Some(units) = indexes
+            .semantic_units
+            .get(&change.coordinate)
+            .filter(|units| !units.is_empty())
+        {
             classified = true;
             result.units.extend(units.iter().cloned());
         }
-        if let Some(obligations) = indexes.semantic_obligations.get(&change.coordinate) {
+        if let Some(obligations) = indexes
+            .semantic_obligations
+            .get(&change.coordinate)
+            .filter(|obligations| !obligations.is_empty())
+        {
             classified = true;
             result.obligations.extend(obligations.iter().cloned());
         }
-        if let Some(unit) = &change.coordinate.unit {
+        if let Some(unit) = change
+            .coordinate
+            .unit
+            .as_ref()
+            .filter(|unit| indexes.all_units.contains(*unit))
+        {
             classified = true;
             result.units.insert(unit.clone());
         }
-        if let Some(target) = &change.coordinate.target {
+        if let Some(units) = change
+            .coordinate
+            .target
+            .as_ref()
+            .and_then(|target| indexes.target_units.get(target))
+            .filter(|units| !units.is_empty())
+        {
             classified = true;
-            if let Some(units) = indexes.target_units.get(target) {
-                result.units.extend(units.iter().cloned());
-            }
+            result.units.extend(units.iter().cloned());
         }
         if !classified {
-            result.conservative = true;
-            result.units.extend(indexes.all_units.iter().cloned());
-            result
-                .obligations
-                .extend(indexes.all_obligations.iter().cloned());
+            include_all(indexes, &mut result);
         }
     }
 
     expand_dependents(indexes, &mut result.units);
+    let complete_units = indexes.all_obligations.iter().all(|key| {
+        !result.units.contains(&key.unit)
+            || indexes
+                .unit_obligations
+                .get(&key.unit)
+                .is_some_and(|indexed| indexed.contains(key))
+    });
+    if !complete_units {
+        let mut complete = AffectedSet::default();
+        include_all(indexes, &mut complete);
+        return complete;
+    }
     for unit in &result.units {
         if let Some(obligations) = indexes.unit_obligations.get(unit) {
             result.obligations.extend(obligations.iter().cloned());
         }
     }
+    if !result.obligations.is_subset(&indexes.all_obligations) {
+        let mut complete = AffectedSet::default();
+        include_all(indexes, &mut complete);
+        return complete;
+    }
     result
+        .units
+        .extend(result.obligations.iter().map(|key| key.unit.clone()));
+    result
+}
+
+fn include_all(indexes: &AffectedIndexes, result: &mut AffectedSet) {
+    result.conservative = true;
+    result.units.extend(indexes.all_units.iter().cloned());
+    result
+        .obligations
+        .extend(indexes.all_obligations.iter().cloned());
 }
 
 fn expand_dependents(indexes: &AffectedIndexes, units: &mut BTreeSet<UnitId>) {
@@ -199,6 +269,9 @@ mod tests {
                     Box::from("src/core.rs"),
                     BTreeSet::from([core.clone()]),
                 )]),
+                source_root_obligations: BTreeMap::new(),
+                authority_path_obligations: BTreeMap::new(),
+                unclassified_authority_paths: BTreeSet::new(),
                 semantic_units: BTreeMap::new(),
                 semantic_obligations: BTreeMap::new(),
             },
@@ -288,6 +361,56 @@ mod tests {
         );
         assert_eq!(metadata, AffectedSet::default());
         assert!(indexes.all_units.contains(&admin));
+        Ok(())
+    }
+
+    #[test]
+    fn a_classified_path_with_no_reverse_index_keeps_the_complete_scope()
+    -> Result<(), Box<dyn Error>> {
+        let (mut indexes, core, _, _) = indexes()?;
+        let web = TargetId::new("web")?;
+        let mut missing = obligation(&core)?;
+        missing.facet = Facet::Accessibility;
+        assert!(indexes.all_obligations.insert(missing));
+        indexes.target_units.remove(&web);
+        indexes
+            .source_root_obligations
+            .insert("authored".into(), BTreeSet::from([obligation(&core)?]));
+        indexes
+            .unclassified_authority_paths
+            .insert("authored/mixed.toml".into());
+        let changed = ChangedFile {
+            path: "src/new.rs".into(),
+            target: Some(web.clone()),
+        };
+        for affected in [
+            analyze_affected_set(&indexes, &BTreeSet::from([changed]), &[]),
+            analyze_affected_set(
+                &indexes,
+                &BTreeSet::new(),
+                &[change(None, Some(web), SemanticFieldClass::Target)],
+            ),
+            analyze_affected_set(
+                &indexes,
+                &BTreeSet::from([ChangedFile {
+                    path: "authored/mixed.toml".into(),
+                    target: None,
+                }]),
+                &[],
+            ),
+            analyze_affected_set(
+                &indexes,
+                &BTreeSet::from([ChangedFile {
+                    path: "src/core.rs".into(),
+                    target: None,
+                }]),
+                &[],
+            ),
+        ] {
+            assert_eq!(affected.units, indexes.all_units);
+            assert_eq!(affected.obligations, indexes.all_obligations);
+            assert!(affected.conservative);
+        }
         Ok(())
     }
 }

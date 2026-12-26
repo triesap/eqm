@@ -65,7 +65,8 @@ pub fn semantic_graph_v2_schema_uri() -> String {
     SchemaUri::versioned(SchemaKind::SemanticGraph, SchemaVersion::V2).to_string()
 }
 
-fn source_component_v2(value: &SourceComponent) -> Result<Value, CanonicalizationError> {
+/// Projects the exact v2 source authority and its transitive dependency inputs.
+pub fn source_component_v2(value: &SourceComponent) -> Result<Value, CanonicalizationError> {
     Ok(object([
         ("id", json!(value.id().as_str())),
         (

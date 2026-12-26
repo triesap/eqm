@@ -1,20 +1,26 @@
 //! Read-only semantic and affected projections from prepared application graphs.
 
 use super::PreparedDevelopmentDecision;
-use crate::{PreparedObligationIdentities, PreparedObligations, PreparedSession};
-use eqm_domain::{RepoPath, Revision, TargetId, UnitId};
+use crate::{
+    PreparedObligationIdentities, PreparedObligations, PreparedSession, prepare_expected_selections,
+};
+use eqm_domain::{RepoPath, Revision, SchemaVersion, Sha256Digest};
 use eqm_engine::{
-    AffectedIndexes, ChangedFile, SemanticCoordinate, SemanticFieldClass, SemanticProjection,
-    SemanticValue, analyze_affected_set, classify_diffs,
+    ChangedFile, SemanticChange, SemanticChangeKind, SemanticCoordinate, SemanticFieldClass,
+    SemanticProjection, SemanticValue, analyze_affected_set, classify_diffs,
 };
 use eqm_manifest::{
-    project_binding, project_capability, project_fragment, project_journey, project_policy,
-    project_profile, project_runner, project_surface, project_target, project_waiver,
+    project_adapter_lock, project_binding, project_binding_v2, project_capability,
+    project_fragment, project_import_lock, project_journey, project_policy, project_profile,
+    project_runner, project_source_component_v2, project_surface, project_target,
+    project_target_configuration_v2, project_waiver,
 };
 use eqm_protocol::{AffectedResultDto, CommandIdentity};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error;
+
+mod indexes;
 
 impl PreparedDevelopmentDecision<'_> {
     /// Projects a supplied exact baseline and paths against the retained scope.
@@ -41,21 +47,74 @@ pub fn project_affected(
     identities: &PreparedObligationIdentities,
     paths: BTreeSet<String>,
 ) -> Result<AffectedResultDto, Box<dyn Error>> {
-    let indexes = indexes(current, scope.derivation());
+    if !scope.universe().matches_graph(current.finalized())
+        || !identities.universe().matches_graph(current.finalized())
+        || !scope
+            .derivation()
+            .obligations
+            .keys()
+            .eq(identities.identities().keys())
+    {
+        return Err("affected scope does not bind the prepared workspace".into());
+    }
+    let expected = prepare_expected_selections(
+        current.finalized(),
+        scope,
+        identities.universe().expected_selections().cloned(),
+    )?;
+    if expected.universe() != identities.universe()
+        || expected.evaluator_receipt() != identities.evaluator_receipt()
+        || expected.trust_configuration() != identities.trust_configuration()
+    {
+        return Err("affected obligation identities do not bind the prepared scope".into());
+    }
+    let indexes = indexes::build(current, identities);
     let changed_files = paths
         .iter()
         .map(|path| {
             let path = RepoPath::new(path)?;
             Ok(ChangedFile {
-                target: classify_target(current.finalized().graph(), &path),
+                target: None,
                 path: path.to_string().into_boxed_str(),
             })
         })
         .collect::<Result<BTreeSet<_>, Box<dyn Error>>>()?;
-    let semantic = classify_diffs(
-        &semantic_projection(baseline),
-        &semantic_projection(current),
-    );
+    let mut current_projection = impact_projection(current)?;
+    for (kind, digest) in impact_authority(identities) {
+        insert(
+            &mut current_projection,
+            SemanticFieldClass::Evidence,
+            kind,
+            "configuration",
+            None,
+            Value::String(digest.to_string()),
+        );
+    }
+    // The baseline session names authored graph authority. It does not carry
+    // a checked evaluator receipt or trust grant for reuse in protected impact.
+    let mut semantic = classify_diffs(&impact_projection(baseline)?, &current_projection);
+    let old = baseline.finalized().graph();
+    let new = current.finalized().graph();
+    if old.providers() != new.providers()
+        || old.scenarios() != new.scenarios()
+        || old.cohorts() != new.cohorts()
+        || old.participation() != new.participation()
+        || old.extensions() != new.extensions()
+        || old.adapters() != new.adapters()
+        || rewired_dependencies(old, new)
+    {
+        semantic.push(SemanticChange {
+            coordinate: coordinate(
+                SemanticFieldClass::Evidence,
+                "workspace",
+                "unclassified_authority",
+                None,
+            ),
+            kind: SemanticChangeKind::Evidence,
+            before: None,
+            after: None,
+        });
+    }
     let affected = analyze_affected_set(&indexes, &changed_files, &semantic);
     let result = AffectedResultDto {
         kind: CommandIdentity::Affected,
@@ -78,73 +137,102 @@ pub fn project_affected(
     Ok(result)
 }
 
-fn indexes(
-    session: &PreparedSession,
-    derived: &eqm_engine::ObligationDerivation,
-) -> AffectedIndexes {
-    let graph = session.finalized().graph();
-    let all_obligations = derived.obligations.keys().cloned().collect::<BTreeSet<_>>();
-    let all_units = all_obligations
-        .iter()
-        .map(|key| key.unit.clone())
-        .collect::<BTreeSet<_>>();
-    let mut unit_obligations = BTreeMap::<UnitId, BTreeSet<_>>::new();
-    for key in &all_obligations {
-        unit_obligations
-            .entry(key.unit.clone())
-            .or_default()
-            .insert(key.clone());
-    }
-    let mut target_units = BTreeMap::<TargetId, BTreeSet<UnitId>>::new();
-    let mut artifact_units = BTreeMap::<Box<str>, BTreeSet<UnitId>>::new();
-    for binding in graph.bindings().values() {
-        target_units
-            .entry(binding.target().clone())
-            .or_default()
-            .insert(binding.unit().clone());
-        for artifact in binding.artifacts().values().values() {
-            artifact_units
-                .entry(artifact.path().to_string().into_boxed_str())
-                .or_default()
-                .insert(binding.unit().clone());
-        }
-    }
-    let mut unit_dependents = BTreeMap::<UnitId, BTreeSet<UnitId>>::new();
-    for journey in graph.journeys().values() {
-        for transition in journey.transitions() {
-            if let (Ok(from), Ok(to)) = (
-                UnitId::new(transition.from().as_str()),
-                UnitId::new(transition.to().as_str()),
-            ) {
-                unit_dependents.entry(from).or_default().insert(to);
-            }
-        }
-    }
-    AffectedIndexes {
-        all_units,
-        all_obligations,
-        unit_dependents,
-        unit_obligations,
-        target_units,
-        artifact_units,
-        semantic_units: BTreeMap::new(),
-        semantic_obligations: BTreeMap::new(),
-    }
+fn rewired_dependencies(
+    old: &eqm_domain::WorkspaceGraph,
+    new: &eqm_domain::WorkspaceGraph,
+) -> bool {
+    // A current-only index cannot account for consumers of a removed edge.
+    old.targets().iter().any(|(id, target)| {
+        new.targets().get(id).is_none_or(|current| {
+            !target.depends_on().is_subset(current.depends_on())
+                || !target
+                    .source_components()
+                    .is_subset(current.source_components())
+        })
+    }) || old.source_components().iter().any(|(id, component)| {
+        new.source_components()
+            .get(id)
+            .is_none_or(|current| !component.dependencies().is_subset(current.dependencies()))
+    }) || old.bindings().iter().any(|(id, binding)| {
+        new.bindings().get(id).is_none_or(|current| {
+            binding.target() != current.target() || binding.unit() != current.unit()
+        })
+    })
 }
 
-fn classify_target(graph: &eqm_domain::WorkspaceGraph, path: &RepoPath) -> Option<TargetId> {
-    graph
-        .targets()
-        .values()
-        .filter(|target| {
-            path.as_str() == target.root().as_str()
-                || path
-                    .as_str()
-                    .strip_prefix(target.root().as_str())
-                    .is_some_and(|suffix| suffix.starts_with('/'))
-        })
-        .max_by_key(|target| target.root().as_str().len())
-        .map(|target| target.id().clone())
+fn impact_projection(session: &PreparedSession) -> Result<SemanticProjection, Box<dyn Error>> {
+    let graph = session.finalized().graph();
+    let mut projection = semantic_projection(session);
+    if session.semantic_graph_version() == SchemaVersion::V2 {
+        for binding in graph.bindings().values() {
+            insert(
+                &mut projection,
+                SemanticFieldClass::Evidence,
+                "binding",
+                binding.id().as_str(),
+                Some(binding.revision()),
+                project_binding_v2(binding)?,
+            );
+        }
+        for target in graph.targets().values() {
+            insert(
+                &mut projection,
+                SemanticFieldClass::Target,
+                "target",
+                target.id().as_str(),
+                None,
+                project_target_configuration_v2(target)?,
+            );
+        }
+        for component in graph.source_components().values() {
+            insert(
+                &mut projection,
+                SemanticFieldClass::Entity,
+                "source_component",
+                component.id().as_str(),
+                None,
+                project_source_component_v2(component)?,
+            );
+        }
+    }
+    for import in graph.imports().values() {
+        insert(
+            &mut projection,
+            SemanticFieldClass::Evidence,
+            "import",
+            import.id.as_str(),
+            Some(import.revision),
+            project_import_lock(import),
+        );
+    }
+    for lock in graph.adapter_locks().values() {
+        let id = format!("{}@{}", lock.id, lock.version.as_str());
+        insert(
+            &mut projection,
+            SemanticFieldClass::Evidence,
+            "adapter_lock",
+            &id,
+            None,
+            project_adapter_lock(lock),
+        );
+    }
+    Ok(projection)
+}
+
+fn impact_authority(
+    identities: &PreparedObligationIdentities,
+) -> impl Iterator<Item = (&'static str, Sha256Digest)> {
+    [
+        (
+            "trust",
+            identities
+                .trust_configuration()
+                .map(|value| value.as_digest()),
+        ),
+        ("evaluator", identities.evaluator_receipt()),
+    ]
+    .into_iter()
+    .filter_map(|(kind, digest)| digest.map(|digest| (kind, digest)))
 }
 
 /// Projects prepared authored authority for exact semantic comparison.
@@ -262,16 +350,25 @@ fn insert(
     revision: Option<Revision>,
     value: Value,
 ) {
-    let revision = revision.map_or_else(String::new, |value| format!("@{value}"));
     projection.insert(
-        SemanticCoordinate {
-            unit: None,
-            requirement: None,
-            target: None,
-            facet: None,
-            class,
-            field: format!("{kind}:{id}{revision}").into_boxed_str(),
-        },
+        coordinate(class, kind, id, revision),
         SemanticValue::Opaque(value.to_string().into_boxed_str()),
     );
+}
+
+fn coordinate(
+    class: SemanticFieldClass,
+    kind: &str,
+    id: &str,
+    revision: Option<Revision>,
+) -> SemanticCoordinate {
+    let revision = revision.map_or_else(String::new, |value| format!("@{value}"));
+    SemanticCoordinate {
+        unit: None,
+        requirement: None,
+        target: None,
+        facet: None,
+        class,
+        field: format!("{kind}:{id}{revision}").into_boxed_str(),
+    }
 }
