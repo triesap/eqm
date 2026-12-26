@@ -122,10 +122,13 @@ impl<'a> AdmittedParticipantConformance<'a> {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     ))]
-    pub(crate) const fn applied_waivers(
-        &self,
-    ) -> &BTreeMap<eqm_domain::ObligationDigest, crate::authority::ProtectedWaiverApproval> {
-        &self.applied_waivers
+    pub(crate) fn into_conformance_and_waivers(
+        self,
+    ) -> (
+        CompleteParticipantConformance,
+        BTreeMap<eqm_domain::ObligationDigest, crate::authority::ProtectedWaiverApproval>,
+    ) {
+        (self.conformance, self.applied_waivers)
     }
 
     /// Selected participant results and their exact underlying decisions.

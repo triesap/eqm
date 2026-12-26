@@ -73,9 +73,8 @@ pub struct ReleasePhaseDecision {
 impl ReleasePhaseDecision {
     fn from_snapshot(snapshot: DecisionSnapshot<'_>) -> Self {
         let digest = snapshot.digest();
-        let conformance = snapshot.result().conformance().clone();
-        let applied_waivers = snapshot.result().applied_waivers().clone();
-        let (bytes, originals) = snapshot.into_archive_parts();
+        let (bytes, originals, result) = snapshot.into_archive_parts();
+        let (conformance, applied_waivers) = result.into_conformance_and_waivers();
         Self {
             digest,
             conformance,

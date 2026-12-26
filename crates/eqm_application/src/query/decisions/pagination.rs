@@ -5,7 +5,7 @@ use eqm_domain::Sha256Digest;
 use eqm_protocol::{
     BoundedJsonError, DecisionExplanation, DecisionPageCursorV2, DecisionPageErrorCodeV2,
     DecisionPageFilterV2, DecisionPageLimits, DecisionPageOrderV2, DecisionPageReplyV2,
-    DecisionPageV2, DecisionPageViewV2, WireUint, to_bounded_json,
+    DecisionPageV2, DecisionPageViewV2, WireUint, bounded_json_size, to_bounded_json,
 };
 
 struct PageWindow<'a> {
@@ -63,14 +63,14 @@ impl PreparedDecisionQuery {
         let Some(window) = window else {
             return encode_error(CursorPositionUnavailable);
         };
-        let encode_page = |size: usize| {
+        let records: Vec<_> = window.records.iter().map(|(_, record)| *record).collect();
+        let page = |size: usize, include_records: bool| {
             let after = window.matching - window.before - size;
             let selected = &window.records[..size];
-            let records: Vec<_> = selected.iter().map(|(_, record)| *record).collect();
             let next_cursor = selected.last().filter(|_| after != 0).map(|(last, _)| {
                 DecisionPageCursorV2::new(self.snapshot, filter_identity, order, *last)
             });
-            let page = DecisionPageReplyV2::Page {
+            DecisionPageReplyV2::Page {
                 context: &self.context,
                 result: DecisionPageV2 {
                     filter,
@@ -80,35 +80,55 @@ impl PreparedDecisionQuery {
                     omitted_after: WireUint::new(after as u64),
                     presentation_filtered: self.obligations.len() != window.matching,
                     truncated: window.before != 0 || after != 0,
-                    records: &records,
+                    records: &records[..if include_records { size } else { 0 }],
                     next_cursor,
                 },
-            };
-            to_bounded_json(&page, limits.bytes())
+            }
         };
-        let size = window.records.len();
-        match encode_page(size) {
+        let size = records.len();
+        match to_bounded_json(&page(size, true), limits.bytes()) {
             result @ Ok(_) | result @ Err(BoundedJsonError::Serialize(_)) => return result,
             Err(BoundedJsonError::LimitExceeded) => {}
         }
-        // Try the full window first because its last page can omit the
-        // cursor. Every smaller prefix has a fixed-size cursor; adding a
-        // complete record there outweighs a digit change in the omitted count.
-        let mut high = size.saturating_sub(1);
+        // Every smaller prefix has a fixed-size cursor. Measure each record
+        // once, then search the exact envelope sizes without serializing the
+        // same records repeatedly. An empty records array already accounts
+        // for its brackets, so only record bytes and commas are added.
+        let mut prefixes = Vec::new();
+        let mut payload_bytes = 0;
+        for record in records.iter().take(size.saturating_sub(1)) {
+            let comma = usize::from(!prefixes.is_empty());
+            let Some(remaining) = limits.bytes().checked_sub(payload_bytes + comma) else {
+                break;
+            };
+            match bounded_json_size(*record, remaining) {
+                Ok(record_bytes) => {
+                    payload_bytes += record_bytes + comma;
+                    prefixes.push(payload_bytes);
+                }
+                Err(BoundedJsonError::LimitExceeded) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        let mut high = prefixes.len();
         let mut low = 1;
         let mut fitted = None;
         while low <= high {
             let size = low + (high - low) / 2;
-            match encode_page(size) {
-                Ok(bytes) => {
-                    fitted = Some(bytes);
+            let remaining = limits.bytes() - prefixes[size - 1];
+            match bounded_json_size(&page(size, false), remaining) {
+                Ok(_) => {
+                    fitted = Some(size);
                     low = size + 1;
                 }
                 Err(BoundedJsonError::LimitExceeded) => high = size - 1,
                 Err(error) => return Err(error),
             }
         }
-        fitted.map_or_else(|| encode_error(PageDoesNotFit), Ok)
+        match fitted {
+            Some(size) => to_bounded_json(&page(size, true), limits.bytes()),
+            None => encode_error(PageDoesNotFit),
+        }
     }
 }
 

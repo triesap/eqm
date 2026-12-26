@@ -486,7 +486,7 @@ pub fn generate_matrix(
     kind: MatrixKind,
     rows: BTreeMap<MatrixAxisKey, Box<str>>,
     columns: BTreeMap<MatrixAxisKey, Box<str>>,
-    values: BTreeMap<(MatrixAxisKey, MatrixAxisKey), MatrixValue>,
+    mut values: BTreeMap<(MatrixAxisKey, MatrixAxisKey), MatrixValue>,
 ) -> Result<Matrix, MatrixError> {
     if rows.is_empty() || columns.is_empty() {
         return Err(MatrixError::EmptyAxis);
@@ -506,30 +506,20 @@ pub fn generate_matrix(
     }
 
     let row_axes: Vec<_> = rows
-        .iter()
-        .map(|(key, label)| MatrixAxis {
-            key: key.clone(),
-            label: label.clone(),
-        })
+        .into_iter()
+        .map(|(key, label)| MatrixAxis { key, label })
         .collect();
     let column_axes: Vec<_> = columns
-        .iter()
-        .map(|(key, label)| MatrixAxis {
-            key: key.clone(),
-            label: label.clone(),
-        })
+        .into_iter()
+        .map(|(key, label)| MatrixAxis { key, label })
         .collect();
     let mut cells = Vec::with_capacity(row_axes.len().saturating_mul(column_axes.len()));
-    for row in rows.keys() {
-        for column in columns.keys() {
-            cells.push(MatrixCell {
-                row: row.clone(),
-                column: column.clone(),
-                value: values
-                    .get(&(row.clone(), column.clone()))
-                    .cloned()
-                    .unwrap_or_default(),
-            });
+    for row in &row_axes {
+        for column in &column_axes {
+            let coordinate = (row.key.clone(), column.key.clone());
+            let value = values.remove(&coordinate).unwrap_or_default();
+            let (row, column) = coordinate;
+            cells.push(MatrixCell { row, column, value });
         }
     }
     Ok(Matrix {

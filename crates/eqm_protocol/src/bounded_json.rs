@@ -50,7 +50,7 @@ pub fn to_bounded_json(
     value: &(impl Serialize + ?Sized),
     limit: usize,
 ) -> Result<Vec<u8>, BoundedJsonError> {
-    encode(value, limit, false)
+    Ok(encode(value, limit, false, Vec::new())?.output)
 }
 
 /// Encodes a complete pretty-printed JSON value under its own byte budget.
@@ -58,16 +58,26 @@ pub fn to_bounded_pretty_json(
     value: &(impl Serialize + ?Sized),
     limit: usize,
 ) -> Result<Vec<u8>, BoundedJsonError> {
-    encode(value, limit, true)
+    Ok(encode(value, limit, true, Vec::new())?.output)
 }
 
-fn encode(
+/// Measures compact JSON under the same inclusive limit without retaining it.
+pub fn bounded_json_size(
+    value: &(impl Serialize + ?Sized),
+    limit: usize,
+) -> Result<usize, BoundedJsonError> {
+    Ok(encode(value, limit, false, io::sink())?.written)
+}
+
+fn encode<W: Write>(
     value: &(impl Serialize + ?Sized),
     limit: usize,
     pretty: bool,
-) -> Result<Vec<u8>, BoundedJsonError> {
+    output: W,
+) -> Result<BoundedWriter<W>, BoundedJsonError> {
     let mut writer = BoundedWriter {
-        bytes: Vec::new(),
+        output,
+        written: 0,
         limit,
         exceeded: false,
     };
@@ -86,26 +96,46 @@ fn encode(
     if writer.exceeded {
         return Err(BoundedJsonError::LimitExceeded);
     }
-    Ok(writer.bytes)
+    Ok(writer)
 }
 
-struct BoundedWriter {
-    bytes: Vec<u8>,
+struct BoundedWriter<W> {
+    output: W,
+    written: usize,
     limit: usize,
     exceeded: bool,
 }
 
-impl Write for BoundedWriter {
+impl<W: Write> Write for BoundedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.exceeded || bytes.len() > self.limit - self.bytes.len() {
+        if self.exceeded || bytes.len() > self.limit - self.written {
             self.exceeded = true;
             return Err(io::Error::other("JSON byte limit"));
         }
-        self.bytes.extend_from_slice(bytes);
+        self.output.write_all(bytes)?;
+        self.written += bytes.len();
         Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_measurement_matches_encoding_at_the_inclusive_limit() -> Result<(), BoundedJsonError>
+    {
+        let value = serde_json::json!({"value": ["line\nwith \"quotes\"", "λ"], "count": 10});
+        let bytes = to_bounded_json(&value, 1024)?;
+        assert_eq!(bounded_json_size(&value, bytes.len())?, bytes.len());
+        assert!(matches!(
+            bounded_json_size(&value, bytes.len() - 1),
+            Err(BoundedJsonError::LimitExceeded)
+        ));
         Ok(())
     }
 }

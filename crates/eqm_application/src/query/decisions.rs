@@ -72,14 +72,16 @@ pub struct PreparedDecisionQuery {
     optional_verification: Value,
 }
 
-fn input_index(items: &[Value]) -> Result<BTreeMap<Sha256Digest, Value>, DecisionQueryError> {
+fn input_index(
+    items: impl IntoIterator<Item = Value>,
+) -> Result<BTreeMap<Sha256Digest, Value>, DecisionQueryError> {
     let mut indexed = BTreeMap::new();
     for item in items {
         let identity = item["obligation"]
             .as_str()
             .and_then(|digest| digest.parse().ok())
             .ok_or(DecisionQueryError::MissingAssessment)?;
-        if indexed.insert(identity, item.clone()).is_some() {
+        if indexed.insert(identity, item).is_some() {
             return Err(DecisionQueryError::MissingAssessment);
         }
     }
@@ -118,9 +120,19 @@ impl PreparedDecisionQuery {
             denominator: serde_json::from_value(scope["denominator"].clone()).map_err(Encoding)?,
         };
         let invocation = serde_json::from_value(record).map_err(Encoding)?;
-        let mut assessments = input_index(outcome["facets"].as_array().ok_or(InvalidSnapshot)?)?;
-        let mut comparisons =
-            input_index(inputs["comparisons"].as_array().ok_or(InvalidSnapshot)?)?;
+        let outcome = outcome.as_object_mut().ok_or(InvalidSnapshot)?;
+        let Some(Value::Array(facets)) = outcome.remove("facets") else {
+            return Err(InvalidSnapshot);
+        };
+        let mut assessments = input_index(facets)?;
+        // Provenance still exposes the complete original input view.
+        let mut comparisons = input_index(
+            inputs["comparisons"]
+                .as_array()
+                .ok_or(InvalidSnapshot)?
+                .iter()
+                .cloned(),
+        )?;
         let mut obligations = BTreeMap::new();
         let mut unresolved = Vec::new();
         let mut counts = BTreeMap::<_, u64>::new();
@@ -160,8 +172,11 @@ impl PreparedDecisionQuery {
         {
             return Err(MissingAssessment);
         }
-        let participants = serde_json::from_value(outcome["targets"].take()).map_err(Encoding)?;
-        let optional_verification = outcome["optional_verification"].take();
+        let participants = serde_json::from_value(outcome.remove("targets").unwrap_or(Value::Null))
+            .map_err(Encoding)?;
+        let optional_verification = outcome
+            .remove("optional_verification")
+            .ok_or(InvalidSnapshot)?;
         if !optional_verification.is_array() {
             return Err(InvalidSnapshot);
         }
@@ -310,8 +325,44 @@ fn has_inventory_or_exposure(assessment: &Value, comparisons: Option<&Value>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::has_inventory_or_exposure;
+    use super::*;
     use serde_json::json;
+
+    #[test]
+    fn saved_decision_rejects_non_object_outcomes_without_panicking() -> Result<(), Box<dyn Error>>
+    {
+        let mut record = json!({
+            "kind": "eqm:v2:decision",
+            "evaluated_at": "2026-08-08T00:00:00Z",
+            "trust_configuration": "fixture trust configuration",
+            "evaluator": {
+                "program": "producer://fixture/decision/evaluator", "artifact": "fixture artifact",
+                "version": "fixture version", "configuration": "fixture configuration"
+            },
+            "scope": {"denominator": {"required": 0, "unresolved": 0}, "records": []},
+            "inputs": {"comparisons": []},
+            "outcome": {"facets": [], "targets": [], "optional_verification": []}
+        });
+        let prepare = |record: &Value| -> Result<PreparedDecisionQuery, DecisionQueryError> {
+            let bytes = serde_json::to_vec(record).map_err(DecisionQueryError::Encoding)?;
+            let digest = Sha256Digest::hash_domain(DigestDomain::Decision, &bytes);
+            PreparedDecisionQuery::prepare(digest, &bytes)
+        };
+        assert!(prepare(&record).is_ok());
+        for malformed in [
+            Value::Null,
+            json!("invalid outcome"),
+            json!([{}]),
+            json!({"facets": {}}),
+        ] {
+            record["outcome"] = malformed;
+            assert!(matches!(
+                prepare(&record),
+                Err(DecisionQueryError::InvalidSnapshot)
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn inventory_and_exposure_view_includes_missing_and_rejected_inputs() {

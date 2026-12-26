@@ -238,6 +238,42 @@ fn check_decision_pages(
     assert!(refused.get("result").is_none());
 
     let cursor = serde_json::to_vec(&first["result"]["next_cursor"])?;
+    let (parallel_limited, parallel_descending, foreign_cursor) = std::thread::scope(|scope| {
+        let limited = scope.spawn(|| views.obligation_page(&filter, order, None, exact_limit));
+        let descending = scope.spawn(|| {
+            views.obligation_page(
+                &filter,
+                DecisionPageOrderV2::ObligationDescending,
+                None,
+                one,
+            )
+        });
+        let foreign =
+            scope.spawn(|| different_snapshot.obligation_page(&filter, order, Some(&cursor), one));
+        (limited.join(), descending.join(), foreign.join())
+    });
+    assert_eq!(
+        parallel_limited.map_err(|_| "limited page reader")??,
+        first_bytes
+    );
+    let descending: serde_json::Value =
+        serde_json::from_slice(&parallel_descending.map_err(|_| "descending page reader")??)?;
+    assert_eq!(
+        descending["result"]["records"][0],
+        serde_json::to_value(whole.result.last().ok_or("last whole record")?)?
+    );
+    let refused: serde_json::Value =
+        serde_json::from_slice(&foreign_cursor.map_err(|_| "foreign cursor page reader")??)?;
+    assert_eq!(refused["code"], "cursor_context_mismatch");
+    if whole.result.len() > 2 {
+        let two = DecisionPageLimits::new(2, MAX_REPORT_JSON_BYTES)?;
+        let expected = views.obligation_page(&filter, order, None, two)?;
+        let exact = DecisionPageLimits::new(whole.result.len(), expected.len())?;
+        assert_eq!(
+            views.obligation_page(&filter, order, None, exact)?,
+            expected
+        );
+    }
     let empty_filter = DecisionPageFilterV2 {
         unit: Some("fixture.not_in_the_saved_decision".into()),
         ..filter.clone()

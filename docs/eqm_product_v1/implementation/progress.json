@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S187",
+ "next_step": "S188",
  "implementation": "in_progress",
- "local_verification": "S186 acceptance is conditional on exact-tree macOS arm64 native batching, runner and application, public compatibility, and independent source and evidence review.",
+ "local_verification": "S187 acceptance is conditional on exact-tree macOS arm64 immutable query and snapshot controls, owning and standard receipts, compatibility checks, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3286,7 +3286,7 @@
   {
    "id": "S186",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "529fa2b14792e220db09730f689abe6cc7d69e8a",
    "report": "implementation/reports/S186.md",
    "verification": ["the native plan binds runner opt-in, separate operator input approval and the sharing partition for compatible test selectors on an exact target", "shared executions preserve normalized attempts, logical publication and journal coverage, and disallow overlapping obligation credit", "the native fixture compares equivalent batched and unbatched outcomes and separates unapproved input scopes, other targets, overlapping scopes and changed tracked bytes", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3294,11 +3294,12 @@
   },
   {
    "id": "S187",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S187.md",
+   "verification": ["matrix generation and consumed release snapshots move immutable values instead of duplicating them", "prepared decisions move parsed assessments into their shared presentation index and bounded page fitting measures each candidate record once after overflow", "filtered and paginated projections retain reference ordering, byte bounds and isolated concurrent readers", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S188",
@@ -3959,10 +3960,10 @@
    "first_step": "S179",
    "last_step": "S190",
    "status": "in_progress",
-   "completed_steps": 8,
+   "completed_steps": 9,
    "total_steps": 12,
-   "accepted_steps": 8,
-   "next_step": "S187"
+   "accepted_steps": 9,
+   "next_step": "S188"
   },
   {
    "id": "EQM-P14",
@@ -5303,7 +5304,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S187",
+ "first_unfinished_original_step": "S188",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

@@ -34,7 +34,7 @@ pub use admission::{
     AdmittedEvidenceV2, EvidenceAdmissionContext, EvidenceAdmissionError, admit_evidence,
 };
 pub use bounded_json::{
-    BoundedJsonError, is_output_limit, to_bounded_json, to_bounded_pretty_json,
+    BoundedJsonError, bounded_json_size, is_output_limit, to_bounded_json, to_bounded_pretty_json,
 };
 pub use canonical::{
     CanonicalCollectionError, CanonicalSet, canonical_member_bytes, is_authored_nfc,

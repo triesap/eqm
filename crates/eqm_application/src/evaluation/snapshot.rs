@@ -59,8 +59,14 @@ impl<'a> DecisionSnapshot<'a> {
         self.bytes
     }
 
-    pub(crate) fn into_archive_parts(self) -> (Vec<u8>, BTreeMap<RawObjectDigest, NonZeroUsize>) {
-        (self.bytes, self.originals)
+    pub(crate) fn into_archive_parts(
+        self,
+    ) -> (
+        Vec<u8>,
+        BTreeMap<RawObjectDigest, NonZeroUsize>,
+        AdmittedParticipantConformance<'a>,
+    ) {
+        (self.bytes, self.originals, self.result)
     }
 }
 
