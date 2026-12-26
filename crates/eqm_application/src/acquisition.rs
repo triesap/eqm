@@ -23,6 +23,7 @@ use eqm_runner::{
     invoke_adapter, persist_evidence_result_cancellable, prepare_container_execution,
     read_test_result_for,
 };
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
@@ -460,6 +461,7 @@ impl AcquisitionRequest {
 pub struct LocalPlanApproval {
     request: AcquisitionRequest,
     host: LocalHostPolicy,
+    reviewed_native_inputs: BTreeMap<String, Sha256Digest>,
 }
 
 impl LocalPlanApproval {
@@ -469,7 +471,27 @@ impl LocalPlanApproval {
         Self {
             request,
             host: host.clone(),
+            reviewed_native_inputs: BTreeMap::new(),
         }
+    }
+
+    /// Attaches the operator's reviewed input boundary for an exact selection
+    /// and executable in this approved plan and host policy. The operator must
+    /// establish that its test inputs are confined to tracked repository files
+    /// and that the program uses the generated work area only to write results.
+    #[must_use]
+    pub fn with_reviewed_repository_inputs(
+        mut self,
+        selection: &str,
+        program: Sha256Digest,
+    ) -> Self {
+        self.reviewed_native_inputs
+            .insert(selection.to_owned(), program);
+        self
+    }
+
+    fn permits_shared_native_input(&self, selection: &str, program: Sha256Digest) -> bool {
+        self.reviewed_native_inputs.get(selection) == Some(&program)
     }
 
     /// Exact plan identity contained in the independent execution grant.

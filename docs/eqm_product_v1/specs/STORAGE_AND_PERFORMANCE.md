@@ -66,6 +66,22 @@ Build reverse dependencies from source components and shared KMP source sets to 
 
 Batch tests by compatible runner/target/device/selection. Multiple requirements may reference one execution without counting it as independent evidence repeatedly. Bounded scheduling must respect device exclusivity, resources, cancellation and stable result ordering. Do not start a Gradle/Xcode process for every requirement or a native call for every displayed cell.
 
+A native test runner may set the normative extension
+`extensions."dev.equivalencematrix.shared_native_test" = true` when its
+declared target and selector identify the complete selection and device
+context, and staging paths affect only result transport. The operator's
+separate plan approval must record a reviewed input boundary for each exact
+selection and executable to be shared. That review establishes that the test
+uses tracked repository inputs and uses generated storage solely for output.
+The plan can group adjacent requests for the same runner, target, and exact
+selector when their obligation scopes are disjoint. The plan identity binds
+the grouping. Sharing also requires the same bounded observation of tracked
+regular input bytes before and after execution and before reuse. Changed or
+unavailable input observations, outside or untracked inputs, secrets, and
+staging-dependent working directories retain separate executions. Each
+selected specification keeps its expected case list, attempts, publication,
+and terminal record.
+
 ## Measurement
 
 Measure cold preparation including canonicalization, derivation, evidence lookup, verification, full evaluation, serialization, storage contention/recovery and optional native overhead, plus warm/delta paths. Use realistic histories, profile combinations, cross-target scenarios, large matrices and host distributions. Record sample methodology, percentiles and peak memory on declared hardware. The baseline benchmark constants are not measured achievements from this conversation.

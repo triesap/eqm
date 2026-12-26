@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S186",
+ "next_step": "S187",
  "implementation": "in_progress",
- "local_verification": "S185 acceptance is conditional on exact-tree macOS arm64 decision reuse boundary and release lifecycle controls, owning and standard receipts, compatibility checks, and independent source and evidence review.",
+ "local_verification": "S186 acceptance is conditional on exact-tree macOS arm64 native batching, runner and application, public compatibility, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3277,7 +3277,7 @@
   {
    "id": "S185",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "fd894ad1c27f4f52d2628adaf2c56a69d1c4d975",
    "report": "implementation/reports/S185.md",
    "verification": ["ordinary release phase decision reuse is scoped to successful eligibility for the exact immutable archive, current decision, authority, and exposure", "reuse requires the captured evaluation instant and inclusive approved archive age; changed campaign, verifier, trust or stored original identity yields a cold path", "waiver-bearing and authorizing flows always re-evaluate approval provenance", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3285,11 +3285,12 @@
   },
   {
    "id": "S186",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S186.md",
+   "verification": ["the native plan binds runner opt-in, separate operator input approval and the sharing partition for compatible test selectors on an exact target", "shared executions preserve normalized attempts, logical publication and journal coverage, and disallow overlapping obligation credit", "the native fixture compares equivalent batched and unbatched outcomes and separates unapproved input scopes, other targets, overlapping scopes and changed tracked bytes", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S187",
@@ -3958,10 +3959,10 @@
    "first_step": "S179",
    "last_step": "S190",
    "status": "in_progress",
-   "completed_steps": 7,
+   "completed_steps": 8,
    "total_steps": 12,
-   "accepted_steps": 7,
-   "next_step": "S186"
+   "accepted_steps": 8,
+   "next_step": "S187"
   },
   {
    "id": "EQM-P14",
@@ -5302,7 +5303,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S186",
+ "first_unfinished_original_step": "S187",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

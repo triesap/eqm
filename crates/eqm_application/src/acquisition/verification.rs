@@ -13,13 +13,15 @@ use crate::host_execution::{HostExecutionError, HostSecretProvider, LocalHostPol
 use crate::session::{PreparedSession, SessionRequest};
 use crate::source::{
     DevelopmentPathChanges, DevelopmentSource, inspect_development_source,
-    prepare_development_commit_baseline, read_development_affected_changes,
+    native_batch_input_identity, prepare_development_commit_baseline,
+    read_development_affected_changes,
 };
 use crate::{PolicySelectionRequest, PreparedObligations};
 use eqm_domain::{
     AttemptAggregate, Binding, CampaignId, Diagnostic, DiagnosticCode, EvidenceKind,
-    EvidenceSpecification, Facet, FullRequirementId, PlanId, RunId, Severity, Sha256Digest,
-    SourceCommit, TargetId, TrustLevel,
+    EvidenceSelector, EvidenceSpecification, ExtensionValue, Facet, FullRequirementId, PlanId,
+    RunId, Severity, Sha256Digest, SourceCommit, TargetId, TrustLevel, UnitId, UtcInstant,
+    WorkingDirectoryTemplate,
 };
 use eqm_engine::{ObligationDerivation, ScopeSubject, UnresolvedReason};
 use eqm_manifest::confined::ConfinedFile;
@@ -66,6 +68,7 @@ pub struct PreparedVerificationPlan<'a> {
     session: &'a PreparedSession,
     scope: PreparedObligations<'a>,
     selected: Vec<SelectedInvocation<'a>>,
+    shared_with_previous: Vec<bool>,
     profiles: Vec<ProfileValueDto>,
     approval_workspace: Sha256Digest,
     context_digest: Sha256Digest,
@@ -279,16 +282,78 @@ fn prepare_verification_selection<'a>(
     } else {
         context_digest
     };
+    let shared_with_previous = plan_shared_executions(session, &selected);
+    let context_digest = if shared_with_previous.iter().any(|shared| *shared) {
+        Sha256Digest::hash_content(&serde_json::to_vec(&(
+            "eqm:shared-native-execution:v1",
+            context_digest.to_string(),
+            &shared_with_previous,
+        ))?)
+    } else {
+        context_digest
+    };
     Ok(PreparedVerificationPlan {
         session,
         scope,
         selected,
+        shared_with_previous,
         profiles,
         approval_workspace,
         context_digest,
         offline: options.offline,
         impact,
     })
+}
+
+fn plan_shared_executions(
+    session: &PreparedSession,
+    selected: &[SelectedInvocation<'_>],
+) -> Vec<bool> {
+    type Scope<'a> = (&'a UnitId, &'a FullRequirementId, Facet);
+    let mut previous: Option<SelectedInvocation<'_>> = None;
+    let mut scopes: BTreeSet<Scope<'_>> = BTreeSet::new();
+    selected
+        .iter()
+        .map(|&(binding, specification)| {
+            let admitted = specification.kind() == EvidenceKind::Test
+                && matches!(
+                    specification.selector(),
+                    Some(EvidenceSelector::Test { .. })
+                )
+                && selected_runner(session, specification).is_ok_and(|runner| {
+                    runner.cwd() != &WorkingDirectoryTemplate::ResultPath
+                        && runner.secrets().is_empty()
+                        && runner.extensions().values().iter().any(|(name, value)| {
+                            name.as_str() == "dev.equivalencematrix.shared_native_test"
+                                && value == &ExtensionValue::Boolean(true)
+                        })
+                });
+            let specification_scopes =
+                specification.requirements().iter().flat_map(|requirement| {
+                    specification
+                        .facets()
+                        .iter()
+                        .map(move |facet| (binding.unit(), requirement, *facet))
+                });
+            let shared = admitted
+                && previous.is_some_and(|(prior_binding, prior)| {
+                    prior_binding.target() == binding.target()
+                        && prior.runner() == specification.runner()
+                        && prior.selector() == specification.selector()
+                })
+                && specification_scopes
+                    .clone()
+                    .all(|scope| !scopes.contains(&scope));
+            if !shared {
+                scopes.clear();
+            }
+            if admitted {
+                scopes.extend(specification_scopes);
+            }
+            previous = admitted.then_some((binding, specification));
+            shared
+        })
+        .collect()
 }
 
 impl PreparedVerificationPlan<'_> {
@@ -655,9 +720,12 @@ pub fn execute_verification_plan(
     let mut publications = Vec::new();
     let mut entered = BTreeSet::new();
     let mut result_budget = AcquisitionResultBudget::default();
+    let mut previous_result: Option<CapturedNativeResult> = None;
     let batch_result = (|| -> Result<(), Box<dyn Error>> {
-        for ((binding, specification, definition, target, approved_program, _), secrets) in
-            admitted.into_iter().zip(batch_secrets)
+        for (
+            position,
+            ((binding, specification, definition, target, approved_program, _), secrets),
+        ) in admitted.into_iter().zip(batch_secrets).enumerate()
         {
             if cancellation.is_cancelled() {
                 break;
@@ -704,12 +772,6 @@ pub fn execute_verification_plan(
                     terminal = AcquisitionTerminal::Cancelled;
                     return Ok(None);
                 }
-                let mut result_file =
-                    stage_result(&host.workspace, &approved.result_path, !secrets.is_empty())?;
-                let selector = specification.selector().ok_or("executable selector")?;
-                let selector_json = serde_json::to_string(&EvidenceSelectorDto::from(selector))?;
-                let bindings =
-                    InvocationBindings::new(target_root, &selector_json, result_file.path())?;
                 let context = LocalExecutionContext {
                     workspace_root: session.repository_root().to_path_buf(),
                     trusted_path: host.trusted_path.clone().unwrap_or_default(),
@@ -717,76 +779,130 @@ pub fn execute_verification_plan(
                     cancellation: cancellation.clone(),
                 };
                 let redaction = OutputRedaction::new(&context.secrets);
-                let normalized = (|| -> Result<_, Box<dyn Error>> {
-                    let report = dispatch_acquisition(
-                        &resolved,
-                        &bindings,
-                        AcquisitionBackend::Local {
-                            context: &context,
-                            locked_program: None,
-                        },
+                let shared = prepared.shared_with_previous[position];
+                let has_follower = prepared.shared_with_previous.get(position + 1) == Some(&true);
+                let native_inputs = ((shared || has_follower)
+                    && approval.permits_shared_native_input(&selection, approved_program))
+                .then(|| {
+                    native_batch_input_identity(
+                        &host.workspace,
+                        &host.development_git,
+                        before.source_commit(),
+                    )
+                })
+                .flatten();
+                let reuse = shared
+                    && context.secrets.is_empty()
+                    && native_inputs.is_some()
+                    && previous_result.as_ref().is_some_and(|captured| {
+                        captured.native_inputs == native_inputs
+                            && captured.provenance == before
+                            && captured.runner == resolved.digest()
+                    });
+                if !reuse {
+                    let mut result_file = stage_result(
+                        &host.workspace,
+                        &approved.result_path,
+                        !context.secrets.is_empty(),
                     )?;
-                    match report.outcome {
-                        eqm_runner::ExecutionOutcome::Succeeded => {}
-                        eqm_runner::ExecutionOutcome::Cancelled => {
+                    let selector = specification.selector().ok_or("executable selector")?;
+                    let selector_json =
+                        serde_json::to_string(&EvidenceSelectorDto::from(selector))?;
+                    let bindings =
+                        InvocationBindings::new(target_root, &selector_json, result_file.path())?;
+                    let normalized = (|| -> Result<_, Box<dyn Error>> {
+                        let report = dispatch_acquisition(
+                            &resolved,
+                            &bindings,
+                            AcquisitionBackend::Local {
+                                context: &context,
+                                locked_program: None,
+                            },
+                        )?;
+                        match report.outcome {
+                            eqm_runner::ExecutionOutcome::Succeeded => {}
+                            eqm_runner::ExecutionOutcome::Cancelled => {
+                                terminal = AcquisitionTerminal::Cancelled;
+                                return Ok(None);
+                            }
+                            outcome => {
+                                terminal = match outcome {
+                                    eqm_runner::ExecutionOutcome::TimedOut => {
+                                        AcquisitionTerminal::TimedOut
+                                    }
+                                    eqm_runner::ExecutionOutcome::OutputLimitExceeded => {
+                                        AcquisitionTerminal::OutputLimitExceeded
+                                    }
+                                    _ => AcquisitionTerminal::Failed,
+                                };
+                                return Err(VerificationWorkerError {
+                                    runner: runner_id.clone(),
+                                    outcome,
+                                }
+                                .into());
+                            }
+                        }
+                        if cancellation.is_cancelled() {
                             terminal = AcquisitionTerminal::Cancelled;
                             return Ok(None);
                         }
-                        outcome => {
-                            terminal = match outcome {
-                                eqm_runner::ExecutionOutcome::TimedOut => {
-                                    AcquisitionTerminal::TimedOut
-                                }
-                                eqm_runner::ExecutionOutcome::OutputLimitExceeded => {
-                                    AcquisitionTerminal::OutputLimitExceeded
-                                }
-                                _ => AcquisitionTerminal::Failed,
-                            };
-                            return Err(VerificationWorkerError {
-                                runner: runner_id.clone(),
-                                outcome,
-                            }
-                            .into());
+                        let captured = result_file.read(selector, &mut result_budget);
+                        if cancellation.is_cancelled() {
+                            terminal = AcquisitionTerminal::Cancelled;
+                            return Ok(None);
                         }
-                    }
+                        if let Err(error) = &captured {
+                            terminal = if matches!(
+                                error.downcast_ref::<TestResultReadError>(),
+                                Some(
+                                    TestResultReadError::TooLarge
+                                        | TestResultReadError::AttachmentLimit
+                                )
+                            ) {
+                                AcquisitionTerminal::OutputLimitExceeded
+                            } else {
+                                AcquisitionTerminal::InvalidResult
+                            };
+                        }
+                        captured
+                            .map(Some)
+                            .map_err(|error| redaction.result_error(error))
+                    })();
+                    result_file.clear_sensitive_contents()?;
+                    let Some(normalized) = normalized? else {
+                        return Ok(None);
+                    };
                     if cancellation.is_cancelled() {
                         terminal = AcquisitionTerminal::Cancelled;
                         return Ok(None);
                     }
-                    let captured = result_file.read(selector, &mut result_budget);
-                    if cancellation.is_cancelled() {
-                        terminal = AcquisitionTerminal::Cancelled;
-                        return Ok(None);
-                    }
-                    if let Err(error) = &captured {
-                        terminal = if matches!(
-                            error.downcast_ref::<TestResultReadError>(),
-                            Some(
-                                TestResultReadError::TooLarge
-                                    | TestResultReadError::AttachmentLimit
-                            )
-                        ) {
-                            AcquisitionTerminal::OutputLimitExceeded
-                        } else {
-                            AcquisitionTerminal::InvalidResult
-                        };
-                    }
-                    captured
-                        .map(Some)
-                        .map_err(|error| redaction.result_error(error))
-                })();
-                result_file.clear_sensitive_contents()?;
-                let Some(normalized) = normalized? else {
-                    return Ok(None);
-                };
+                    let provenance = before.confirm(&inspect_development_source(
+                        &host.workspace,
+                        &host.development_git,
+                    )?)?;
+                    let native_inputs = native_inputs.filter(|identity| {
+                        has_follower
+                            && native_batch_input_identity(
+                                &host.workspace,
+                                &host.development_git,
+                                provenance.source_commit(),
+                            ) == Some(*identity)
+                    });
+                    previous_result = Some(CapturedNativeResult {
+                        normalized,
+                        provenance,
+                        observed_at: crate::host_evaluation_second()?,
+                        runner: resolved.digest(),
+                        native_inputs,
+                    });
+                }
                 if cancellation.is_cancelled() {
                     terminal = AcquisitionTerminal::Cancelled;
                     return Ok(None);
                 }
-                let provenance = before.confirm(&inspect_development_source(
-                    &host.workspace,
-                    &host.development_git,
-                )?)?;
+                let captured = previous_result
+                    .as_ref()
+                    .ok_or(AcquisitionError::Unauthorized)?;
                 let minimum = specification
                     .minimum_count()
                     .unwrap_or(eqm_domain::PositiveCount::ONE);
@@ -802,16 +918,9 @@ pub fn execute_verification_plan(
                         )
                         && obligation.strength.minimum_trust > TrustLevel::UntrustedLocal
                 });
-                let aggregate = normalized.execution().aggregate(minimum);
-                let evidence = evidence_value(
-                    session,
-                    binding,
-                    specification,
-                    resolved.digest(),
-                    selected_profiles,
-                    &normalized,
-                    &provenance,
-                )?;
+                let aggregate = captured.normalized.execution().aggregate(minimum);
+                let evidence =
+                    evidence_value(session, binding, specification, selected_profiles, captured)?;
                 redaction.check_evidence(&evidence["payload"], &evidence["attachments"])?;
                 let bytes = serde_json::to_vec(&evidence)?;
                 let digest = evidence["result_digest"]
@@ -836,6 +945,9 @@ pub fn execute_verification_plan(
                     insufficient_trust,
                 }))
             })();
+            if prepared.shared_with_previous.get(position + 1) != Some(&true) {
+                previous_result = None;
+            }
             if let Err(cause) = record_acquisition_event(
                 session.repository_root(),
                 &key,
@@ -1043,15 +1155,23 @@ fn charge_preview_bytes(
     Ok(())
 }
 
+struct CapturedNativeResult {
+    normalized: NormalizedTestResult,
+    provenance: DevelopmentSource,
+    observed_at: UtcInstant,
+    runner: Sha256Digest,
+    native_inputs: Option<Sha256Digest>,
+}
+
 fn evidence_value(
     session: &PreparedSession,
     binding: &eqm_domain::Binding,
     specification: &eqm_domain::EvidenceSpecification,
-    runner_digest: Sha256Digest,
     profiles: &[ProfileValueDto],
-    normalized: &eqm_runner::NormalizedTestResult,
-    provenance: &DevelopmentSource,
+    captured: &CapturedNativeResult,
 ) -> Result<Value, Box<dyn Error>> {
+    let normalized = &captured.normalized;
+    let provenance = &captured.provenance;
     let repository = provenance.repository().as_str().to_owned();
     let source_commit = provenance.source_commit().as_str().to_owned();
     let coordinate = format!("{}:{}", binding.id(), specification.id());
@@ -1099,7 +1219,7 @@ fn evidence_value(
         contract_digest: session.workspace_digest().to_string(),
         binding_digest: coordinate_digest.to_string(),
         policy_digest: session.workspace_digest().to_string(),
-        runner_digest: Some(runner_digest.to_string()),
+        runner_digest: Some(captured.runner.to_string()),
         adapter_digest: None,
         runtime_facts_digest: None,
         release_record_digest: None,
@@ -1111,7 +1231,7 @@ fn evidence_value(
         }
         .to_owned(),
         claimed_trust: "untrusted_local".to_owned(),
-        observed_at: crate::host_evaluation_second()?.to_string(),
+        observed_at: captured.observed_at.to_string(),
         payload,
         attachments: normalized
             .attachments()

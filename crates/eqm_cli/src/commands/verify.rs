@@ -2674,6 +2674,166 @@ JSON
     }
 
     #[cfg(unix)]
+    #[test]
+    fn opted_in_native_tests_share_only_compatible_disjoint_work() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/android-ios");
+        let mut unbatched = None;
+        for (opt_in, approved_boundary, overlapping, edits_source, expected_starts) in [
+            (false, true, false, false, 3),
+            (true, false, false, false, 3),
+            (true, true, false, false, 2),
+            (true, true, true, false, 3),
+            (true, true, false, true, 3),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            for name in ["eqm.toml", "eqm.lock", ".gitignore"] {
+                fs::copy(source.join(name), root.join(name))?;
+            }
+            copy_tree(&source.join("eqm"), &root.join("eqm"))?;
+            for target in ["apps/android", "apps/ios"] {
+                fs::create_dir_all(root.join(target))?;
+            }
+
+            let surface = root.join("eqm/contracts/auth.signup.identifier.toml");
+            let authored = fs::read_to_string(&surface)?;
+            fs::write(
+                &surface,
+                format!(
+                    "{authored}\n[[requirements]]\nid = \"confirmation_visible\"\nlevel = \"required\"\nscope = \"each_target\"\nstatement = \"Confirmation is shown.\"\nfacets = [\"behavior\"]\n"
+                ),
+            )?;
+            let participation = fs::read_to_string(
+                root.join("eqm/contracts/participation.signup.identifier.toml"),
+            )?;
+            fs::write(
+                root.join("eqm/contracts/participation.signup.confirmation.toml"),
+                participation
+                    .replace(
+                        "participation.signup.identifier",
+                        "participation.signup.confirmation",
+                    )
+                    .replace("#email_default", "#confirmation_visible"),
+            )?;
+            let android = root.join("eqm/bindings/android.auth_signup.toml");
+            let original = fs::read_to_string(&android)?;
+            let (_, evidence) = original
+                .split_once("[[evidence]]")
+                .ok_or("fixture evidence")?;
+            let additional = evidence
+                .replace("identifier_behavior", "other_behavior")
+                .replace("#email_default", "#confirmation_visible");
+            let duplicate =
+                overlapping.then(|| evidence.replace("identifier_behavior", "repeat_behavior"));
+            let mut authored = format!("{original}\n[[evidence]]{additional}");
+            if let Some(duplicate) = duplicate {
+                authored.push_str(&format!("\n[[evidence]]{duplicate}"));
+            }
+            fs::write(&android, authored)?;
+            let ios = root.join("eqm/bindings/ios.auth_signup.toml");
+            fs::write(
+                ios,
+                original
+                    .replace("binding.android.", "binding.ios.")
+                    .replace("target = \"android\"", "target = \"ios\"")
+                    .replace("apps/android/", "apps/ios/"),
+            )?;
+            if opt_in {
+                let runner = root.join("eqm/runners/runner.android.toml");
+                let definition = fs::read_to_string(&runner)?;
+                fs::write(
+                    runner,
+                    format!(
+                        "{definition}\n[extensions]\n\"dev.equivalencematrix.shared_native_test\" = true\n"
+                    ),
+                )?;
+            }
+
+            let script = root.join("apps/android/gradlew");
+            let program = b"#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> ../../.eqm/shared-fixture-starts || exit 1\n/bin/cat ../../fixture-result.json > \"$5\" || exit 1\nif [ -f ../../fixture-next-result.json ]; then\n  /bin/cp ../../fixture-next-result.json ../../fixture-result.json || exit 1\nfi\n";
+            fs::write(&script, program)?;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+            let result = r#"{"schema":"https://raw.githubusercontent.com/triesap/eqm/master/schemas/v1/protocol/test-result.schema.json","selector":{"kind":"test","framework":"junit","test_id":"signupIdentifierDefaultsToEmail","suite":null},"attempts":[{"number":1,"outcome":"passed","started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","message":null}],"counts":{"selected":1,"passed":1,"failed":0,"skipped":0,"filtered":0,"quarantined":0},"started_at":"2026-08-07T12:00:00Z","finished_at":"2026-08-07T12:00:01Z","attachments":[]}"#;
+            fs::write(root.join("fixture-result.json"), result)?;
+            if edits_source {
+                fs::write(
+                    root.join("fixture-next-result.json"),
+                    result.replace("\"message\":null", "\"message\":\"updated tracked input\""),
+                )?;
+            }
+            initialize_fixture_git(root)?;
+            let head = fixture_git_head(root)?;
+            let mut host = fixture_host(
+                root,
+                "apps/android",
+                "runner.android",
+                "apps/android/gradlew",
+                program,
+            )?;
+            host.targets.insert(eqm_domain::RepoPath::new("apps/ios")?);
+            let args = ["verify", "--format", "json", "--no-progress"];
+            let mut approval = fixture_approval(args, root, &host)?;
+            if approved_boundary {
+                let worker = Sha256Digest::hash_content(program);
+                for selection in [
+                    "binding.android.auth_signup:identifier_behavior",
+                    "binding.android.auth_signup:other_behavior",
+                    "binding.ios.auth_signup:identifier_behavior",
+                ] {
+                    approval = approval.with_reviewed_repository_inputs(selection, worker);
+                }
+                if overlapping {
+                    approval = approval.with_reviewed_repository_inputs(
+                        "binding.android.auth_signup:repeat_behavior",
+                        worker,
+                    );
+                }
+            }
+            let ParseOutcome::Run(parsed) = parse(args)? else {
+                return Err("unexpected help".into());
+            };
+            let execution = execute_with_host(parsed, root, Some(&host), Some(&approval), None)?;
+            let report = &execution.payload.json["result"];
+            let starts = fs::read_to_string(root.join(".eqm/shared-fixture-starts"))?;
+            assert_eq!(starts.lines().count(), expected_starts);
+            assert_eq!(fixture_git_head(root)?, head);
+            assert_eq!(
+                starts
+                    .lines()
+                    .filter(|line| line.ends_with("apps/ios"))
+                    .count(),
+                1
+            );
+            let mut evidence_count = 0;
+            let mut after_edit = 0;
+            for result in fs::read_dir(root.join(".eqm/results"))? {
+                let evidence: serde_json::Value =
+                    serde_json::from_slice(&fs::read(result?.path())?)?;
+                assert_eq!(evidence["payload"]["execution"]["counts"]["selected"], 1);
+                assert_eq!(evidence["payload"]["execution"]["attempts"][0]["number"], 1);
+                if evidence["payload"]["execution"]["attempts"][0]["message"]
+                    == "updated tracked input"
+                {
+                    after_edit += 1;
+                }
+                evidence_count += 1;
+            }
+            assert_eq!(evidence_count, if overlapping { 4 } else { 3 });
+            assert_eq!(after_edit, if edits_source { 2 } else { 0 });
+            if !opt_in {
+                unbatched = Some((report["acquisition"].clone(), report["conformance"].clone()));
+            } else if !overlapping {
+                let (acquisition, conformance) = unbatched.as_ref().ok_or("unbatched evidence")?;
+                assert_eq!(&report["acquisition"], acquisition);
+                assert_eq!(&report["conformance"], conformance);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn copy_tree(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
         fs::create_dir_all(destination)?;
         for entry in fs::read_dir(source)? {

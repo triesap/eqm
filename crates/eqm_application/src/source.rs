@@ -567,6 +567,81 @@ pub fn inspect_development_source(
     })
 }
 
+/// Captures the exact bounded tracked input bytes for a shareable native run.
+/// Roots with external, unresolved or untracked inputs remain unshared.
+pub(crate) fn native_batch_input_identity(
+    root: &Path,
+    git: &Path,
+    commit: &SourceCommit,
+) -> Option<Sha256Digest> {
+    use eqm_manifest::confined::{ConfinedFile, MAX_INGRESS_BATCH_BYTES, MAX_INGRESS_ENTRIES};
+
+    validate_development_git(git).ok()?;
+    let indexed = || {
+        development_git(
+            git,
+            root,
+            &["--no-replace-objects", "ls-files", "--stage", "-z"],
+            eqm_protocol::MAX_REPORT_JSON_BYTES,
+        )
+        .ok()
+    };
+    let untracked = || {
+        development_git(
+            git,
+            root,
+            &[
+                "--no-replace-objects",
+                "ls-files",
+                "--others",
+                "--exclude=/.eqm",
+                "-z",
+            ],
+            eqm_protocol::MAX_REPORT_JSON_BYTES,
+        )
+        .ok()
+    };
+    let no_untracked = || {
+        untracked().is_some_and(|names| {
+            development_path_fields(&names)
+                .is_ok_and(|mut fields| fields.all(is_reserved_output_path))
+        })
+    };
+    if !no_untracked() {
+        return None;
+    }
+    let index = indexed()?;
+    let mut fingerprint = b"eqm:local-native-inputs:v1\0".to_vec();
+    fingerprint.extend_from_slice(commit.as_str().as_bytes());
+    fingerprint.extend_from_slice(Sha256Digest::hash_content(&index).as_bytes());
+    let mut remaining = MAX_INGRESS_BATCH_BYTES;
+    for (number, entry) in development_path_fields(&index).ok()?.enumerate() {
+        if number >= MAX_INGRESS_ENTRIES {
+            return None;
+        }
+        let (attributes, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
+        if !(attributes.starts_with("100644 ") || attributes.starts_with("100755 "))
+            || !attributes.ends_with(" 0")
+        {
+            return None;
+        }
+        let path = RepoPath::new(path).ok()?;
+        let file = ConfinedFile::open(root, Path::new(path.as_str())).ok()?;
+        for field in file.posix_identity().ok()? {
+            fingerprint.extend_from_slice(&field.to_be_bytes());
+        }
+        let bytes = file
+            .read(eqm_domain::MAX_RAW_EVIDENCE_BYTES, &mut remaining)
+            .ok()?;
+        fingerprint.extend_from_slice(Sha256Digest::hash_content(&bytes).as_bytes());
+    }
+    let (_, after) = inspect_development_identity(root, git).ok()?;
+    if &after != commit || indexed()? != index || !no_untracked() {
+        return None;
+    }
+    Some(Sha256Digest::hash_content(&fingerprint))
+}
+
 /// Reads the local origin and HEAD through bounded, read-only Git plumbing.
 pub fn inspect_development_identity(
     root: &Path,
