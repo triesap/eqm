@@ -3,6 +3,8 @@
 DEV-035, DEV-036 and DEV-037 in [COMMIT_SEQUENCE.md](COMMIT_SEQUENCE.md) govern the active implementation sequence.
 The [progress ledger](progress.json) and its linked reports record the current
 acceptance frontier and next step.
+The [S190 qualification](reports/S190.md) records the macOS arm64 benchmark
+workloads, measured regression budgets, and EQM-P13 acceptance requirements.
 Implementation, tests, planning and green local commits continue through all
 eligible S211 work. Every step requires an independent review that its
 implementer cannot supply.

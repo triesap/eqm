@@ -86,4 +86,20 @@ and terminal record.
 
 Measure cold preparation including canonicalization, derivation, evidence lookup, verification, full evaluation, serialization, storage contention/recovery and optional native overhead, plus warm/delta paths. Use realistic histories, profile combinations, cross-target scenarios, large matrices and host distributions. Record sample methodology, percentiles and peak memory on declared hardware. The baseline benchmark constants are not measured achievements from this conversation.
 
+The local benchmark uses a 10,000-unit scale fixture and separate populated
+conformance and deployed fixtures. Each populated run reports seven samples
+per stage and nearest-rank percentiles in microseconds. With seven samples,
+the 95th percentile is the maximum. The parent samples the scale worker's
+resident memory rather than estimating it from allocations. Storage samples
+sum regular-file logical lengths under the populated fixture's `.eqm` after
+each campaign and after journal activity, including existing SQLite sidecars.
+They describe the generated fixture's footprint at those observation points.
+
+The journal measurement includes refusal while a writer holds the native
+index ownership lock, a complete set of started and skipped run records, and
+the first full capture after writer release. The recovered capture must match
+the uncontended canonical capture. See [S190](../implementation/reports/S190.md)
+for the declared workstation, workload and measured distributions. Q07 governs
+the operator's representative volumes and operational performance budgets.
+
 Keep a simple reference evaluation path. Property/differential tests compare optimized semantics to the reference for identical frozen inputs. Do not create a second independently evolving policy engine in the benchmark. Optimize bottlenecks only after correctness, with evidence of benefit and no relaxed validation.

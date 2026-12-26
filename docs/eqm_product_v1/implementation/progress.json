@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S190",
+ "next_step": "S191",
  "implementation": "in_progress",
- "local_verification": "S189 acceptance is conditional on exact-tree macOS arm64 reference, cache, batching and conservative impact differential receipts, owning and standard receipts, compatibility checks, and independent source and evidence review.",
+ "local_verification": "S190 and EQM-P13 acceptance are conditional on exact-tree macOS arm64 measured local budgets, owning and standard receipts, compatibility and security checks, and independent source and cycle-exit evidence review. Operator Q07 inputs retain their separate gates.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3313,7 +3313,7 @@
   {
    "id": "S189",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "916e1b2a4e6cccf9a5b9afb7b596f102b9a9eca1",
    "report": "implementation/reports/S189.md",
    "verification": ["bounded seeded duplicate and reorder vectors compare obligations, reasons, trust checks, campaign histories and complete participant outcomes with the existing reference", "warm graph, selection and scope identities equal cold canonical obligation identities across changed dependencies and exact profile selections", "conservative impact fallbacks preserve the full frozen case and byte-identical decisions; batched and standalone logical evidence match for approved unchanged inputs", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3321,11 +3321,12 @@
   },
   {
    "id": "S190",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S190.md",
+   "verification": ["measured scale and populated conformance and verified deployment on the declared workstation with latency distributions and scale-worker RSS growth", "measured logical store growth, typed refusal under writer ownership, native journal cost, and byte-stable recovery", "the Q07 local regression budgets are based on measured fixtures and checked on the declared hardware configuration", "acceptance requires exact native benchmark, owning, full workspace and standard receipts, compatibility and security checks, and independent source and cycle-exit evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S191",
@@ -3961,11 +3962,10 @@
    "id": "EQM-P13",
    "first_step": "S179",
    "last_step": "S190",
-   "status": "in_progress",
-   "completed_steps": 11,
+   "status": "complete",
+   "completed_steps": 12,
    "total_steps": 12,
-   "accepted_steps": 11,
-   "next_step": "S190"
+   "accepted_steps": 12
   },
   {
    "id": "EQM-P14",
@@ -5311,7 +5311,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S190",
+ "first_unfinished_original_step": "S191",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

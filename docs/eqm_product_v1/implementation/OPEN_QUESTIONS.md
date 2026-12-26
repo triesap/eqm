@@ -109,6 +109,13 @@ limits and [S164](reports/S164.md) exercises the held snapshot, explicit
 refresh, and local audit. Operator retention and representative performance
 inputs remain subject to this decision.
 
+**Local performance evidence:** [S190](reports/S190.md) records the declared
+synthetic scale, populated, contention and deployed workloads and their
+measured macOS arm64 regression budgets. These fixture ceilings are checked
+by `cargo xtask benchmark` on the declared workstation configuration.
+Operator resource ceilings, production load shapes and SLOs, and retention,
+privacy, access and encryption policies remain configuration inputs.
+
 ## Q08 — Execution isolation and secrets
 
 **Kind:** Security/operator decision. **Status:** configuration_required.

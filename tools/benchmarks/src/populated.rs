@@ -11,7 +11,7 @@ use eqm_application::query::{prepare_development_decision, prepare_development_s
 use eqm_application::session::{PreparedSession, SessionRequest, prepare};
 use eqm_application::{PolicySelectionRequest, ProfileSelection, host_evaluation_second};
 use eqm_domain::{
-    AttemptAggregate, DurationMillis, EnvironmentName, PositiveCount, RepoPath, Revision,
+    AttemptAggregate, DurationMillis, EnvironmentName, PlanId, PositiveCount, RepoPath, Revision,
     RunnerBackend, RunnerId, Sha256Digest, TargetId, TrustLevel, UnitId,
 };
 use eqm_engine::{
@@ -34,6 +34,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+
+mod storage_load;
+use storage_load::{contended_capture, store_bytes};
 
 const TARGETS: [&str; 3] = ["android", "ios", "web"];
 const REGIONS: [&str; 2] = ["us", "eu"];
@@ -72,7 +75,7 @@ pub(super) fn measure() -> Result<Value, Box<dyn Error>> {
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     let acquisition_started = Instant::now();
-    let originals = seed_histories(&initial, &request, root, &selections)?;
+    let histories = seed_histories(&initial, &request, root, &selections)?;
     let acquisition_ms = duration_millis(acquisition_started.elapsed())?;
 
     let sampled = SessionRequest::new(None, host_evaluation_second()?);
@@ -89,19 +92,54 @@ pub(super) fn measure() -> Result<Value, Box<dyn Error>> {
             timings.entry(stage).or_default().push(elapsed);
         }
     }
+    let mut contention = Vec::new();
+    for iteration in 0..SAMPLES {
+        contention.push(contended_capture(
+            &workspace,
+            &selections,
+            &runtime,
+            &histories.selection,
+            &reference.identity,
+            iteration,
+        )?);
+    }
+    let contended_store = store_bytes(root)?;
+    if histories
+        .store_bytes
+        .last()
+        .is_none_or(|seeded| contended_store <= *seeded)
+    {
+        return Err("synthetic journal did not grow the populated store".into());
+    }
     Ok(json!({
         "targets": TARGETS,
         "regions": REGIONS,
         "invocations_per_campaign": INVOCATIONS,
         "campaigns": CAMPAIGNS,
-        "native_originals": originals,
+        "native_originals": histories.originals,
         "cold_prepare_us": cold_prepare_us,
         "canonical_us": canonical_us,
         "canonical_bytes": canonical.bytes().len(),
         "native_acquisition_ms": acquisition_ms,
         "samples_us": timings,
+        "campaign_store_bytes": histories.store_bytes,
+        "contended_store_bytes": contended_store,
+        "contention": contention,
         "semantic_checks": reference.identity,
     }))
+}
+
+struct ApprovedSelection {
+    plan: PlanId,
+    digest: Sha256Digest,
+    name: String,
+    cases: Vec<String>,
+}
+
+struct Histories {
+    originals: usize,
+    store_bytes: Vec<u64>,
+    selection: ApprovedSelection,
 }
 
 fn selection(region: &str) -> Result<PolicySelectionRequest, Box<dyn Error>> {
@@ -120,10 +158,12 @@ fn seed_histories(
     request: &SessionRequest,
     root: &Path,
     selections: &[PolicySelectionRequest],
-) -> Result<usize, Box<dyn Error>> {
+) -> Result<Histories, Box<dyn Error>> {
     let host = fixture_host(root)?;
     let cancellation = CancellationToken::default();
     let mut originals = BTreeSet::new();
+    let mut storage = vec![store_bytes(root)?];
+    let mut approved = None;
     for (index, selection) in selections.iter().enumerate() {
         let scope = VerificationScope {
             selection,
@@ -138,9 +178,21 @@ fn seed_histories(
         }
         let digest = preview
             .plan_digest
+            .as_deref()
             .ok_or("unapproved native fixture")?
             .parse()?;
         let approval = LocalPlanApproval::new(AcquisitionRequest::new(digest), &host);
+        if approved.is_none() {
+            let invocation = preview
+                .invocations
+                .first()
+                .ok_or("contention fixture selection")?;
+            approved = Some((
+                digest,
+                invocation.selection.clone(),
+                invocation.expected_cases.clone(),
+            ));
+        }
         for (outcome, expected) in [
             ("passed", AttemptAggregate::Satisfied),
             ("failed", AttemptAggregate::Failed),
@@ -172,6 +224,7 @@ fn seed_histories(
                 );
             }
             originals.extend(execution.publications.into_iter().map(|value| value.digest));
+            storage.push(store_bytes(root)?);
         }
     }
     if originals.len() != INVOCATIONS * CAMPAIGNS {
@@ -179,7 +232,36 @@ fn seed_histories(
             "populated fixture reused a physical original across distinct dispositions".into(),
         );
     }
-    Ok(originals.len())
+    if !storage.windows(2).all(|pair| pair[1] > pair[0]) {
+        return Err("the native fixture did not record storage growth for every campaign".into());
+    }
+    let (digest, name, cases) = approved.ok_or("approved fixture contention selection")?;
+    let captured = prepare_development_decision(workspace, &selections[0])?;
+    let expected_digest = digest.to_string();
+    let receipt = captured
+        .scope()
+        .universe()
+        .coordinates()
+        .iter()
+        .filter_map(|key| captured.explain(key).and_then(|entry| entry.observations))
+        .flat_map(BTreeMap::iter)
+        .map(|(entry, disposition)| entry.describe(*disposition))
+        .find(|entry| entry["plan_digest"] == expected_digest && entry["selection"] == name)
+        .ok_or("recorded plan for benchmark contention")?;
+    let plan = receipt["plan"]
+        .as_str()
+        .ok_or("fixture plan identity")?
+        .parse()?;
+    Ok(Histories {
+        originals: originals.len(),
+        store_bytes: storage,
+        selection: ApprovedSelection {
+            plan,
+            digest,
+            name,
+            cases,
+        },
+    })
 }
 
 fn fixture_host(root: &Path) -> Result<LocalHostPolicy, Box<dyn Error>> {
@@ -550,6 +632,23 @@ mod tests {
         let measured = measure()?;
         assert_eq!(measured["native_originals"], INVOCATIONS * CAMPAIGNS);
         assert_eq!(measured["semantic_checks"]["runtime_facts"], TARGETS.len());
+        assert_eq!(
+            measured["campaign_store_bytes"]
+                .as_array()
+                .ok_or("storage growth")?
+                .len(),
+            CAMPAIGNS + 1,
+        );
+        let contention = measured["contention"]
+            .as_array()
+            .ok_or("contention metrics")?;
+        assert_eq!(contention.len(), SAMPLES);
+        assert!(contention.iter().all(|sample| {
+            sample["journal_events"] == 24
+                && ["read_busy_us", "journal_us", "recovered_capture_us"]
+                    .iter()
+                    .all(|metric| sample[metric].as_u64().is_some_and(|duration| duration > 0))
+        }));
         assert_eq!(
             measured["semantic_checks"]["profiles"]
                 .as_array()

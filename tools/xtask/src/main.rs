@@ -856,7 +856,129 @@ fn benchmark() -> Result<()> {
         return Err(Error::message("duplicate deployed benchmark measurements"));
     }
     metrics["deployed"] = serde_json::from_str(report).map_err(Error::json)?;
+    record_benchmark_distributions(&mut metrics)?;
+    record_benchmark_budgets(&mut metrics)?;
     println!("{}", serde_json::to_string(&metrics).map_err(Error::json)?);
+    Ok(())
+}
+
+fn record_benchmark_distributions(metrics: &mut Value) -> Result<()> {
+    let populated = &metrics["populated"];
+    let stages = populated["samples_us"]
+        .as_object()
+        .filter(|stages| !stages.is_empty())
+        .ok_or_else(|| Error::message("missing populated benchmark stages"))?;
+    let contention = populated["contention"]
+        .as_array()
+        .ok_or_else(|| Error::message("missing benchmark contention samples"))?;
+    let mut distributions = serde_json::Map::new();
+    for (stage, samples) in stages {
+        distributions.insert(stage.clone(), latency_distribution(samples)?);
+    }
+    for stage in ["read_busy_us", "journal_us", "recovered_capture_us"] {
+        let samples = Value::Array(
+            contention
+                .iter()
+                .map(|sample| sample[stage].clone())
+                .collect(),
+        );
+        distributions.insert(
+            stage.trim_end_matches("_us").into(),
+            latency_distribution(&samples)?,
+        );
+    }
+    distributions.insert(
+        "deployed_verified_runtime".into(),
+        latency_distribution(&metrics["deployed"]["verified_runtime_samples_us"])?,
+    );
+    metrics["latency_distributions_us"] = Value::Object(distributions);
+    Ok(())
+}
+
+fn latency_distribution(samples: &Value) -> Result<Value> {
+    let mut samples = samples
+        .as_array()
+        .filter(|samples| !samples.is_empty())
+        .and_then(|samples| {
+            samples
+                .iter()
+                .map(Value::as_u64)
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| Error::message("missing or invalid benchmark latency samples"))?;
+    samples.sort_unstable();
+    let count = samples.len();
+    Ok(serde_json::json!({
+        "count": count,
+        "min": samples[0],
+        "median": samples[(count - 1) / 2],
+        "p95": samples[(count * 95).div_ceil(100) - 1],
+        "max": samples[count - 1],
+    }))
+}
+
+fn record_benchmark_budgets(metrics: &mut Value) -> Result<()> {
+    const QUALIFIED_MODEL: &str = "Mac16,8";
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    // These are Q07 regression budgets for the measured fixture and host.
+    // Production SLOs and operating limits remain operator inputs.
+    const BUDGETS: [(&str, u64); 10] = [
+        ("/cold_validate_ms", 7500),
+        ("/affected_ms", 5),
+        ("/actual_peak_bytes", 800 * MIB),
+        ("/latency_distributions_us/populated_context/max", 750),
+        ("/latency_distributions_us/complete_capture/max", 300_000),
+        ("/latency_distributions_us/read_busy/max", 3000),
+        ("/latency_distributions_us/journal/max", 250_000),
+        ("/latency_distributions_us/recovered_capture/max", 400_000),
+        (
+            "/latency_distributions_us/deployed_verified_runtime/max",
+            40_000,
+        ),
+        ("/populated/contended_store_bytes", 6 * MIB),
+    ];
+    let qualified = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let host = benchmark_output({
+            let mut sysctl = Command::new("sysctl");
+            sysctl.args(["-n", "hw.model", "hw.logicalcpu", "hw.memsize"]);
+            sysctl
+        })?;
+        let hardware = String::from_utf8_lossy(&host.stdout);
+        let mut fields = hardware.lines();
+        fields.next() == Some(QUALIFIED_MODEL)
+            && fields.next() == Some("12")
+            && fields.next().and_then(|bytes| bytes.parse::<u64>().ok()) == Some(24 * GIB)
+    } else {
+        false
+    };
+    if !qualified {
+        metrics["regression_budgets"] = serde_json::json!({"status": "host_not_qualified"});
+        return Ok(());
+    }
+    let mut checks = serde_json::Map::new();
+    for (metric, maximum) in BUDGETS {
+        let observed = metrics
+            .pointer(metric)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Error::message(format!("missing benchmark budget metric {metric}")))?;
+        if observed > maximum {
+            return Err(Error::message(format!(
+                "benchmark budget for {metric}: {observed} exceeds {maximum}"
+            )));
+        }
+        checks.insert(
+            metric.into(),
+            serde_json::json!({"observed": observed, "maximum": maximum}),
+        );
+    }
+    metrics["regression_budgets"] = serde_json::json!({
+        "status": "passed",
+        "model": QUALIFIED_MODEL,
+        "logical_cpus": 12,
+        "memory_bytes": 24 * GIB,
+        "checks": checks,
+    });
     Ok(())
 }
 

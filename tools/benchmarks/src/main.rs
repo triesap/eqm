@@ -17,10 +17,6 @@ const UNITS: usize = 10_000;
 const SURFACES: usize = UNITS - 2;
 const REQUIREMENTS: usize = 100_000;
 const SCALE_TRAVERSAL_ENTRIES: usize = UNITS + 16;
-const COLD_VALIDATE_LIMIT_MS: u64 = 10_000;
-const POPULATED_CONTEXT_LIMIT_US: u64 = 250_000;
-const AFFECTED_LIMIT_MS: u64 = 2_000;
-const PEAK_MEMORY_LIMIT_BYTES: u64 = 1_073_741_824;
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
@@ -77,25 +73,6 @@ fn supervise_worker() -> Result<(), Box<dyn Error>> {
         return Err("benchmark supervisor did not obtain an RSS sample".into());
     }
     metrics["actual_peak_bytes"] = json!(peak_rss_bytes);
-    require_below(&metrics, "cold_validate_ms", COLD_VALIDATE_LIMIT_MS)?;
-    let contexts = metrics["populated"]["samples_us"]["populated_context"]
-        .as_array()
-        .filter(|samples| !samples.is_empty())
-        .ok_or("missing populated context samples")?;
-    if contexts.iter().any(|sample| {
-        sample
-            .as_u64()
-            .is_none_or(|elapsed| elapsed >= POPULATED_CONTEXT_LIMIT_US)
-    }) {
-        return Err("populated context samples exceeded the existing benchmark ceiling".into());
-    }
-    require_below(&metrics, "affected_ms", AFFECTED_LIMIT_MS)?;
-    if peak_rss_bytes >= PEAK_MEMORY_LIMIT_BYTES {
-        return Err(format!(
-            "actual peak memory {peak_rss_bytes} exceeded {PEAK_MEMORY_LIMIT_BYTES} bytes"
-        )
-        .into());
-    }
     println!("{}", serde_json::to_string(&metrics)?);
     Ok(())
 }
@@ -116,18 +93,14 @@ fn resident_bytes(pid: u32) -> Result<Option<u64>, Box<dyn Error>> {
     ))
 }
 
-fn require_below(metrics: &Value, name: &str, limit: u64) -> Result<(), Box<dyn Error>> {
-    let observed = metrics[name]
-        .as_u64()
-        .ok_or_else(|| format!("missing benchmark metric {name}"))?;
-    if observed >= limit {
-        Err(format!("{name} {observed} exceeded limit {limit}").into())
-    } else {
-        Ok(())
-    }
+fn worker_rss() -> Result<u64, Box<dyn Error>> {
+    resident_bytes(std::process::id())?
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| "benchmark worker did not obtain an RSS sample".into())
 }
 
 fn worker() -> Result<(), Box<dyn Error>> {
+    let initial_rss = worker_rss()?;
     let repository = materialize_scale_fixture()?;
     let evaluated_at = "2026-08-08T00:00:00Z".parse()?;
     let mut limits = PreparationLimits::default();
@@ -140,6 +113,11 @@ fn worker() -> Result<(), Box<dyn Error>> {
         repository.path(),
     )?;
     let cold_validate_ms = duration_millis(cold_started.elapsed())?;
+    let prepared_rss = worker_rss()?;
+    let preparation_growth = prepared_rss
+        .checked_sub(initial_rss)
+        .filter(|growth| *growth > 0)
+        .ok_or("scale preparation did not demonstrate RSS growth")?;
 
     let graph = workspace.finalized().graph();
     let unit_count = graph.capabilities().len() + graph.journeys().len() + graph.surfaces().len();
@@ -202,6 +180,9 @@ fn worker() -> Result<(), Box<dyn Error>> {
             "fixture_digest": fixture_digest,
             "logical_cpus": logical_cpus,
             "memory_measurement": "supervisor sampled child RSS with ps",
+            "initial_rss_bytes": initial_rss,
+            "prepared_rss_bytes": prepared_rss,
+            "preparation_rss_growth_bytes": preparation_growth,
             "populated": populated,
         }))?
     );
