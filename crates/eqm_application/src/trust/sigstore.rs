@@ -1,11 +1,12 @@
 //! Offline Sigstore certificate-backed bundle backend.
 
-use super::eligibility::revocation_matches;
+use super::eligibility::{authenticated_times_match, material_dates_match, revocation_matches};
 use super::{
     AdapterVerification, EvidenceVerifier, SignerIdentityKind, VerificationError,
     VerificationMaterialRole, VerificationRequest,
 };
 use crate::authority::AuthorityProgram;
+use crate::preparation_cache::{PreparationCache, retention_weight};
 use eqm_domain::{MAX_RAW_EVIDENCE_BYTES, SelectorText, Sha256Digest, UtcInstant};
 use eqm_engine::{VerificationCheck, VerificationDimension};
 use sigstore_verify::crypto::FulcioCiClaims;
@@ -14,6 +15,8 @@ use sigstore_verify::types::{Bundle, HashAlgorithm, SignatureContent};
 use sigstore_verify::{IdentityMatcher, SubjectAltName, VerificationPolicy, Verifier};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// Offline signature verification with an exact, separately pinned trust root.
 ///
@@ -22,6 +25,7 @@ use std::fmt::{self, Display, Formatter};
 pub struct SigstoreBundleVerifier {
     verifier: Verifier,
     policy: VerificationPolicy,
+    trust_started_by: i128,
 }
 
 impl SigstoreBundleVerifier {
@@ -59,7 +63,24 @@ impl SigstoreBundleVerifier {
         }
         let verifier = Verifier::new(&root).map_err(|_| SigstoreVerificationError::TrustRoot)?;
         let policy = VerificationPolicy::new(signer, issuer.as_str());
-        Ok(Self { verifier, policy })
+        // The pinned backend also consults host time for log keys and
+        // timestamp authorities. Memoize only after all pinned windows start.
+        let trust_started_by = root
+            .tlogs
+            .iter()
+            .map(|log| log.public_key.valid_for)
+            .chain(root.ctlogs.iter().map(|log| log.public_key.valid_for))
+            .chain(root.certificate_authorities.iter().map(|ca| ca.valid_for))
+            .chain(root.timestamp_authorities.iter().map(|tsa| tsa.valid_for))
+            .flatten()
+            .map(|range| unix_nanos(range.start.as_second(), range.start.subsec_nanosecond()))
+            .max()
+            .unwrap_or(i128::MIN);
+        Ok(Self {
+            verifier,
+            policy,
+            trust_started_by,
+        })
     }
 
     /// Verifies a certificate-backed SHA-256 message bundle over exact payload bytes.
@@ -117,6 +138,13 @@ impl SigstoreBundleVerifier {
             SubjectAltName::Uri(_) => SignerIdentityKind::Uri,
             _ => return Err(SigstoreVerificationError::Identity),
         };
+        let fresh_host_floor = bundle
+            .verification_material
+            .tlog_entries
+            .iter()
+            .filter_map(|entry| entry.integrated_time)
+            .map(|time| unix_nanos(time.as_second(), time.subsec_nanosecond()))
+            .fold(self.trust_started_by, i128::max);
         Ok(VerifiedSigner {
             signer: SelectorText::new(signer.as_str())
                 .map_err(|_| SigstoreVerificationError::Identity)?,
@@ -137,16 +165,37 @@ impl SigstoreBundleVerifier {
                 .ok_or(SigstoreVerificationError::Rejected)?
                 .ci_claims
                 .clone(),
+            fresh_host_floor,
         })
     }
 }
 
+fn unix_nanos(seconds: i64, subseconds: impl Into<i128>) -> i128 {
+    i128::from(seconds) * 1_000_000_000 + subseconds.into()
+}
+
+#[derive(Clone, Debug)]
 struct VerifiedSigner {
     signer: SelectorText,
     issuer: SelectorText,
     kind: SignerIdentityKind,
     authenticated_signing_times: BTreeSet<UtcInstant>,
     ci: FulcioCiClaims,
+    fresh_host_floor: i128,
+}
+
+#[derive(Debug)]
+struct CachedSigner {
+    request: Sha256Digest,
+    signer: VerifiedSigner,
+}
+
+impl CachedSigner {
+    fn can_reuse_at(&self, request: Sha256Digest, host_time: UtcInstant) -> bool {
+        self.request == request
+            && unix_nanos(host_time.unix_seconds(), host_time.subsec_nanos())
+                >= self.signer.fresh_host_floor
+    }
 }
 
 /// The selected offline backend could not verify the exact bundle and policy.
@@ -184,13 +233,73 @@ impl std::error::Error for SigstoreVerificationError {}
 /// The Sigstore signature and signer lane for an independently selected verifier program.
 pub struct SigstoreEvidenceVerifier {
     program: AuthorityProgram,
+    checked_signers: Mutex<PreparationCache<CachedSigner>>,
 }
 
 impl SigstoreEvidenceVerifier {
     /// Builds the adapter for an operator-approved program identity and artifact.
     #[must_use]
     pub const fn new(program: AuthorityProgram) -> Self {
-        Self { program }
+        Self {
+            program,
+            checked_signers: Mutex::new(PreparationCache::new()),
+        }
+    }
+
+    fn checked_signer(
+        &self,
+        request: &VerificationRequest<'_>,
+    ) -> Result<VerifiedSigner, SignatureInputError> {
+        // Only authenticated signature facts for this verifier instance are
+        // reused. The admitted identity binds bytes, roles, verifier artifact,
+        // evaluator, trust configuration, subject, time, and replay domain.
+        if material_dates_match(request) != Some(true) {
+            return verify_selected_bundle(request);
+        }
+        // Sample the clock used by the backend solely for its reuse guard.
+        // The operation's evaluation time remains the bound request value.
+        let Ok(host_time) = UtcInstant::from_system_time(SystemTime::now()) else {
+            return verify_selected_bundle(request);
+        };
+        self.checked_signer_at(
+            request.identity(),
+            host_time,
+            |signer| {
+                authenticated_times_match(request, &signer.authenticated_signing_times)
+                    == Some(true)
+            },
+            || verify_selected_bundle(request),
+        )
+    }
+
+    fn checked_signer_at(
+        &self,
+        exact: Sha256Digest,
+        host_time: UtcInstant,
+        eligible: impl Fn(&VerifiedSigner) -> bool,
+        verify: impl FnOnce() -> Result<VerifiedSigner, SignatureInputError>,
+    ) -> Result<VerifiedSigner, SignatureInputError> {
+        if let Ok(entries) = self.checked_signers.lock()
+            && let Some(hit) = entries.get(|entry| entry.can_reuse_at(exact, host_time))
+            && eligible(&hit.signer)
+        {
+            return Ok(hit.signer.clone());
+        }
+        let signer = verify()?;
+        if eligible(&signer) {
+            let checked = CachedSigner {
+                request: exact,
+                signer: signer.clone(),
+            };
+            if checked.can_reuse_at(exact, host_time)
+                && let Some(weight) = retention_weight(&checked)
+                && let Ok(mut entries) = self.checked_signers.lock()
+                && entries.get(|entry| entry.request == exact).is_none()
+            {
+                entries.insert(weight, Arc::new(checked));
+            }
+        }
+        Ok(signer)
     }
 }
 
@@ -224,7 +333,7 @@ impl EvidenceVerifier for SigstoreEvidenceVerifier {
             effective_trust: None,
             source_content: None,
         };
-        match verify_selected_bundle(request) {
+        match self.checked_signer(request) {
             Ok(signer) => {
                 observed.authenticated_signing_times = signer.authenticated_signing_times;
                 observed.signer = Some(signer.signer);
@@ -477,6 +586,81 @@ fn one_original<'a>(
 mod tests {
     use super::*;
     use sigstore_verify::trust_root::SIGSTORE_STAGING_TRUSTED_ROOT;
+
+    #[test]
+    fn checked_signer_requires_the_exact_request_and_valid_backend_time()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = SIGSTORE_STAGING_TRUSTED_ROOT.as_bytes();
+        let signer = SelectorText::new("jku@goto.fi")?;
+        let issuer = SelectorText::new("https://github.com/login/oauth")?;
+        let verifier =
+            SigstoreBundleVerifier::new(root, Sha256Digest::hash_content(root), &signer, &issuer)?;
+        let checked = CachedSigner {
+            request: Sha256Digest::hash_content(b"exact admitted request"),
+            signer: verifier.verify_signer(
+                include_bytes!("../../tests/fixtures/sigstore/staging-rekor-v2.txt"),
+                include_bytes!("../../tests/fixtures/sigstore/staging-rekor-v2.txt.sigstore.json"),
+            )?,
+        };
+        let floor = checked.signer.fresh_host_floor;
+        let instant = |nanos: i128| -> Result<UtcInstant, Box<dyn std::error::Error>> {
+            Ok(UtcInstant::from_unix_parts(
+                nanos.div_euclid(1_000_000_000).try_into()?,
+                nanos.rem_euclid(1_000_000_000).try_into()?,
+            )?)
+        };
+        assert!(!checked.can_reuse_at(checked.request, instant(floor - 1)?));
+        assert!(checked.can_reuse_at(checked.request, instant(floor)?));
+        assert!(!checked.can_reuse_at(
+            Sha256Digest::hash_content(b"historical or changed context"),
+            instant(floor)?
+        ));
+
+        let program = AuthorityProgram {
+            identity: "producer://ci/fixture/sigstore".parse()?,
+            artifact: Sha256Digest::hash_content(b"fixture verifier"),
+        };
+        let adapter = SigstoreEvidenceVerifier::new(program.clone());
+        let refused = || Err(SignatureInputError::Missing);
+        let exact = checked.request;
+        let now = instant(floor)?;
+        assert!(
+            adapter
+                .checked_signer_at(exact, now, |_| true, refused)
+                .is_err()
+        );
+        let cold = adapter
+            .checked_signer_at(exact, now, |_| true, || Ok(checked.signer))
+            .map_err(|_| "successful native signature is retained")?;
+        let warm = adapter
+            .checked_signer_at(exact, now, |_| true, refused)
+            .map_err(|_| "exact eligible signer is reused")?;
+        assert_eq!(cold.signer, warm.signer);
+        assert_eq!(
+            cold.authenticated_signing_times,
+            warm.authenticated_signing_times
+        );
+        assert!(
+            adapter
+                .checked_signer_at(exact, now, |_| false, refused)
+                .is_err()
+        );
+        assert!(
+            adapter
+                .checked_signer_at(exact, instant(floor - 1)?, |_| true, refused)
+                .is_err()
+        );
+        let other_adapter = SigstoreEvidenceVerifier::new(AuthorityProgram {
+            artifact: Sha256Digest::hash_content(b"changed verifier artifact"),
+            ..program
+        });
+        assert!(
+            other_adapter
+                .checked_signer_at(exact, now, |_| true, refused)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn linked_backend_accepts_the_pinned_staging_fixture() -> Result<(), Box<dyn std::error::Error>>

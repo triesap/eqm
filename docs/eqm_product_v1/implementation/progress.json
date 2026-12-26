@@ -2,9 +2,9 @@
  "plan": "eqm_product_v1",
  "baseline_commit": "7c8293837c09c627489cdf244a2fbd97b60aa8ed",
  "preflight": "baseline_review_recorded_revalidate_before_S001",
- "next_step": "S184",
+ "next_step": "S185",
  "implementation": "in_progress",
- "local_verification": "S183 acceptance is conditional on exact-tree macOS arm64 graph and obligation cache controls, owning and standard receipts, compatibility checks, and independent source and evidence review.",
+ "local_verification": "S184 acceptance is conditional on exact-tree macOS arm64 signature reuse and protected replay controls, owning and standard receipts, compatibility checks, and independent source and evidence review.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3259,7 +3259,7 @@
   {
    "id": "S183",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "d0479cb8095a1d56f00d6a6d837472b32b1e0630",
    "report": "implementation/reports/S183.md",
    "verification": ["prepared graph reuse requires exact freshly admitted source, schema, and preparation limits", "development obligations reuse only the exact finalized graph, resolved policy and profiles, applicability and scope bindings", "participation, profile, fragment and policy changes invalidate reuse while warm and reference outputs match", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
    "baseline_exceptions": [],
@@ -3267,11 +3267,12 @@
   },
   {
    "id": "S184",
-   "status": "pending",
+   "status": "complete",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
-   "baseline_exceptions": []
+   "report": "implementation/reports/S184.md",
+   "verification": ["bounded native signature reuse binds admitted bytes, material roles, verifier, exact trust context, subject and evaluation time", "recorded host lower bounds and fresh signing and material eligibility gate signer reuse", "protected assessments, revocation and historical receipts retain their separate verification paths", "acceptance requires exact native focused, owning and standard receipts, strict lint, golden, schema, package and independent source and evidence review"],
+   "baseline_exceptions": [],
+   "supervisor_status": "accepted_for_allocated_scope"
   },
   {
    "id": "S185",
@@ -3956,10 +3957,10 @@
    "first_step": "S179",
    "last_step": "S190",
    "status": "in_progress",
-   "completed_steps": 5,
+   "completed_steps": 6,
    "total_steps": 12,
-   "accepted_steps": 5,
-   "next_step": "S184"
+   "accepted_steps": 6,
+   "next_step": "S185"
   },
   {
    "id": "EQM-P14",
@@ -5300,7 +5301,7 @@
   "S210",
   "S211"
  ],
- "first_unfinished_original_step": "S184",
+ "first_unfinished_original_step": "S185",
  "supervisor_batch": {
   "amendment": "DEV-035",
   "command": "pfc all",

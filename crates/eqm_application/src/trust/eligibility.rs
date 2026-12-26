@@ -6,7 +6,7 @@ use super::{
 use eqm_domain::{DurationMillis, Sha256Digest, UtcInstant};
 use eqm_engine::{VerificationCheck, VerificationDimension};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// An independently approved interval for one pinned material original.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,15 +64,23 @@ pub(super) fn signing_time_matches(
     request: &VerificationRequest<'_>,
     observed: &AdapterVerification,
 ) -> Option<bool> {
-    if observed.checks.get(&VerificationDimension::Signature) != Some(&VerificationCheck::Passed)
-        || observed.authenticated_signing_times.is_empty()
-    {
+    if observed.checks.get(&VerificationDimension::Signature) != Some(&VerificationCheck::Passed) {
+        return None;
+    }
+    authenticated_times_match(request, &observed.authenticated_signing_times)
+}
+
+pub(super) fn authenticated_times_match(
+    request: &VerificationRequest<'_>,
+    times: &BTreeSet<UtcInstant>,
+) -> Option<bool> {
+    if times.is_empty() {
         return None;
     }
     let policy = request.policy().eligibility.as_ref()?;
     let evaluated = instant_nanos(request.binding().evaluated_at)?;
     let maximum_age = i128::from(policy.maximum_signature_age.get()) * 1_000_000;
-    Some(observed.authenticated_signing_times.iter().all(|instant| {
+    Some(times.iter().all(|instant| {
         instant_nanos(*instant)
             .is_some_and(|signed| (0..=maximum_age).contains(&(evaluated - signed)))
     }))

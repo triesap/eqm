@@ -1044,6 +1044,14 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
         verify_protected_input(&archived_request()?, &adapter, time),
         Err(VerificationError::EvaluationTimeMismatch)
     ));
+    let eligible_request = archived_request()?;
+    let current = verify_protected_input(&eligible_request, &adapter, archived_at)?;
+    let repeated = verify_protected_input(&eligible_request, &adapter, archived_at)?;
+    assert_eq!(current.request(), repeated.request());
+    assert_eq!(
+        current.assessment().reasons(),
+        repeated.assessment().reasons()
+    );
     let archived = verify_historical_input(archived_request()?, &adapter)?;
     let replayed = verify_historical_input(archived_request()?, &adapter)?;
     assert_ne!(archived.request(), archived_request()?.identity());
@@ -1167,6 +1175,31 @@ fn protected_adapter_requires_explicit_dimensions_and_exact_originals() -> Resul
     let historical_after_rotation = verify_historical_input(archived_request()?, &adapter)?;
     assert_eq!(historical_after_rotation.request(), archived.request());
     assert_eq!(historical_after_rotation.reasons(), archived.reasons());
+
+    let expired_binding = VerificationBinding {
+        evaluated_at: validity.expires_at,
+        ..binding.clone()
+    };
+    let expired_request = VerificationRequest::new(
+        originals(),
+        VerificationCoordinates {
+            binding: &expired_binding,
+            ..coordinates
+        },
+        &policy,
+    )?
+    .with_signer_authorization(&grant)?;
+    assert_ne!(expired_request.identity(), eligible_request.identity());
+    let expired = verify_protected_input(&expired_request, &adapter, validity.expires_at)?;
+    assert_eq!(expired.effective_trust(), None);
+    assert!(
+        expired
+            .assessment()
+            .reasons()
+            .contains(&VerificationReason::RejectedDimension(
+                VerificationDimension::Material
+            ))
+    );
 
     let mut missing_revocation = originals();
     missing_revocation.material.remove(&revocation_digest);
