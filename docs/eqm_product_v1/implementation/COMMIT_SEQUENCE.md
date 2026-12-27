@@ -1,5 +1,30 @@
 # Commit-by-commit implementation sequence — eqm_product_v1
 
+## DEV-038 — Current Homello source and recoverable qualification inputs
+
+The December 27 owner decision selects the current canonical Homello monorepo
+for new product runtime builds and qualification. S191 freezes the exact
+reviewed source snapshot, actual native commands, and matching build, fixture,
+provider, SDK and device identities from that owner. Keep earlier source and
+command records as historical provenance. Reuse reviewed evidence when its
+exact identities match the selected subjects.
+
+Retain exact qualified runtime packages, required service artifacts and
+independent original results in owner-managed durable storage. Verify the
+manifest and perform the [restore rehearsal](../runbooks/OPERATIONS.md#qualification-artifact-custody-and-recovery)
+before releasing output holds. Build using the owning launchers and locked
+dependencies in managed disposable storage. Apply custody to product evidence
+in S191–S201 and applicable release and recovery proof in S205–S211.
+
+The new source selection preserves required desktop participation and Q06
+compatibility. S191 stays pending until a product-owned desktop subject is
+present in the canonical checkout or the owner selects an explicit alternative,
+and until the approved compatibility cohort has exact available artifacts or a
+separately selected replacement. S199 still executes compatibility. Preserve
+DEV-035–DEV-037, all accepted checkpoints, and one independently reviewed
+green local commit per numbered step. See the
+[deviation record](DEVIATIONS.md#dev-038--current-homello-source-and-recoverable-qualification-inputs).
+
 ## DEV-037 — Real product workspaces and scoped lifecycle qualification
 
 The owner approved both product lifecycle and consumer-repository decisions on

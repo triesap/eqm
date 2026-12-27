@@ -4,7 +4,7 @@
  "preflight": "baseline_review_recorded_revalidate_before_S001",
  "next_step": "S191",
  "implementation": "in_progress",
- "local_verification": "S190 and EQM-P13 acceptance are conditional on exact-tree macOS arm64 measured local budgets, owning and standard receipts, compatibility and security checks, and independent source and cycle-exit evidence review. Operator Q07 inputs retain their separate gates.",
+ "local_verification": "S190 and the local EQM-P13 exit passed exact-tree macOS arm64 benchmark, owning, workspace, standard, compatibility and security checks with independent review. S191 under DEV-038 is pending the current desktop subject, exact predecessor compatibility artifact and complete native command evidence.",
  "platform_verification": "not_run",
  "operational_authorization": "not_granted",
  "optional_native": "not_activated",
@@ -3322,7 +3322,7 @@
   {
    "id": "S190",
    "status": "complete",
-   "commit_sha": null,
+   "commit_sha": "f5021c24f73c8dc00250861cf84a8ff221979541",
    "report": "implementation/reports/S190.md",
    "verification": ["measured scale and populated conformance and verified deployment on the declared workstation with latency distributions and scale-worker RSS growth", "measured logical store growth, typed refusal under writer ownership, native journal cost, and byte-stable recovery", "the Q07 local regression budgets are based on measured fixtures and checked on the declared hardware configuration", "acceptance requires exact native benchmark, owning, full workspace and standard receipts, compatibility and security checks, and independent source and cycle-exit evidence review"],
    "baseline_exceptions": [],
@@ -3332,8 +3332,8 @@
    "id": "S191",
    "status": "pending",
    "commit_sha": null,
-   "report": null,
-   "verification": [],
+   "report": "implementation/reports/S191.md",
+   "verification": ["historical command discovery retained; current Homello launchers located and exact selected native command verification pending", "the installed CLI cross-runtime case, 23 controls, JSON build smoke and 12 account cases passed with verified private receipts", "the mobile predecessor compatibility artifact is not available in the currently mounted evidence"],
    "baseline_exceptions": []
   },
   {
@@ -3820,14 +3820,14 @@
   }
  ],
  "plan_revision": 2,
- "planning_status": "DEV-037 product scope approved. S175 acceptance recorded only upon an exact-tree green commit. S176 is next.",
+ "planning_status": "DEV-038 canonical Homello source and durable artifact custody approved. S191 remains active and pending native product admission.",
  "current_scope_amendment": {
-  "id": "DEV-037",
-  "approved_on": "2026-12-19",
-  "governing_document": "implementation/COMMIT_SEQUENCE.md#dev-037--real-product-workspaces-and-scoped-lifecycle-qualification",
-  "last_accepted_step": "S106",
-  "last_accepted_commit": "bba0d2bd7b1004dd9169b8e39da78655b6f2ea14",
-  "admission_pending": ["Q01", "Q02", "Q08", "Q13"],
+  "id": "DEV-038",
+  "approved_on": "2026-12-27",
+  "governing_document": "implementation/COMMIT_SEQUENCE.md#dev-038--current-homello-source-and-recoverable-qualification-inputs",
+  "last_accepted_step": "S190",
+  "last_accepted_commit": "f5021c24f73c8dc00250861cf84a8ff221979541",
+  "admission_pending": ["Q01", "Q02", "Q06", "Q12"],
   "product_qualification": "not_run"
  },
  "approval": {
@@ -3837,8 +3837,8 @@
   "scope": "All 64 requirements and acceptance cases, F01-F20, RA01-RA21, the ordered 15-cycle sequence and DEV-001.",
   "limits": "Approval settles recommended direction; it does not supply undisclosed product repositories, business policies, operational identities or access. Optional embedding remains inactive; publication/deployment and live enforcement remain separately authorized."
  },
- "next_cycle": "EQM-P10",
- "active_step": null,
+ "next_cycle": "EQM-P14",
+ "active_step": "S191",
  "cycles": [
   {
    "id": "EQM-P01",
@@ -3971,9 +3971,10 @@
    "id": "EQM-P14",
    "first_step": "S191",
    "last_step": "S201",
-   "status": "pending",
+   "status": "in_progress",
    "completed_steps": 0,
-   "total_steps": 11
+   "total_steps": 11,
+   "next_step": "S191"
   },
   {
    "id": "EQM-P15",

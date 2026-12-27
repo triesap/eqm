@@ -70,8 +70,10 @@ live product readiness.
 ## Supervisor-owned decisions
 
 The owner delegates scope, representation, sequencing and acceptance decisions
-between implementation periods to the Codex supervisor. DEV-035 (with retained DEV-002 through DEV-034 decisions) in the existing
-governing COMMIT_SEQUENCE.md is the current binding amendment. Codex owns implementation and tests as well as planning; mandatory independent
+between implementation periods to the Codex supervisor. DEV-035 governs the
+supervision role. DEV-036 through DEV-038 record the approved host, product,
+and artifact custody decisions in the governing COMMIT_SEQUENCE.md. Codex owns
+implementation and tests as well as planning; mandatory independent
 review gates remain required. The implementation agent records verification/progress; it may select internal
 mechanics within the decided contract but may not defer required work, change
 wire semantics, waive gates, reorder steps or activate new scope. Return newly

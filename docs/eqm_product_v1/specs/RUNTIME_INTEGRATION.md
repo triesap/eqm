@@ -12,6 +12,12 @@ KMP: represent shared source sets separately from shipped target outputs. `commo
 
 ## Initial qualification under DEV-037
 
+[DEV-038](../implementation/COMMIT_SEQUENCE.md#dev-038--current-homello-source-and-recoverable-qualification-inputs)
+selects the current Homello monorepo for new native subjects and requires
+durable custody of the exact qualified artifacts and original evidence.
+Desktop participation and the supported mixed-version cohort retain their
+admission and execution requirements.
+
 ### Consumer workspaces and participation
 
 Each product keeps its own versioned EQM workspace, contracts, bindings, policies,

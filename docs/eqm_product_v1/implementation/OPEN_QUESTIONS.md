@@ -16,7 +16,7 @@ The new eqm_application crate initially owns application authority/storage/trust
 
 **Remaining inputs:** Exact execution commits, owner and evidence references, selected native test and smoke commands, output paths and provider configuration. Candidate coordinates and approved repositories are recorded privately.
 
-**Resolution:** Complete required command discovery before S107. Freeze the real product source/build/provider subjects, native selectors and outputs at S191, then record actual execution at the owning integration steps.
+**Resolution:** Retain S107 command discovery as provenance. Under [DEV-038](COMMIT_SEQUENCE.md#dev-038--current-homello-source-and-recoverable-qualification-inputs), freeze the current Homello monorepo source and real build/provider subjects, exact native selectors and durable outputs at S191. Record actual execution at the owning integration steps. Desktop remains a required product subject.
 
 **Safe behavior:** Generic EQM adapters/fixtures can be built; live product acceptance remains blocked.
 
@@ -88,7 +88,7 @@ qualifies the fixture configuration and leaves this gate open.
 
 **Remaining inputs:** Exact supported predecessor, candidate and service artifacts, roles, scenario expectations and available evidence per approved combination.
 
-**Resolution:** Pin supported combinations at S191 and execute at S199. An unavailable required cohort remains pending and cannot be replaced by an invented old client.
+**Resolution:** Pin supported combinations at S191 and execute at S199. An unavailable required cohort remains pending. Replacing it requires an explicit owner selection of the exact client and service builds and supported scenarios.
 
 **Safe behavior:** Model general subject manifests; do not promise a particular compatibility window.
 

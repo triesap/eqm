@@ -10,6 +10,25 @@ Deviation ID/date/author; affected step and requirement IDs; actual HEAD; precis
 
 Missing product repositories/hosts/credentials are explicit gates, not proof that requirements are obsolete. Optional-native steps remain unactivated outside the mandatory sequence unless approved; that is a declared scope boundary rather than a silent skip.
 
+## DEV-038 — Current Homello source and recoverable qualification inputs
+
+On 2026-12-27 the owner approved current Homello monorepo intake and durable
+artifact custody at accepted S190 `f5021c24f73c8dc00250861cf84a8ff221979541`.
+The amendment review base is `4a088bca9da173ce195ab8bf9517df18ee986d6e`.
+The current checkout supplies mobile and web owners and native mobile commands.
+Desktop development is present on a separate product branch. The canonical
+checkout and exact signed client from the previous Q06 cohort require separate
+admission. The private operator record identifies exact source and storage
+coordinates. Geloma remains the selected installed CLI and service owner.
+
+The [governing amendment](COMMIT_SEQUENCE.md#dev-038--current-homello-source-and-recoverable-qualification-inputs)
+changes source discovery and qualification artifact custody. It applies to
+Q01/Q02/Q06/Q12, the original R02/R48 and AC002/AC048 proofs, S191–S201 and
+the affected S205–S211 evidence gates. Preserve required product behaviors,
+native matrices and independent evidence. Recovery proof includes digest
+readback and a fresh managed restore, with runtime smoke when applicable.
+S191 remains active pending exact admission and native command evidence.
+
 ## DEV-037 — Real product workspaces and scoped lifecycle qualification
 
 Codex recorded this amendment on 2026-12-19 against S106 at
