@@ -20,6 +20,35 @@ Freeze affected promotion or execution authority before investigation when trust
 
 Use STORAGE_RECOVERY.md for publication/index/corruption incidents, TRUST_OPERATIONS.md for trust rotation/revocation, and RELEASE_OPERATIONS.md for promotion/rollback. Reproduce the issue in disposable fixtures, add a regression and use the same one-step review/verification rules for fixes.
 
+## Qualification artifact custody and recovery
+
+Keep each exact artifact required for product, compatibility, or release
+qualification in its owner's registered durable storage. Retain installable
+apps and executables, required service images or verified image archives,
+approved private fixtures, original native results, independent witnesses,
+and manifests that bind those bytes to the run. Record the source revision
+and reviewed local changes, exact selectors, artifact digests, device and SDK
+identities, runner configuration, and publication receipt. Keep credentials,
+live business data, and mutable runtime state within their own access and
+recovery boundaries.
+
+Build and acquire locked vendor dependencies through the owning workspace's
+managed disposable storage. Verify the registered consumer and exact relative
+directory on the enrolled data volume before publishing. Use the approved
+storage router's manifest-verified bundle publication command. Record the
+workstation-specific command, destination, and volume identity in the private
+operator record. Independently verify the publication receipt and published
+bytes. Retain output holds until the required artifacts and receipts have been
+restored from durable storage into a fresh managed workspace and verified.
+
+For recovery, resolve the retained bundle by its recorded identity, verify
+each required member against the publication manifest, and stage the required
+inputs into a newly allocated managed workspace or run through the owning
+launcher. Reacquire vendor dependencies from their locks. Record fresh
+readback and applicable native smoke evidence. Preserve the original bundle
+and original qualification receipts. A matching source revision cannot
+replace missing signed artifact bytes required by a compatibility cohort.
+
 ## Support claims
 
 Cross-compilation, a benchmark constant, test-only signer, or a copyable fixture does not establish native host behavior or real product assurance. Maintain separate code/local/platform/operational readiness states and exact unrun lanes. Distribute unsigned local packages honestly unless signing/publication is explicitly authorized.

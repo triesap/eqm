@@ -40,6 +40,13 @@ Define classes for temporary local work, long-lived release evidence, original s
 
 Prefer synthetic product data for conformance tests. Restrict sensitive attachments/log access and do not put actual business media or account secrets into public fixtures. Encryption/access policies are an operator decision, not an unapproved cryptographic subsystem to invent in this module.
 
+Qualification retains exact runnable subjects and independent original evidence
+under the owning durable allocation. Disposable build state and locked vendor
+payloads are reconstructed through the owning launcher. Before releasing output
+holds, verify publication readback and rehearse restoring the required bundle
+into a fresh managed workspace. See the
+[custody and recovery runbook](../runbooks/OPERATIONS.md#qualification-artifact-custody-and-recovery).
+
 ## Historical replay versus current acceptance (R38)
 
 Replay uses original input/evaluator/trust/time identities to reproduce the historical decision. Current acceptance checks present authorized trust/freshness/revocation/deployment context. Do not rewrite history on key rotation or expiry, and do not treat historical acceptance as perpetual permission. Missing archived material or unsupported evaluator versions are explicit replay limitations.
